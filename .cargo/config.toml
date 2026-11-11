@@ -1,3 +1,2 @@
 [build]
-target-dir = "C:/dev/fluxa-target"
 incremental = false

@@ -834,14 +834,14 @@ mod tests {
             checksum_algo: size.map(|_| ChecksumAlgo::Sha256),
             expected_checksum: size.map(expected_sha256_for_size),
             write_motw: true,
-            max_segment_retries: 6,
+            max_segment_retries: 5,
         }
     }
 
     #[tokio::test]
     async fn segmented_download_with_flaky_drops_truncations_and_503_matches_sha256() {
         let srv = TestServerHandle::start().await;
-        srv.control.drop_first_n_ranges.store(3, Ordering::SeqCst);
+        srv.control.drop_first_n_ranges.store(4, Ordering::SeqCst);
         srv.control
             .truncate_first_n_ranges
             .store(2, Ordering::SeqCst);
@@ -871,6 +871,62 @@ mod tests {
         assert_eq!(outcome.total_bytes, size);
         assert_eq!(
             outcome.verified_checksum.as_deref(),
+            Some(expected_sha256_for_size(size).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_preserves_progress_and_validates_etag() {
+        let srv = TestServerHandle::start().await;
+        srv.control
+            .throttle_chunk_delay_ms
+            .store(30, Ordering::SeqCst);
+
+        let dir = tempfile::tempdir().unwrap();
+        let size = 2 * 1024 * 1024;
+        let cfg = sample_cfg(
+            "resume-job",
+            srv.url(&format!("/mutable-etag/{size}")),
+            dir.path().to_path_buf(),
+            Some(size),
+            StreamMode::Segmented,
+        );
+
+        let ctrl = JobControlHandle::new();
+        let ctrl_pause = ctrl.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            ctrl_pause.pause();
+        });
+
+        let paused_outcome = run_http_download_job(
+            cfg.clone(),
+            None,
+            HierarchicalLimiter::default(),
+            ctrl,
+            |_, _, _| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        srv.control
+            .throttle_chunk_delay_ms
+            .store(0, Ordering::SeqCst);
+
+        let final_outcome = run_http_download_job(
+            cfg.clone(),
+            Some(paused_outcome.segments.clone()),
+            HierarchicalLimiter::default(),
+            JobControlHandle::new(),
+            |_, _, _| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            final_outcome.verified_checksum.as_deref(),
             Some(expected_sha256_for_size(size).as_str())
         );
     }
