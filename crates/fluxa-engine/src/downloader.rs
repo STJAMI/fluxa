@@ -119,23 +119,107 @@ struct SharedSegmentState {
     fatal_error: Option<FluxaError>,
 }
 
-/// Builds an HTTP/1.1 `reqwest::Client` configured for multi-connection segmented transfers.
-fn build_http_client(cfg: &EngineJobConfig) -> FluxaResult<reqwest::Client> {
-    let mut headers = HeaderMap::new();
-    for (k, v) in &cfg.headers {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            headers.insert(name, val);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedProxyPolicy {
+    /// Use reqwest's default system proxy behavior (`None` or `ProxyKind::System`).
+    /// Never calls `.no_proxy()`.
+    SystemDefault,
+    /// Explicitly bypass all proxies (`ProxyKind::None`). Calls `.no_proxy()`.
+    NoProxy,
+    /// Route through an explicit HTTP/HTTPS/SOCKS5 proxy URL with optional basic auth.
+    Custom {
+        url: String,
+        auth: Option<(String, String)>,
+    },
+}
+
+/// Resolves an optional `ProxyConfig` into a concrete `ResolvedProxyPolicy`:
+/// - `None` or `Some(ProxyKind::System)` -> `ResolvedProxyPolicy::SystemDefault`
+/// - `Some(ProxyKind::None)` -> `ResolvedProxyPolicy::NoProxy`
+/// - `Some(ProxyKind::Http | Https | Socks5)` with URL -> `ResolvedProxyPolicy::Custom`
+pub fn resolve_proxy_policy(proxy: Option<&ProxyConfig>) -> ResolvedProxyPolicy {
+    match proxy {
+        None => ResolvedProxyPolicy::SystemDefault,
+        Some(proxy_cfg) => match proxy_cfg.kind {
+            ProxyKind::System => ResolvedProxyPolicy::SystemDefault,
+            ProxyKind::None => ResolvedProxyPolicy::NoProxy,
+            ProxyKind::Http | ProxyKind::Https | ProxyKind::Socks5 => {
+                if let Some(ref proxy_url) = proxy_cfg.url {
+                    let trimmed = proxy_url.trim();
+                    if !trimmed.is_empty() {
+                        let auth = match (&proxy_cfg.username, &proxy_cfg.password) {
+                            (Some(u), Some(pw)) if !u.is_empty() => Some((u.clone(), pw.clone())),
+                            _ => None,
+                        };
+                        return ResolvedProxyPolicy::Custom {
+                            url: trimmed.to_string(),
+                            auth,
+                        };
+                    }
+                }
+                ResolvedProxyPolicy::SystemDefault
+            }
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpClientOptions<'a> {
+    pub headers: Option<&'a BTreeMap<String, String>>,
+    pub cookies: Option<&'a str>,
+    pub referer: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    pub http1_only: bool,
+    pub max_idle_per_host: Option<usize>,
+    pub connect_timeout: Option<Duration>,
+    pub timeout: Option<Duration>,
+    pub redirect_limit: Option<usize>,
+    pub ignore_tls_errors: bool,
+}
+
+impl Default for HttpClientOptions<'_> {
+    fn default() -> Self {
+        Self {
+            headers: None,
+            cookies: None,
+            referer: None,
+            user_agent: None,
+            http1_only: false,
+            max_idle_per_host: None,
+            connect_timeout: None,
+            timeout: None,
+            redirect_limit: None,
+            ignore_tls_errors: false,
         }
     }
-    if let Some(ref referer) = cfg.referer {
+}
+
+/// Shared HTTP client builder used across downloader, prober, HLS/media, torrent web-seeds, and site grabber.
+/// Applies consistent proxy resolution:
+/// - `None` or `ProxyKind::System` -> system default (never calls `.no_proxy()`)
+/// - `ProxyKind::None` -> `.no_proxy()`
+/// - `ProxyKind::Http | Https | Socks5` -> `.proxy(...)` with optional basic auth
+pub fn build_http_client(
+    proxy: Option<&ProxyConfig>,
+    opts: HttpClientOptions<'_>,
+) -> FluxaResult<reqwest::Client> {
+    let mut headers = HeaderMap::new();
+    if let Some(hdr_map) = opts.headers {
+        for (k, v) in hdr_map {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+    }
+    if let Some(referer) = opts.referer {
         if let Ok(val) = HeaderValue::from_str(referer) {
             headers.insert(reqwest::header::REFERER, val);
         }
     }
-    if let Some(ref cookies) = cfg.cookies {
+    if let Some(cookies) = opts.cookies {
         if !cookies.is_empty() {
             if let Ok(val) = HeaderValue::from_str(cookies) {
                 headers.insert(reqwest::header::COOKIE, val);
@@ -144,37 +228,61 @@ fn build_http_client(cfg: &EngineJobConfig) -> FluxaResult<reqwest::Client> {
     }
 
     let mut builder = reqwest::Client::builder()
-        .user_agent(cfg.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT))
+        .user_agent(opts.user_agent.unwrap_or(DEFAULT_USER_AGENT))
         .default_headers(headers)
-        .http1_only()
-        .pool_max_idle_per_host(cfg.max_connections.max(8) as usize)
-        .connect_timeout(Duration::from_secs(15))
-        .danger_accept_invalid_certs(cfg.ignore_tls_errors);
+        .danger_accept_invalid_certs(opts.ignore_tls_errors);
 
-    if let Some(ref proxy_cfg) = cfg.proxy {
-        match proxy_cfg.kind {
-            ProxyKind::None => {
-                builder = builder.no_proxy();
-            }
-            ProxyKind::Http | ProxyKind::Https | ProxyKind::Socks5 => {
-                if let Some(ref proxy_url) = proxy_cfg.url {
-                    let mut p = reqwest::Proxy::all(proxy_url)
-                        .map_err(|e| FluxaError::Network(format!("Invalid proxy: {e}")))?;
-                    if let (Some(u), Some(pw)) = (&proxy_cfg.username, &proxy_cfg.password) {
-                        p = p.basic_auth(u, pw);
-                    }
-                    builder = builder.proxy(p);
-                }
-            }
-            ProxyKind::System => {}
+    if opts.http1_only {
+        builder = builder.http1_only();
+    }
+    if let Some(idle) = opts.max_idle_per_host {
+        builder = builder.pool_max_idle_per_host(idle);
+    }
+    if let Some(ct) = opts.connect_timeout {
+        builder = builder.connect_timeout(ct);
+    }
+    if let Some(t) = opts.timeout {
+        builder = builder.timeout(t);
+    }
+    if let Some(hops) = opts.redirect_limit {
+        builder = builder.redirect(reqwest::redirect::Policy::limited(hops));
+    }
+
+    match resolve_proxy_policy(proxy) {
+        ResolvedProxyPolicy::SystemDefault => {}
+        ResolvedProxyPolicy::NoProxy => {
+            builder = builder.no_proxy();
         }
-    } else {
-        builder = builder.no_proxy();
+        ResolvedProxyPolicy::Custom { url, auth } => {
+            let mut p = reqwest::Proxy::all(&url)
+                .map_err(|e| FluxaError::Network(format!("Invalid proxy: {e}")))?;
+            if let Some((u, pw)) = auth {
+                p = p.basic_auth(&u, &pw);
+            }
+            builder = builder.proxy(p);
+        }
     }
 
     builder
         .build()
         .map_err(|e| FluxaError::Network(e.to_string()))
+}
+
+fn build_job_http_client(cfg: &EngineJobConfig) -> FluxaResult<reqwest::Client> {
+    build_http_client(
+        cfg.proxy.as_ref(),
+        HttpClientOptions {
+            headers: Some(&cfg.headers),
+            cookies: cfg.cookies.as_deref(),
+            referer: cfg.referer.as_deref(),
+            user_agent: cfg.user_agent.as_deref(),
+            http1_only: true,
+            max_idle_per_host: Some(cfg.max_connections.max(8) as usize),
+            connect_timeout: Some(Duration::from_secs(15)),
+            ignore_tls_errors: cfg.ignore_tls_errors,
+            ..HttpClientOptions::default()
+        },
+    )
 }
 
 /// Runs a download job (segmented, single-stream, or chunked) to completion or pause.
@@ -388,7 +496,7 @@ async fn worker_loop(
     persist_cb: Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
     progress_cb: Arc<Mutex<Box<dyn FnMut(u64, u64, Vec<SegmentView>) + Send>>>,
 ) {
-    let Ok(client) = build_http_client(&cfg) else {
+    let Ok(client) = build_job_http_client(&cfg) else {
         return;
     };
 
@@ -802,7 +910,7 @@ where
     let part_path = cfg.part_path();
     let final_path = cfg.final_path();
     let writer = PositionalFileWriter::open_or_create(&part_path, cfg.total_size)?;
-    let client = build_http_client(&cfg)?;
+    let client = build_job_http_client(&cfg)?;
 
     let resp = client.get(&cfg.url).send().await.map_err(|e| {
         FluxaError::Network(format!("{e} (source: {:?})", std::error::Error::source(&e)))
@@ -920,7 +1028,7 @@ mod tests {
             referer: None,
             user_agent: None,
             auth: None,
-            proxy: None,
+            proxy: Some(ProxyConfig::none()),
             ignore_tls_errors: false,
             etag: size.map(|s| format!("\"etag-v1-{s}\"")),
             last_modified: None,
@@ -1240,8 +1348,9 @@ mod tests {
         let srv = TestServerHandle::start().await;
         let size = 512 * 1024 + 19;
         let url = srv.url(&format!("/norange/{size}"));
+        let no_proxy = ProxyConfig::none();
 
-        let probe = probe_url(&url, &BTreeMap::new(), None, None)
+        let probe = probe_url(&url, &BTreeMap::new(), None, None, Some(&no_proxy))
             .await
             .unwrap();
         assert!(!probe.accept_ranges);
@@ -1271,6 +1380,177 @@ mod tests {
         assert_eq!(
             outcome.verified_checksum.as_deref(),
             Some(expected_sha256_for_size(size).as_str())
+        );
+    }
+
+    #[test]
+    fn proxy_decision_logic_never_disables_proxy_for_none_or_system() {
+        // (3) proxy None or ProxyKind::System must NOT call no_proxy (resolved to SystemDefault)
+        assert_eq!(
+            resolve_proxy_policy(None),
+            ResolvedProxyPolicy::SystemDefault
+        );
+        assert_eq!(
+            resolve_proxy_policy(Some(&ProxyConfig::default())),
+            ResolvedProxyPolicy::SystemDefault
+        );
+        assert_eq!(
+            resolve_proxy_policy(Some(&ProxyConfig {
+                kind: ProxyKind::System,
+                url: Some("http://127.0.0.1:8888".into()),
+                username: None,
+                password: None,
+            })),
+            ResolvedProxyPolicy::SystemDefault
+        );
+
+        // ProxyKind::None explicitly resolves to NoProxy
+        assert_eq!(
+            resolve_proxy_policy(Some(&ProxyConfig::none())),
+            ResolvedProxyPolicy::NoProxy
+        );
+
+        // Custom HTTP/HTTPS/SOCKS5 proxy resolves to Custom with optional basic auth
+        assert_eq!(
+            resolve_proxy_policy(Some(&ProxyConfig {
+                kind: ProxyKind::Http,
+                url: Some("http://127.0.0.1:8080".into()),
+                username: Some("alice".into()),
+                password: Some("secret".into()),
+            })),
+            ResolvedProxyPolicy::Custom {
+                url: "http://127.0.0.1:8080".into(),
+                auth: Some(("alice".into(), "secret".into())),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_http_proxy_routes_requests_through_testserver_proxy_and_records_target() {
+        let origin_srv = TestServerHandle::start().await;
+        let proxy_srv = TestServerHandle::start().await;
+
+        let size = 64 * 1024;
+        let target_url = origin_srv.url(&format!("/range/{size}"));
+        let custom_proxy = ProxyConfig {
+            kind: ProxyKind::Http,
+            url: Some(format!("http://{}", proxy_srv.addr)),
+            username: Some("proxyuser".into()),
+            password: Some("proxypass".into()),
+        };
+
+        let probe = probe_url(&target_url, &BTreeMap::new(), None, None, Some(&custom_proxy))
+            .await
+            .expect("probe through custom proxy must succeed");
+        assert_eq!(probe.size, Some(size));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = sample_cfg(
+            "proxied-job",
+            target_url.clone(),
+            dir.path().to_path_buf(),
+            Some(size),
+            StreamMode::Segmented,
+        );
+        cfg.max_connections = 2;
+        cfg.proxy = Some(custom_proxy);
+
+        let outcome = run_http_download_job(
+            cfg,
+            None,
+            HierarchicalLimiter::default(),
+            JobControlHandle::new(),
+            |_, _, _| {},
+            |_| {},
+        )
+        .await
+        .expect("download through custom proxy must succeed");
+
+        assert_eq!(outcome.total_bytes, size);
+        assert_eq!(
+            outcome.verified_checksum.as_deref(),
+            Some(expected_sha256_for_size(size).as_str())
+        );
+
+        // Verify the custom proxy server received and recorded the proxied requests,
+        // and the origin server was never contacted directly.
+        assert!(
+            proxy_srv.control.proxy_requests.load(Ordering::SeqCst) > 0,
+            "expected proxy_srv to record proxied requests"
+        );
+        assert_eq!(
+            origin_srv.control.total_requests.load(Ordering::SeqCst),
+            0,
+            "origin server must not receive direct requests when custom proxy is configured"
+        );
+        let recorded_targets = proxy_srv.control.proxy_targets.lock().unwrap().clone();
+        assert!(
+            recorded_targets.iter().any(|u| u.contains("/range/65536")),
+            "expected proxy to record target URL, got {recorded_targets:?}"
+        );
+        let recorded_auth = proxy_srv.control.proxy_auth_headers.lock().unwrap().clone();
+        assert!(
+            recorded_auth.iter().any(|a| a.starts_with("Basic ")),
+            "expected Proxy-Authorization Basic header to be sent to proxy, got {recorded_auth:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_kind_none_bypasses_configured_proxy_url() {
+        let origin_srv = TestServerHandle::start().await;
+        let proxy_srv = TestServerHandle::start().await;
+
+        let size = 64 * 1024;
+        let target_url = origin_srv.url(&format!("/range/{size}"));
+        // Even with a proxy URL present in the config struct, ProxyKind::None must bypass it.
+        let bypass_proxy = ProxyConfig {
+            kind: ProxyKind::None,
+            url: Some(format!("http://{}", proxy_srv.addr)),
+            username: None,
+            password: None,
+        };
+
+        let probe = probe_url(&target_url, &BTreeMap::new(), None, None, Some(&bypass_proxy))
+            .await
+            .expect("probe with ProxyKind::None must succeed");
+        assert_eq!(probe.size, Some(size));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = sample_cfg(
+            "bypass-proxy-job",
+            target_url,
+            dir.path().to_path_buf(),
+            Some(size),
+            StreamMode::Segmented,
+        );
+        cfg.max_connections = 2;
+        cfg.proxy = Some(bypass_proxy);
+
+        let outcome = run_http_download_job(
+            cfg,
+            None,
+            HierarchicalLimiter::default(),
+            JobControlHandle::new(),
+            |_, _, _| {},
+            |_| {},
+        )
+        .await
+        .expect("download with ProxyKind::None must succeed");
+
+        assert_eq!(outcome.total_bytes, size);
+        assert_eq!(
+            proxy_srv.control.total_requests.load(Ordering::SeqCst),
+            0,
+            "proxy server must receive 0 requests when ProxyKind::None is set"
+        );
+        assert_eq!(
+            proxy_srv.control.proxy_requests.load(Ordering::SeqCst),
+            0,
+            "proxy server must record 0 proxy requests when ProxyKind::None is set"
+        );
+        assert!(
+            origin_srv.control.total_requests.load(Ordering::SeqCst) > 0,
+            "origin server must receive direct requests when ProxyKind::None is set"
         );
     }
 }

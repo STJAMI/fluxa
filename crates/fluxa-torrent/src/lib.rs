@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use fluxa_common::{FluxaError, FluxaResult, TorrentFileEntry};
+use fluxa_common::{FluxaError, FluxaResult, ProxyConfig, TorrentFileEntry};
+use fluxa_engine::{build_http_client, HttpClientOptions};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -429,6 +430,7 @@ pub async fn download_torrent_via_webseed<F>(
     meta: &TorrentMeta,
     selected_indices: &[usize],
     sequential: bool,
+    proxy: Option<&ProxyConfig>,
     output_dir: &Path,
     mut on_progress: F,
 ) -> FluxaResult<u64>
@@ -441,10 +443,7 @@ where
         .ok_or_else(|| FluxaError::Protocol("No active peers or web seeds available".into()))?;
 
     let pieces = schedule_pieces_for_selected_files(meta, selected_indices, sequential);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|e| FluxaError::Network(e.to_string()))?;
+    let client = build_http_client(proxy, HttpClientOptions::default())?;
     let out_file = output_dir.join(&meta.name);
     let writer =
         fluxa_engine::PositionalFileWriter::open_or_create(&out_file, Some(meta.total_size))?;

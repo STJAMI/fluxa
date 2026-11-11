@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use fluxa_common::{
     brand::{APP_VERSION, EXTENSION_ID, GITHUB_RELEASES_API, NATIVE_HOST_NAME, URL_SCHEME},
-    AddDownloadRequest, FluxaError, FluxaResult, StartMode,
+    AddDownloadRequest, FluxaError, FluxaResult, ProxyConfig, StartMode,
 };
+use fluxa_engine::{build_http_client, HttpClientOptions};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -181,13 +182,21 @@ struct GithubReleaseDto {
 
 /// Queries the GitHub Releases API once a week (only when enabled in settings) and returns
 /// `Some((latest_version, html_url))` if a newer tag exists. Never auto-downloads anything (Blueprint §12).
-pub async fn check_github_release_if_newer(api_url_override: Option<&str>) -> Option<(String, String)> {
+pub async fn check_github_release_if_newer(
+    api_url_override: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+) -> Option<(String, String)> {
     let url = api_url_override.unwrap_or(GITHUB_RELEASES_API);
-    let client = reqwest::Client::builder()
-        .user_agent(format!("Fluxa/{APP_VERSION}"))
-        .timeout(Duration::from_secs(6))
-        .build()
-        .ok()?;
+    let ua = format!("Fluxa/{APP_VERSION}");
+    let client = build_http_client(
+        proxy,
+        HttpClientOptions {
+            user_agent: Some(&ua),
+            timeout: Some(Duration::from_secs(6)),
+            ..HttpClientOptions::default()
+        },
+    )
+    .ok()?;
 
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {

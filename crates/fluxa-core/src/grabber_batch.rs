@@ -15,9 +15,11 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use fluxa_common::{
     AppSettings, Category, DailyStats, DownloadItem, FluxaError, FluxaResult, GrabbedFileCandidate,
-    LinkCheckItem, QueueConfig, ScheduleConfig, SiteGrabberRequest, SiteRule,
+    LinkCheckItem, ProxyConfig, QueueConfig, ScheduleConfig, SiteGrabberRequest, SiteRule,
 };
-use fluxa_engine::{filename_from_url, parse_metalink_xml, probe_url};
+use fluxa_engine::{
+    build_http_client, filename_from_url, parse_metalink_xml, probe_url, HttpClientOptions,
+};
 use glob::Pattern;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -100,6 +102,7 @@ pub fn is_allowed_by_robots_txt(robots_txt: &str, url_path: &str) -> bool {
 pub async fn crawl_site_grabber(
     req: &SiteGrabberRequest,
     categories: &[Category],
+    proxy: Option<&ProxyConfig>,
 ) -> FluxaResult<Vec<GrabbedFileCandidate>> {
     let start_url =
         Url::parse(&req.start_url).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
@@ -107,10 +110,13 @@ pub async fn crawl_site_grabber(
     let max_depth = req.max_depth.clamp(1, 5);
     let max_files = req.max_files.clamp(1, 2000);
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| FluxaError::Network(e.to_string()))?;
+    let client = build_http_client(
+        proxy,
+        HttpClientOptions {
+            timeout: Some(Duration::from_secs(12)),
+            ..HttpClientOptions::default()
+        },
+    )?;
 
     let robots_txt = if req.respect_robots_txt {
         if let Ok(robots_url) = start_url.join("/robots.txt") {
@@ -304,14 +310,17 @@ pub fn match_category_for_extension(ext: &str, categories: &[Category]) -> Strin
 }
 
 /// Batch URL link checker (Blueprint §5: "Link checker and a batch URL tester to find dead links").
-pub async fn check_links_batch(urls: &[String]) -> Vec<LinkCheckItem> {
+pub async fn check_links_batch(
+    urls: &[String],
+    proxy: Option<&ProxyConfig>,
+) -> Vec<LinkCheckItem> {
     let mut out = Vec::with_capacity(urls.len());
     for u in urls {
         let trimmed = u.trim();
         if trimmed.is_empty() {
             continue;
         }
-        match probe_url(trimmed, &BTreeMap::new(), None, None).await {
+        match probe_url(trimmed, &BTreeMap::new(), None, None, proxy).await {
             Ok(p) => out.push(LinkCheckItem {
                 url: trimmed.to_string(),
                 alive: true,
@@ -475,7 +484,8 @@ mod tests {
             politeness_delay_ms: 0,
         };
 
-        let found = crawl_site_grabber(&req, &[]).await.unwrap();
+        let no_proxy = ProxyConfig::none();
+        let found = crawl_site_grabber(&req, &[], Some(&no_proxy)).await.unwrap();
         let urls: Vec<&str> = found.iter().map(|c| c.url.as_str()).collect();
         // `/site/private/secret.zip` must be excluded by robots.txt!
         assert!(!urls.iter().any(|u| u.contains("secret.zip")));

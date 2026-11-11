@@ -140,6 +140,9 @@ impl CoreManager {
                 if req.user_agent.is_none() {
                     req.user_agent = rule.user_agent;
                 }
+                if req.proxy.is_none() {
+                    req.proxy = rule.proxy;
+                }
                 if req.dir.is_none() {
                     req.dir = rule.default_dir;
                 }
@@ -155,11 +158,13 @@ impl CoreManager {
         let settings = self.db.load_settings()?;
         let categories = self.db.list_categories()?;
 
+        let effective_proxy = req.proxy.as_ref().unwrap_or(&settings.proxy);
         let probe_opt = probe_url(
             &req.url,
             &req.headers,
             req.cookies.as_deref(),
             req.user_agent.as_deref(),
+            Some(effective_proxy),
         )
         .await
         .ok();
@@ -300,6 +305,7 @@ impl CoreManager {
                 &item.url,
                 None,
                 &item.headers,
+                Some(&settings.proxy),
                 &out_path,
                 &limiter,
                 move |bytes, done_segs, total_segs| {
@@ -574,7 +580,15 @@ impl CoreManager {
                 headers,
                 cookies,
             } => {
-                let mut res = probe_url(&url, &headers, cookies.as_deref(), None).await?;
+                let settings = self.db.load_settings()?;
+                let mut res = probe_url(
+                    &url,
+                    &headers,
+                    cookies.as_deref(),
+                    None,
+                    Some(&settings.proxy),
+                )
+                .await?;
                 let cats = self.db.list_categories()?;
                 let ext = res
                     .file_name
@@ -831,12 +845,14 @@ impl CoreManager {
                 Ok(serde_json::to_value(urls).unwrap())
             }
             CoreCommand::CheckLinks { urls } => {
-                let checked = check_links_batch(&urls).await;
+                let settings = self.db.load_settings()?;
+                let checked = check_links_batch(&urls, Some(&settings.proxy)).await;
                 Ok(serde_json::to_value(checked).unwrap())
             }
             CoreCommand::PreviewSiteGrabber(req) => {
+                let settings = self.db.load_settings()?;
                 let cats = self.db.list_categories()?;
-                let preview = crawl_site_grabber(&req, &cats).await?;
+                let preview = crawl_site_grabber(&req, &cats, Some(&settings.proxy)).await?;
                 Ok(serde_json::to_value(preview).unwrap())
             }
             CoreCommand::ComputeFileChecksum { id, algo } => {
@@ -896,7 +912,7 @@ impl CoreManager {
                 let settings = self.db.load_settings()?;
                 if settings.weekly_update_check {
                     if let Some((latest_version, release_url)) =
-                        check_github_release_if_newer(None).await
+                        check_github_release_if_newer(None, Some(&settings.proxy)).await
                     {
                         self.emit(CoreEvent::UpdateNotice {
                             latest_version: latest_version.clone(),

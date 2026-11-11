@@ -261,6 +261,17 @@ pub struct ProxyConfig {
     pub password: Option<String>,
 }
 
+impl ProxyConfig {
+    pub fn none() -> Self {
+        Self {
+            kind: ProxyKind::None,
+            url: None,
+            username: None,
+            password: None,
+        }
+    }
+}
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {

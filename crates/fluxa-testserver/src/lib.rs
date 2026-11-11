@@ -58,6 +58,9 @@ pub fn expected_sha256_for_size(total_size: u64) -> String {
 pub struct HarnessControl {
     pub total_requests: AtomicUsize,
     pub range_requests: AtomicUsize,
+    pub proxy_requests: AtomicUsize,
+    pub proxy_targets: std::sync::Mutex<Vec<String>>,
+    pub proxy_auth_headers: std::sync::Mutex<Vec<String>>,
     pub drop_first_n_ranges: AtomicUsize,
     pub truncate_first_n_ranges: AtomicUsize,
     pub transient_503_count: AtomicUsize,
@@ -153,6 +156,26 @@ async fn handle_request(
     addr: SocketAddr,
 ) -> Result<Response<RespBody>, Infallible> {
     ctrl.total_requests.fetch_add(1, Ordering::SeqCst);
+    let host_hdr = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if req.uri().authority().is_some() || (!host_hdr.is_empty() && host_hdr != addr.to_string()) {
+        ctrl.proxy_requests.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = ctrl.proxy_targets.lock() {
+            guard.push(req.uri().to_string());
+        }
+        if let Some(pa) = req
+            .headers()
+            .get("proxy-authorization")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Ok(mut guard) = ctrl.proxy_auth_headers.lock() {
+                guard.push(pa.to_string());
+            }
+        }
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();

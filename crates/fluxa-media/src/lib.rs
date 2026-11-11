@@ -9,8 +9,8 @@ use std::process::Stdio;
 
 use aes::Aes128;
 use cipher::{BlockDecrypt, KeyInit};
-use fluxa_common::{FluxaError, FluxaResult, MediaFormatOption};
-use fluxa_engine::HierarchicalLimiter;
+use fluxa_common::{FluxaError, FluxaResult, MediaFormatOption, ProxyConfig};
+use fluxa_engine::{build_http_client, HierarchicalLimiter, HttpClientOptions};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -238,6 +238,7 @@ pub async fn download_hls_stream<F>(
     manifest_url: &str,
     preferred_variant_id: Option<&str>,
     headers: &BTreeMap<String, String>,
+    proxy: Option<&ProxyConfig>,
     output_path: &Path,
     limiter: &HierarchicalLimiter,
     mut on_progress: F,
@@ -245,20 +246,13 @@ pub async fn download_hls_stream<F>(
 where
     F: FnMut(u64, usize, usize) + Send,
 {
-    let mut hdr_map = reqwest::header::HeaderMap::new();
-    for (k, v) in headers {
-        if let (Ok(n), Ok(val)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            hdr_map.insert(n, val);
-        }
-    }
-    let client = reqwest::Client::builder()
-        .default_headers(hdr_map)
-        .no_proxy()
-        .build()
-        .map_err(|e| FluxaError::Network(e.to_string()))?;
+    let client = build_http_client(
+        proxy,
+        HttpClientOptions {
+            headers: Some(headers),
+            ..HttpClientOptions::default()
+        },
+    )?;
 
     let initial_text = client
         .get(manifest_url)
@@ -627,11 +621,13 @@ mod tests {
         let srv = TestServerHandle::start().await;
         let dir = tempfile::tempdir().unwrap();
         let out_file = dir.path().join("video.ts");
+        let no_proxy = ProxyConfig::none();
 
         let total = download_hls_stream(
             &srv.url("/hls/master.m3u8"),
             Some("1080p"),
             &BTreeMap::new(),
+            Some(&no_proxy),
             &out_file,
             &HierarchicalLimiter::default(),
             |_, _, _| {},

@@ -9,13 +9,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use fluxa_common::{
-    brand::DEFAULT_USER_AGENT, DownloadKind, FluxaError, FluxaResult, ProbeResult, StreamMode,
-};
+use fluxa_common::{DownloadKind, FluxaError, FluxaResult, ProbeResult, ProxyConfig, StreamMode};
 use percent_encoding::percent_decode_str;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use url::Url;
 
+use crate::downloader::{build_http_client, HttpClientOptions};
 use crate::storage_io::sanitize_windows_filename;
 
 /// Parses RFC 6266 `Content-Disposition` header, preferring `filename*=UTF-8''...` over `filename="..."`.
@@ -139,6 +137,7 @@ pub async fn probe_url(
     headers: &BTreeMap<String, String>,
     cookies: Option<&str>,
     user_agent: Option<&str>,
+    proxy: Option<&ProxyConfig>,
 ) -> FluxaResult<ProbeResult> {
     let parsed_url =
         Url::parse(url_str).map_err(|e| FluxaError::InvalidUrl(format!("{url_str}: {e}")))?;
@@ -193,32 +192,18 @@ pub async fn probe_url(
         }
     }
 
-    let mut req_headers = HeaderMap::new();
-    for (k, v) in headers {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            req_headers.insert(name, val);
-        }
-    }
-    if let Some(c) = cookies {
-        if !c.is_empty() {
-            if let Ok(val) = HeaderValue::from_str(c) {
-                req_headers.insert(reqwest::header::COOKIE, val);
-            }
-        }
-    }
-
-    let client = reqwest::Client::builder()
-        .user_agent(user_agent.unwrap_or(DEFAULT_USER_AGENT))
-        .default_headers(req_headers)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| FluxaError::Network(e.to_string()))?;
+    let client = build_http_client(
+        proxy,
+        HttpClientOptions {
+            headers: Some(headers),
+            cookies,
+            user_agent,
+            redirect_limit: Some(10),
+            connect_timeout: Some(Duration::from_secs(10)),
+            timeout: Some(Duration::from_secs(20)),
+            ..HttpClientOptions::default()
+        },
+    )?;
 
     let head_resp = client.head(url_str).send().await;
 
@@ -396,31 +381,56 @@ mod tests {
     #[tokio::test]
     async fn probe_detects_segmented_norange_chunked_and_redirects() {
         let srv = TestServerHandle::start().await;
+        let no_proxy = ProxyConfig::none();
 
-        let p_range = probe_url(&srv.url("/range/1048576"), &BTreeMap::new(), None, None)
-            .await
-            .unwrap();
+        let p_range = probe_url(
+            &srv.url("/range/1048576"),
+            &BTreeMap::new(),
+            None,
+            None,
+            Some(&no_proxy),
+        )
+        .await
+        .unwrap();
         assert_eq!(p_range.size, Some(1048576));
         assert!(p_range.accept_ranges);
         assert_eq!(p_range.mode, StreamMode::Segmented);
         assert_eq!(p_range.file_name, "test-1048576.bin");
 
-        let p_norange = probe_url(&srv.url("/norange/4096"), &BTreeMap::new(), None, None)
-            .await
-            .unwrap();
+        let p_norange = probe_url(
+            &srv.url("/norange/4096"),
+            &BTreeMap::new(),
+            None,
+            None,
+            Some(&no_proxy),
+        )
+        .await
+        .unwrap();
         assert_eq!(p_norange.size, Some(4096));
         assert!(!p_norange.accept_ranges);
         assert_eq!(p_norange.mode, StreamMode::Single);
 
-        let p_chunked = probe_url(&srv.url("/chunked/2048"), &BTreeMap::new(), None, None)
-            .await
-            .unwrap();
+        let p_chunked = probe_url(
+            &srv.url("/chunked/2048"),
+            &BTreeMap::new(),
+            None,
+            None,
+            Some(&no_proxy),
+        )
+        .await
+        .unwrap();
         assert_eq!(p_chunked.size, None);
         assert_eq!(p_chunked.mode, StreamMode::Chunked);
 
-        let p_redir = probe_url(&srv.url("/redirect/3/8192"), &BTreeMap::new(), None, None)
-            .await
-            .unwrap();
+        let p_redir = probe_url(
+            &srv.url("/redirect/3/8192"),
+            &BTreeMap::new(),
+            None,
+            None,
+            Some(&no_proxy),
+        )
+        .await
+        .unwrap();
         assert_eq!(p_redir.size, Some(8192));
         assert_eq!(p_redir.file_name, "final redirected file.bin");
     }
