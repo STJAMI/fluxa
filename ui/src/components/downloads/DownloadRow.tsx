@@ -97,6 +97,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     return (
       <>
         <div
+          data-testid={`download-row-${item.id}`}
           onClick={onSelect}
           onDoubleClick={handleDoubleClick}
           onContextMenu={handleContextMenu}
@@ -152,19 +153,23 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             </div>
 
             {/* Gradient Progress Bar */}
-            <div className="relative w-full h-1.5 bg-surface rounded-full overflow-hidden border border-border/40">
+            <div className="relative w-full h-2 bg-surface rounded-full overflow-hidden border border-border/40">
               <div
-                className={`h-full transition-all duration-200 rounded-full ${
+                className={`h-full transition-all duration-200 rounded-full relative overflow-hidden ${
                   item.status === 'completed'
                     ? 'bg-status-success'
                     : item.status === 'failed'
                     ? 'bg-status-error'
                     : item.status === 'paused'
                     ? 'bg-status-warning'
-                    : 'bg-gradient-progress'
+                    : 'bg-gradient-progress shadow-[0_0_8px_rgba(34,211,238,0.4)]'
                 }`}
                 style={{ width: `${percent}%` }}
-              />
+              >
+                {item.status === 'downloading' && (
+                  <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent animate-shimmer" />
+                )}
+              </div>
             </div>
 
             {/* Miniature IDM Segment Map */}
@@ -176,16 +181,24 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           </div>
 
           {/* Speed & ETA Column */}
-          <div className="flex items-center gap-6 justify-end w-48 shrink-0 pr-3 font-mono text-[11px] tabular-nums">
+          <div
+            data-testid="status-badge"
+            className="flex items-center gap-3 justify-end w-48 shrink-0 pr-3 font-mono text-[11px] tabular-nums"
+          >
             {item.status === 'downloading' ? (
-              <>
-                <span className="text-accent-secondary font-semibold">
-                  {formatSpeed(item.speed_bps)}
-                </span>
-                <span className="text-content-muted">
-                  {formatEta(item.eta_secs)}
-                </span>
-              </>
+              <div className="flex items-center gap-2">
+                <svg className="w-5 h-3 text-accent-secondary shrink-0 stroke-current opacity-80" viewBox="0 0 24 12" fill="none">
+                  <path d="M1 9 L6 7 L11 10 L16 3 L20 6 L23 1" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-accent-secondary font-semibold">
+                    {formatSpeed(item.speed_bps)}
+                  </span>
+                  <span className="text-content-muted">
+                    {formatEta(item.eta_secs)}
+                  </span>
+                </div>
+              </div>
             ) : item.status === 'completed' ? (
               <span className="text-status-success font-medium flex items-center gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />
@@ -204,6 +217,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
             {item.status === 'downloading' ? (
               <button
+                data-testid="pause-button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onPause(item.id);
@@ -215,6 +229,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               </button>
             ) : item.status === 'completed' ? (
               <button
+                data-testid="folder-button"
                 onClick={handleOpenFolder}
                 className="glass-btn h-7 w-7 p-0 rounded-control text-content-secondary hover:text-accent-primary hover:bg-surface-hover"
                 title="Open Folder"
@@ -223,6 +238,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               </button>
             ) : (
               <button
+                data-testid="resume-button"
                 onClick={(e) => {
                   e.stopPropagation();
                   item.status === 'failed' ? onRetry(item.id) : onResume(item.id);
@@ -235,6 +251,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             )}
 
             <button
+              data-testid="details-button"
               onClick={(e) => {
                 e.stopPropagation();
                 onOpenDrawer(item.id);
@@ -246,6 +263,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             </button>
 
             <button
+              data-testid="delete-button"
               onClick={(e) => {
                 e.stopPropagation();
                 onDelete(item.id, false);

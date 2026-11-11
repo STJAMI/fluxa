@@ -161,6 +161,7 @@ export const TopBar: React.FC = () => {
 
         {/* Settings button */}
         <button
+          data-testid="settings-button"
           onClick={() => setSettingsOpen(true)}
           className="glass-btn h-9 w-9 p-0 rounded-control text-content-secondary hover:text-content-primary"
           title="Settings (Ctrl+,)"

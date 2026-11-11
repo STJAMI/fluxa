@@ -168,7 +168,7 @@ export const DetailDrawer: React.FC = () => {
   };
 
   return (
-    <aside className="w-96 border-l border-border bg-surface backdrop-blur-glass flex flex-col h-full shrink-0 select-none z-20 animate-in slide-in-from-right-4 duration-200">
+    <aside data-testid="detail-drawer" className="w-96 border-l border-border bg-surface backdrop-blur-glass flex flex-col h-full shrink-0 select-none z-20 animate-in slide-in-from-right-4 duration-200">
       {/* Drawer Header */}
       <div className="h-14 border-b border-border bg-surface px-4 flex items-center justify-between select-none shrink-0">
         <div className="flex flex-col truncate pr-2">
@@ -181,6 +181,7 @@ export const DetailDrawer: React.FC = () => {
         </div>
 
         <button
+          data-testid="close-drawer-button"
           onClick={closeDrawer}
           className="glass-btn h-8 w-8 p-0 rounded-control text-content-muted hover:text-content-primary shrink-0"
           title="Close details"
@@ -190,10 +191,11 @@ export const DetailDrawer: React.FC = () => {
       </div>
 
       {/* Drawer Tabs */}
-      <div className="flex border-b border-border bg-surface/50 text-xs shrink-0 px-2 pt-1 gap-1">
+      <div className="flex border-b border-border bg-surface/50 text-xs shrink-0 px-2 pt-1 gap-1 overflow-x-auto whitespace-nowrap scrollbar-none">
         <button
+          data-testid="tab-overview"
           onClick={() => setActiveTab('overview')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
             activeTab === 'overview'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
@@ -206,8 +208,9 @@ export const DetailDrawer: React.FC = () => {
         </button>
 
         <button
+          data-testid="tab-segments"
           onClick={() => setActiveTab('segments')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
             activeTab === 'segments'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
@@ -220,8 +223,9 @@ export const DetailDrawer: React.FC = () => {
         </button>
 
         <button
+          data-testid="tab-headers"
           onClick={() => setActiveTab('headers')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
             activeTab === 'headers'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
@@ -234,8 +238,9 @@ export const DetailDrawer: React.FC = () => {
         </button>
 
         <button
+          data-testid="tab-checksum"
           onClick={() => setActiveTab('checksum')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
             activeTab === 'checksum'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
@@ -248,8 +253,9 @@ export const DetailDrawer: React.FC = () => {
         </button>
 
         <button
+          data-testid="tab-meta"
           onClick={() => setActiveTab('meta')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
             activeTab === 'meta'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
