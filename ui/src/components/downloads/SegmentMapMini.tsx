@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React from 'react';
 import { SegmentView } from '../../lib/types.gen';
 
 interface SegmentMapMiniProps {
@@ -9,62 +9,43 @@ interface SegmentMapMiniProps {
 
 export const SegmentMapMini: React.FC<SegmentMapMiniProps> = ({
   segments,
-  totalSize,
   className = '',
 }) => {
-  // If no segments or size, return null
-  if (!segments || segments.length === 0 || !totalSize || totalSize <= 0) {
+  if (!segments || segments.length === 0) {
     return null;
   }
 
-  // Calculate normalized segments
-  const renderedSegments = useMemo(() => {
-    return segments.map((seg) => {
-      const segLength = seg.end - seg.start + 1;
-      const leftPct = (seg.start / totalSize) * 100;
-      const widthPct = Math.max(0.5, (segLength / totalSize) * 100);
-      const downloadedRatio = segLength > 0 ? Math.min(1, seg.downloaded / segLength) : 0;
-      const downloadedWidthPct = widthPct * downloadedRatio;
-
-      return {
-        idx: seg.idx,
-        leftPct,
-        widthPct,
-        downloadedWidthPct,
-        active: seg.active,
-      };
-    });
-  }, [segments, totalSize]);
+  // Max 8 visible connection lanes, 2px each
+  const visibleSegments = segments.slice(0, 8);
 
   return (
     <div
-      className={`relative w-full h-1.5 bg-surface rounded-full overflow-hidden border border-border/40 ${className}`}
-      title={`${segments.length} active connection segments`}
+      className={`grid gap-1 items-center mt-1 ${className}`}
+      style={{ gridTemplateColumns: `repeat(${visibleSegments.length}, minmax(0, 1fr))` }}
+      title={`${segments.length} parallel connection lanes`}
     >
-      {renderedSegments.map((seg) => (
-        <React.Fragment key={seg.idx}>
-          {/* Segment track background */}
+      {visibleSegments.map((seg) => {
+        const segLen = seg.end - seg.start + 1;
+        const pct = segLen > 0 ? Math.min(100, Math.round((seg.downloaded / segLen) * 100)) : 0;
+
+        return (
           <div
-            className="absolute top-0 bottom-0 bg-surface-active"
-            style={{
-              left: `${seg.leftPct}%`,
-              width: `${seg.widthPct}%`,
-            }}
-          />
-          {/* Downloaded part */}
-          <div
-            className={`absolute top-0 bottom-0 transition-all duration-150 ${
-              seg.active
-                ? 'bg-gradient-accent shadow-sm'
-                : 'bg-accent-primary/60'
-            }`}
-            style={{
-              left: `${seg.leftPct}%`,
-              width: `${seg.downloadedWidthPct}%`,
-            }}
-          />
-        </React.Fragment>
-      ))}
+            key={seg.idx}
+            className="h-[2px] bg-surface-active/80 rounded-full overflow-hidden border border-border/20 relative"
+          >
+            <div
+              className={`h-full transition-all duration-150 rounded-full ${
+                seg.active
+                  ? 'bg-gradient-accent shadow-[0_0_4px_rgba(34,211,238,0.5)]'
+                  : pct >= 100
+                  ? 'bg-status-success'
+                  : 'bg-accent-primary/40'
+              }`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 };

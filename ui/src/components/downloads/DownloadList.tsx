@@ -137,7 +137,7 @@ export const DownloadList: React.FC = () => {
         <div className="w-1/3 min-w-[220px] max-w-sm">File Name</div>
         <div className="flex-1 max-w-md px-4">Progress & Segments</div>
         <div className="w-48 text-right pr-3">Speed / ETA</div>
-        <div className="w-20 text-right">Actions</div>
+        <div className="w-20 shrink-0" />
       </div>
 
       {/* Virtualized Container */}

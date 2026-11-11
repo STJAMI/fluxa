@@ -1,5 +1,5 @@
 import React from 'react';
-import { HardDrive, FolderOpen, ShieldCheck } from 'lucide-react';
+import { FolderOpen, ShieldCheck, Globe } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
 
@@ -13,11 +13,21 @@ export const StatusBar: React.FC = () => {
     }
   };
 
+  const getProxyLabel = () => {
+    const kind = settings.proxy?.kind;
+    if (kind === 'system') return 'System proxy';
+    if (kind === 'none') return 'No proxy';
+    if (kind === 'http') return 'HTTP proxy';
+    if (kind === 'https') return 'HTTPS proxy';
+    if (kind === 'socks5') return 'SOCKS5 proxy';
+    return 'No proxy';
+  };
+
   return (
     <footer className="h-7 border-t border-border bg-surface/90 backdrop-blur-glass flex items-center justify-between px-3 text-[11px] text-content-muted select-none shrink-0 z-10">
       {/* Left: Counts and Selection status */}
       <div className="flex items-center gap-3">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 whitespace-nowrap">
           <span className={`w-1.5 h-1.5 rounded-full ${activeCount > 0 ? 'bg-status-success animate-pulse' : 'bg-content-muted'}`} />
           <span className="text-content-secondary font-medium">
             {activeCount} active
@@ -28,17 +38,17 @@ export const StatusBar: React.FC = () => {
         {selectedIds.length > 0 && (
           <>
             <span className="text-border">|</span>
-            <span className="text-accent-primary font-medium">
+            <span className="text-accent-primary font-medium whitespace-nowrap">
               {selectedIds.length} selected
             </span>
           </>
         )}
       </div>
 
-      {/* Right: Path reveal & Antivirus status */}
+      {/* Right: Path reveal, Antivirus status & Proxy */}
       <div className="flex items-center gap-3">
         {settings.antivirus_enabled && (
-          <div className="flex items-center gap-1 text-content-muted" title="Defender antivirus scanning enabled">
+          <div className="flex items-center gap-1 text-content-muted whitespace-nowrap" title="Defender antivirus scanning enabled">
             <ShieldCheck className="w-3.5 h-3.5 text-status-success" />
             <span className="hidden sm:inline">Protected</span>
           </div>
@@ -53,9 +63,9 @@ export const StatusBar: React.FC = () => {
           <span className="truncate">{settings.default_download_dir || 'Downloads'}</span>
         </button>
 
-        <div className="flex items-center gap-1 text-content-muted">
-          <HardDrive className="w-3.5 h-3.5" />
-          <span>Offline</span>
+        <div className="flex items-center gap-1 text-content-muted whitespace-nowrap" title={`Proxy: ${getProxyLabel()}`}>
+          <Globe className="w-3.5 h-3.5 shrink-0" />
+          <span>{getProxyLabel()}</span>
         </div>
       </div>
     </footer>
