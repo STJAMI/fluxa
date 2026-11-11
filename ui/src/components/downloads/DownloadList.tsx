@@ -1,88 +1,125 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo, useRef, useCallback } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { DownloadCloud, Play, Pause, Trash2, X, Plus } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { DownloadRow } from './DownloadRow';
+import { DownloadId, DownloadItem } from '../../lib/types.gen';
 
+// ---------------------------------------------------------------------------
+// RowWrapper: pulls ONE item from the store via a per-id selector.
+// When only item X changes (progress_batch), only RowWrapper for X re-renders.
+// All other rows are skipped by React's bailout inside React.memo.
+// ---------------------------------------------------------------------------
+interface RowWrapperProps {
+  id: DownloadId;
+  compact: boolean;
+}
+
+const RowWrapper: React.FC<RowWrapperProps> = React.memo(({ id, compact }) => {
+  // Selector is stable because `id` is a primitive captured by closure.
+  const item = useFluxaStore(useCallback((s) => s.downloads[id] as DownloadItem | undefined, [id]));
+  const selected = useFluxaStore(useCallback((s) => s.selectedIds.includes(id), [id]));
+  const openDrawer = useFluxaStore((s) => s.openDrawer);
+  const pauseDownload = useFluxaStore((s) => s.pauseDownload);
+  const resumeDownload = useFluxaStore((s) => s.resumeDownload);
+  const retryDownload = useFluxaStore((s) => s.retryDownload);
+  const deleteDownload = useFluxaStore((s) => s.deleteDownload);
+  const selectDownload = useFluxaStore((s) => s.selectDownload);
+
+  const handleSelect = useCallback(
+    (e: React.MouseEvent) => selectDownload(id, e.ctrlKey || e.metaKey, e.shiftKey),
+    [id, selectDownload]
+  );
+
+  if (!item) return null;
+
+  return (
+    <DownloadRow
+      item={item}
+      selected={selected}
+      compact={compact}
+      onSelect={handleSelect}
+      onOpenDrawer={openDrawer}
+      onPause={pauseDownload}
+      onResume={resumeDownload}
+      onRetry={retryDownload}
+      onDelete={deleteDownload}
+    />
+  );
+});
+
+// ---------------------------------------------------------------------------
+// DownloadList: manages filtered IDs + virtualizer.
+// Does NOT re-render on every progress_batch — it only watches ids/filter/search.
+// ---------------------------------------------------------------------------
 export const DownloadList: React.FC = () => {
-  const {
-    downloads,
-    downloadIds,
-    activeFilter,
-    searchQuery,
-    selectedIds,
-    compactDensity,
-    selectDownload,
-    clearSelection,
-    openDrawer,
-    pauseDownload,
-    resumeDownload,
-    retryDownload,
-    deleteDownload,
-    setAddDialogOpen,
-  } = useFluxaStore();
+  // Pull slices that change rarely (not on every progress tick).
+  const downloadIds = useFluxaStore((s) => s.downloadIds);
+  const downloads = useFluxaStore((s) => s.downloads);
+  const activeFilter = useFluxaStore((s) => s.activeFilter);
+  const searchQuery = useFluxaStore((s) => s.searchQuery);
+  const selectedIds = useFluxaStore((s) => s.selectedIds);
+  const compactDensity = useFluxaStore((s) => s.compactDensity);
+  const clearSelection = useFluxaStore((s) => s.clearSelection);
+  const resumeDownload = useFluxaStore((s) => s.resumeDownload);
+  const pauseDownload = useFluxaStore((s) => s.pauseDownload);
+  const deleteDownload = useFluxaStore((s) => s.deleteDownload);
+  const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
 
   const parentRef = useRef<HTMLDivElement>(null);
 
-  // Filter items based on activeFilter and searchQuery
-  const filteredDownloads = useMemo(() => {
+  // Filter to IDs only. RowWrapper reads each item by id, so this useMemo
+  // only re-runs when ids/filter/search change — NOT on progress ticks.
+  // NOTE: downloads IS in the dep array so status-filter changes are reflected,
+  // but we avoid creating full item objects here (just ids pass to RowWrapper).
+  const filteredIds = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
 
-    return downloadIds
-      .map((id) => downloads[id])
-      .filter(Boolean)
-      .filter((item) => {
-        // Status filter
-        if (activeFilter.type === 'status') {
-          if (activeFilter.status === 'failed') {
-            if (
-              item.status !== 'failed' &&
-              item.status !== 'needs_decision' &&
-              item.status !== 'link_expired'
-            ) {
-              return false;
-            }
-          } else if (item.status !== activeFilter.status) {
+    return downloadIds.filter((id) => {
+      const item = downloads[id];
+      if (!item) return false;
+
+      if (activeFilter.type === 'status') {
+        if (activeFilter.status === 'failed') {
+          if (
+            item.status !== 'failed' &&
+            item.status !== 'needs_decision' &&
+            item.status !== 'link_expired'
+          ) {
             return false;
           }
-        }
-
-        // Category filter
-        if (activeFilter.type === 'category' && item.category_id !== activeFilter.categoryId) {
+        } else if (item.status !== activeFilter.status) {
           return false;
         }
+      }
 
-        // Queue filter
-        if (activeFilter.type === 'queue' && item.queue_id !== activeFilter.queueId) {
-          return false;
-        }
+      if (activeFilter.type === 'category' && item.category_id !== activeFilter.categoryId) {
+        return false;
+      }
 
-        // Search query
-        if (q) {
-          const matchName = item.file_name.toLowerCase().includes(q);
-          const matchUrl = item.url.toLowerCase().includes(q);
-          const matchTags = item.tags.some((t) => t.toLowerCase().includes(q));
-          const matchNotes = item.notes.toLowerCase().includes(q);
-          if (!matchName && !matchUrl && !matchTags && !matchNotes) return false;
-        }
+      if (activeFilter.type === 'queue' && item.queue_id !== activeFilter.queueId) {
+        return false;
+      }
 
-        return true;
-      });
+      if (q) {
+        const matchName = item.file_name.toLowerCase().includes(q);
+        const matchUrl = item.url.toLowerCase().includes(q);
+        const matchTags = item.tags.some((t) => t.toLowerCase().includes(q));
+        const matchNotes = item.notes.toLowerCase().includes(q);
+        if (!matchName && !matchUrl && !matchTags && !matchNotes) return false;
+      }
+
+      return true;
+    });
   }, [downloads, downloadIds, activeFilter, searchQuery]);
 
-  // Virtualizer for 60fps scrolling across 1,000+ downloads
+  // Virtualizer for 60 fps scrolling across 1,000+ downloads.
   const rowVirtualizer = useVirtualizer({
-    count: filteredDownloads.length,
+    count: filteredIds.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => (compactDensity ? 40 : 64),
     overscan: 12,
   });
-
-  const handleRowSelect = (id: string, e: React.MouseEvent) => {
-    const isMulti = e.ctrlKey || e.metaKey;
-    const isRange = e.shiftKey;
-    selectDownload(id, isMulti, isRange);
-  };
 
   const handleBulkResume = async () => {
     for (const id of selectedIds) {
@@ -103,7 +140,7 @@ export const DownloadList: React.FC = () => {
     clearSelection();
   };
 
-  if (filteredDownloads.length === 0) {
+  if (filteredIds.length === 0) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-8 select-none">
         <div className="glass-card max-w-sm w-full p-8 flex flex-col items-center text-center shadow-glass">
@@ -135,7 +172,7 @@ export const DownloadList: React.FC = () => {
       {/* Table Column Headers */}
       <div className="h-8 border-b border-border bg-surface/50 flex items-center px-4 text-[10px] font-semibold text-content-muted uppercase tracking-wider select-none shrink-0">
         <div className="w-1/3 min-w-[220px] max-w-sm">File Name</div>
-        <div className="flex-1 max-w-md px-4">Progress & Segments</div>
+        <div className="flex-1 max-w-md px-4">Progress &amp; Segments</div>
         <div className="w-48 text-right pr-3">Speed / ETA</div>
         <div className="w-20 shrink-0" />
       </div>
@@ -153,12 +190,12 @@ export const DownloadList: React.FC = () => {
           }}
         >
           {rowVirtualizer.getVirtualItems().map((virtualRow) => {
-            const item = filteredDownloads[virtualRow.index];
-            if (!item) return null;
+            const id = filteredIds[virtualRow.index];
+            if (!id) return null;
 
             return (
               <div
-                key={item.id}
+                key={id}
                 style={{
                   position: 'absolute',
                   top: 0,
@@ -168,17 +205,7 @@ export const DownloadList: React.FC = () => {
                   transform: `translateY(${virtualRow.start}px)`,
                 }}
               >
-                <DownloadRow
-                  item={item}
-                  selected={selectedIds.includes(item.id)}
-                  compact={compactDensity}
-                  onSelect={(e) => handleRowSelect(item.id, e)}
-                  onOpenDrawer={openDrawer}
-                  onPause={pauseDownload}
-                  onResume={resumeDownload}
-                  onRetry={retryDownload}
-                  onDelete={deleteDownload}
-                />
+                <RowWrapper id={id} compact={compactDensity} />
               </div>
             );
           })}

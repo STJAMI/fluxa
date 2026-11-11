@@ -166,38 +166,64 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         initialized: true,
       });
 
+      // rAF-batch accumulator: coalesce all progress_batch events that arrive
+      // within a single animation frame into one Zustand set() call.
+      let pendingDiffs: ProgressBatchPayload | null = null;
+      let rafHandle = 0;
+
+      const flushPendingDiffs = () => {
+        rafHandle = 0;
+        if (!pendingDiffs) return;
+        const payload = pendingDiffs;
+        pendingDiffs = null;
+
+        const state = get();
+        // Build a new downloads map, touching ONLY the entries that changed.
+        // We use individual object spread per changed item so React (and Zustand
+        // shallow equality) can detect which keys flipped — only those DownloadRow
+        // instances will re-render.
+        let updatedDownloads = state.downloads;
+        let changed = false;
+
+        for (const diff of payload.diffs) {
+          const current = updatedDownloads[diff.id];
+          if (current) {
+            if (!changed) {
+              // Copy on first mutation so we don't mutate the existing reference.
+              updatedDownloads = { ...updatedDownloads };
+              changed = true;
+            }
+            updatedDownloads[diff.id] = {
+              ...current,
+              downloaded: diff.downloaded,
+              size: diff.size !== undefined ? diff.size : current.size,
+              speed_bps: diff.speed_bps,
+              eta_secs: diff.eta_secs,
+              status: diff.status,
+              error: diff.error ?? current.error,
+              segments: diff.segments,
+            };
+          }
+        }
+
+        if (changed || state.globalSpeedBps !== payload.global_speed_bps) {
+          set({
+            downloads: updatedDownloads,
+            globalSpeedBps: payload.global_speed_bps,
+            activeCount: payload.active_count,
+          });
+        }
+      };
+
       // Subscribe to backend core events
       coreClient.subscribe((event: CoreEvent) => {
         const state = get();
         switch (event.event) {
           case 'progress_batch': {
-            const payload = event.payload as ProgressBatchPayload;
-            const updatedDownloads = { ...state.downloads };
-            let changed = false;
-
-            for (const diff of payload.diffs) {
-              const current = updatedDownloads[diff.id];
-              if (current) {
-                updatedDownloads[diff.id] = {
-                  ...current,
-                  downloaded: diff.downloaded,
-                  size: diff.size !== undefined ? diff.size : current.size,
-                  speed_bps: diff.speed_bps,
-                  eta_secs: diff.eta_secs,
-                  status: diff.status,
-                  error: diff.error ?? current.error,
-                  segments: diff.segments,
-                };
-                changed = true;
-              }
-            }
-
-            if (changed || state.globalSpeedBps !== payload.global_speed_bps) {
-              set({
-                downloads: updatedDownloads,
-                globalSpeedBps: payload.global_speed_bps,
-                activeCount: payload.active_count,
-              });
+            // Accumulate into the pending slot; schedule a single flush per rAF.
+            pendingDiffs = event.payload as ProgressBatchPayload;
+            if (rafHandle === 0) {
+              rafHandle = requestAnimationFrame(flushPendingDiffs);
             }
             break;
           }

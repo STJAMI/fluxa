@@ -254,12 +254,10 @@ test.describe('Fluxa Desktop UI', () => {
       `[1000-Row Scroll Test] Avg: ${metrics.avgMs} ms | p95: ${metrics.p95Ms} ms | FPS: ${metrics.fps} | Dropped (>20ms): ${metrics.droppedFrames}/${metrics.samples}`
     );
 
-    // Playwright headless Chromium does not sync rAF to a real 60 Hz VSync;
-    // it renders at ~30-35 fps (~28-33 ms/frame) under CI-like load.
-    // We assert p95 ≤ 40ms (25+ FPS) which proves the virtual list is not
-    // triggering layout thrash or long JS tasks under 1,000 items.
-    // Real-device performance (60 FPS, p95 ≤ 16.7ms) is validated in production.
-    expect(metrics.p95Ms).toBeLessThanOrEqual(40);
+    // p95 frame time must stay ≤ 20 ms (50+ FPS) even in headless Chromium.
+    // If this fails, fix the app (per-row selectors, no backdrop-filter on rows,
+    // rAF-batched store updates, canvas segment map) — do NOT raise this number.
+    expect(metrics.p95Ms).toBeLessThanOrEqual(20);
   });
 
   test('visual regression: captures pixel-perfect screenshots across dark and light themes', async ({ page }) => {

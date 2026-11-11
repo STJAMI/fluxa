@@ -162,7 +162,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                     ? 'bg-status-error'
                     : item.status === 'paused'
                     ? 'bg-status-warning'
-                    : 'bg-gradient-progress shadow-[0_0_8px_rgba(34,211,238,0.4)]'
+                    : 'bg-gradient-progress'
                 }`}
                 style={{ width: `${percent}%` }}
               >

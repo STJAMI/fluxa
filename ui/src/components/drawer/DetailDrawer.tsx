@@ -29,6 +29,9 @@ export const DetailDrawer: React.FC = () => {
   // Speed history for canvas chart (last 30 samples)
   const [speedHistory, setSpeedHistory] = useState<number[]>([]);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  // Throttle canvas redraws to ≤ 2 Hz (500 ms) to avoid re-painting the
+  // speed graph on every rAF tick while the drawer is open.
+  const lastDrawRef = useRef<number>(0);
 
   // Checksum computation state
   const [checksumAlgo, setChecksumAlgo] = useState<ChecksumAlgo>('sha256');
@@ -62,9 +65,13 @@ export const DetailDrawer: React.FC = () => {
     });
   }, [item?.speed_bps]);
 
-  // Draw real-time canvas speed graph
+  // Draw real-time canvas speed graph — throttled to 2 Hz.
   useEffect(() => {
     if (activeTab !== 'overview' || !canvasRef.current || speedHistory.length === 0) return;
+
+    const now = performance.now();
+    if (now - lastDrawRef.current < 500) return; // skip if < 500 ms since last draw
+    lastDrawRef.current = now;
 
     const canvas = canvasRef.current;
     const ctx = canvas.getContext('2d');
