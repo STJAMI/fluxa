@@ -48,10 +48,17 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
         e.preventDefault();
         selectAll();
       }
-      // Escape -> Close drawer or clear selection
+      // Escape -> Close drawer or clear selection (priority order: modal dialogs handle themselves, then drawer, then selection)
       if (e.key === 'Escape') {
-        closeDrawer();
-        clearSelection();
+        const state = useFluxaStore.getState();
+        if (state.addDialogOpen || state.settingsOpen) {
+          return;
+        }
+        if (state.activeDrawerId) {
+          closeDrawer();
+        } else if (state.selectedIds.length > 0) {
+          clearSelection();
+        }
       }
       // Delete -> Delete selected downloads
       if (e.key === 'Delete' && selectedIds.length > 0 && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
@@ -98,13 +105,22 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
       onDrop={handleDrop}
       className="relative flex flex-col h-screen w-screen overflow-hidden bg-base text-content-primary border border-border rounded-none"
     >
+      {/* Ambient background depth blobs */}
+      <div className="absolute inset-0 overflow-hidden pointer-events-none z-0">
+        <div className="absolute -top-32 -left-32 w-96 h-96 rounded-full bg-accent-primary opacity-5 blur-3xl animate-blob-drift" />
+        <div className="absolute top-1/3 -right-32 w-96 h-96 rounded-full bg-accent-secondary opacity-5 blur-3xl animate-blob-drift-reverse" />
+        <div className="absolute -bottom-32 left-1/3 w-96 h-96 rounded-full bg-accent-primary opacity-5 blur-3xl" />
+      </div>
+
       {/* Top Header */}
       <TopBar />
 
       {/* Main Content Area */}
-      <div className="flex-1 flex overflow-hidden relative">
+      <div className="flex-1 flex overflow-hidden relative z-10">
         <Sidebar />
-        <main className="flex-1 flex flex-col overflow-hidden relative bg-base/50">
+        <main className="flex-1 flex flex-col overflow-hidden relative bg-surface backdrop-blur-glass">
+          {/* Visually hidden H1 inside main landmark for accessibility */}
+          <h1 className="sr-only">Fluxa Download Manager</h1>
           {children}
         </main>
       </div>

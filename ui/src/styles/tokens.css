@@ -1,40 +1,40 @@
-/* Fluxa Design Tokens — Direct from Blueprint §7.2 */
+/* Fluxa Design Tokens — Blueprint §7.2 with WCAG AA Contrast Optimization */
 
 :root,
 :root[data-theme="dark"] {
   /* Dark Theme Tokens */
   --bg-base: #0B0D14;
-  --glass-surface: rgba(24, 28, 42, 0.55);
-  --glass-surface-hover: rgba(35, 41, 62, 0.65);
-  --glass-surface-active: rgba(45, 53, 80, 0.75);
-  --glass-surface-elevated: rgba(30, 36, 56, 0.70);
+  --glass-surface: rgba(18, 22, 34, 0.88);
+  --glass-surface-hover: rgba(30, 36, 56, 0.92);
+  --glass-surface-active: rgba(40, 48, 72, 0.95);
+  --glass-surface-elevated: rgba(26, 32, 48, 0.92);
 
-  --glass-border: rgba(255, 255, 255, 0.10);
-  --glass-border-hover: rgba(255, 255, 255, 0.18);
-  --glass-border-focus: rgba(124, 92, 255, 0.50);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-border-hover: rgba(255, 255, 255, 0.22);
+  --glass-border-focus: rgba(124, 92, 255, 0.55);
 
-  --text-primary: #EEF1FA;
-  --text-secondary: #9AA3B8;
-  --text-muted: #64748B;
+  --text-primary: #F8FAFC;
+  --text-secondary: #CBD5E1;
+  --text-muted: #94A3B8;
 
-  --accent-primary: #7C5CFF;
-  --accent-hover: #6A4BFF;
+  --accent-primary: #9D80FF;
+  --accent-hover: #8C6DFF;
   --accent-secondary: #22D3EE;
 
   --success: #34D399;
   --warning: #FBBF24;
   --error: #F87171;
 
-  --status-downloading: #7C5CFF;
+  --status-downloading: #9D80FF;
   --status-completed: #34D399;
   --status-paused: #FBBF24;
   --status-failed: #F87171;
-  --status-queued: #9AA3B8;
+  --status-queued: #CBD5E1;
 
-  --gradient-accent: linear-gradient(135deg, #7C5CFF 0%, #22D3EE 100%);
-  --gradient-accent-hover: linear-gradient(135deg, #8B6EFE 0%, #38BDF8 100%);
-  --gradient-progress: linear-gradient(90deg, #7C5CFF 0%, #22D3EE 100%);
-  --gradient-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.0) 100%);
+  --gradient-accent: linear-gradient(135deg, #9D80FF 0%, #22D3EE 100%);
+  --gradient-accent-hover: linear-gradient(135deg, #AE95FF 0%, #38BDF8 100%);
+  --gradient-progress: linear-gradient(90deg, #9D80FF 0%, #22D3EE 100%);
+  --gradient-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.0) 100%);
 
   color-scheme: dark;
 }
@@ -42,18 +42,18 @@
 :root[data-theme="light"] {
   /* Light Theme Tokens */
   --bg-base: #F4F6FB;
-  --glass-surface: rgba(255, 255, 255, 0.65);
-  --glass-surface-hover: rgba(255, 255, 255, 0.85);
-  --glass-surface-active: rgba(240, 243, 250, 0.95);
-  --glass-surface-elevated: rgba(255, 255, 255, 0.80);
+  --glass-surface: rgba(255, 255, 255, 0.92);
+  --glass-surface-hover: rgba(248, 250, 252, 0.96);
+  --glass-surface-active: rgba(241, 245, 249, 0.98);
+  --glass-surface-elevated: rgba(255, 255, 255, 0.96);
 
-  --glass-border: rgba(15, 23, 42, 0.08);
-  --glass-border-hover: rgba(15, 23, 42, 0.16);
-  --glass-border-focus: rgba(106, 75, 255, 0.50);
+  --glass-border: rgba(15, 23, 42, 0.10);
+  --glass-border-hover: rgba(15, 23, 42, 0.18);
+  --glass-border-focus: rgba(106, 75, 255, 0.55);
 
   --text-primary: #0F172A;
-  --text-secondary: #526077;
-  --text-muted: #94A3B8;
+  --text-secondary: #334155;
+  --text-muted: #64748B;
 
   --accent-primary: #6A4BFF;
   --accent-hover: #5835EB;
@@ -67,12 +67,12 @@
   --status-completed: #10B981;
   --status-paused: #D97706;
   --status-failed: #DC2626;
-  --status-queued: #526077;
+  --status-queued: #475569;
 
   --gradient-accent: linear-gradient(135deg, #6A4BFF 0%, #0EA5C6 100%);
   --gradient-accent-hover: linear-gradient(135deg, #7B5EFF 0%, #0284C7 100%);
   --gradient-progress: linear-gradient(90deg, #6A4BFF 0%, #0EA5C6 100%);
-  --gradient-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.2) 100%);
+  --gradient-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0.3) 100%);
 
   color-scheme: light;
 }
