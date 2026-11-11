@@ -31,6 +31,19 @@ export const SettingsModal: React.FC = () => {
     setLocalSettings(settings);
   }, [settings]);
 
+  React.useEffect(() => {
+    if (!settingsOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSettingsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [settingsOpen, setSettingsOpen]);
+
   if (!settingsOpen) return null;
 
   const handlePickDirectory = async () => {
@@ -79,7 +92,7 @@ export const SettingsModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-base/60 backdrop-blur-sm select-none animate-in fade-in duration-150">
-      <div className="glass-panel w-full max-w-2xl h-[580px] rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+      <div data-testid="settings-modal" className="glass-panel w-full max-w-2xl h-[580px] rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
         {/* Header */}
         <div className="h-12 border-b border-border bg-surface px-4 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">

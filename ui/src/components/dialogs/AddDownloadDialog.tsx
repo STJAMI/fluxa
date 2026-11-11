@@ -51,9 +51,18 @@ export const AddDownloadDialog: React.FC = () => {
   // Submitting
   const [submitting, setSubmitting] = useState(false);
 
-  // Auto-fill from clipboard on open
+  // Auto-fill from clipboard on open and handle Escape key
   useEffect(() => {
     if (!addDialogOpen) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
 
     setDestinationDir(settings.default_download_dir);
     setConnections(settings.default_connections || 8);
@@ -71,6 +80,10 @@ export const AddDownloadDialog: React.FC = () => {
     };
 
     tryReadClipboard();
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
   }, [addDialogOpen, settings.default_download_dir, settings.default_connections]);
 
   const handleProbe = async (targetUrl?: string) => {
@@ -195,7 +208,7 @@ export const AddDownloadDialog: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-base/60 backdrop-blur-sm animate-in fade-in duration-150">
-      <div className="glass-panel w-full max-w-xl rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+      <div data-testid="add-download-dialog" className="glass-panel w-full max-w-xl rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
         {/* Dialog Header */}
         <div className="h-12 border-b border-border bg-surface px-4 flex items-center justify-between select-none">
           <div className="flex items-center gap-2">
@@ -454,7 +467,7 @@ export const AddDownloadDialog: React.FC = () => {
                     type="text"
                     value={expectedChecksum}
                     onChange={(e) => setExpectedChecksum(e.target.value)}
-                    placeholder="Paste hash to auto-verify"
+                    placeholder="Paste SHA-256 hash"
                     className="flex-1 glass-input text-xs font-mono"
                   />
                 </div>

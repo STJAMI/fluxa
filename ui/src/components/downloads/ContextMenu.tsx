@@ -46,14 +46,18 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
 
     document.addEventListener('mousedown', handleClickOutside);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [onClose]);
 
@@ -81,6 +85,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   return (
     <div
       ref={menuRef}
+      data-testid="context-menu"
       style={{ left: `${adjustedX}px`, top: `${adjustedY}px` }}
       className="fixed z-50 w-52 glass-panel shadow-glass rounded-control py-1 text-xs select-none border border-border animate-in fade-in zoom-in-95 duration-100"
     >
