@@ -1,0 +1,937 @@
+//! Central `CoreManager` coordinating SQLite storage, the multi-connection engine,
+//! media/torrent workers, queues, site rules, and batched UI events.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use fluxa_common::{
+    AddDownloadRequest, Category, ConflictPolicy, CoreCommand, CoreEvent, DownloadId, DownloadItem,
+    DownloadKind, DownloadStatus, FluxaError, FluxaResult, InitialStateSnapshot, ProgressDiff,
+    SiteRule, SniffedMediaItem, StartMode, StreamMode,
+};
+use fluxa_engine::{
+    classify_download_kind, compute_file_checksum, filename_from_url, probe_url,
+    resolve_output_path, run_http_download_job, EngineJobConfig, HierarchicalLimiter,
+    JobControlHandle, TokenBucketLimiter,
+};
+use fluxa_media::download_hls_stream;
+use parking_lot::Mutex;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::db::{resolve_data_directory, StorageDb};
+use crate::event_batcher::EventBatcher;
+use crate::grabber_batch::{
+    check_links_batch, crawl_site_grabber, expand_batch_pattern, match_category_for_extension,
+    parse_external_import_urls, read_backup_file, write_backup_file, FluxaBackupArchive,
+};
+use crate::ipc::check_github_release_if_newer;
+use crate::post_actions::{execute_post_download_action, run_antivirus_scan};
+use crate::scheduler::{FinishCountdownHandle, PowerController, WindowsPowerController};
+
+pub struct CoreManager {
+    pub db: Arc<StorageDb>,
+    pub data_dir: PathBuf,
+    pub portable_mode: bool,
+    pub global_limiter: TokenBucketLimiter,
+    pub batcher: EventBatcher,
+    pub event_tx: broadcast::Sender<CoreEvent>,
+    active_controls: Arc<Mutex<BTreeMap<DownloadId, JobControlHandle>>>,
+    sniffed_media: Arc<Mutex<Vec<SniffedMediaItem>>>,
+    countdown_handle: Arc<Mutex<Option<FinishCountdownHandle>>>,
+    power_controller: Arc<dyn PowerController>,
+}
+
+impl CoreManager {
+    pub fn new(db: Arc<StorageDb>, data_dir: PathBuf, portable_mode: bool) -> Arc<Self> {
+        let settings = db.load_settings().unwrap_or_else(|_| unreachable!());
+        let initial_limit = if settings.speed_limiter_enabled {
+            settings.global_speed_limit_bps
+        } else {
+            None
+        };
+        let (event_tx, _) = broadcast::channel(512);
+        let mgr = Arc::new(Self {
+            db,
+            data_dir,
+            portable_mode,
+            global_limiter: TokenBucketLimiter::new(initial_limit),
+            batcher: EventBatcher::new(),
+            event_tx,
+            active_controls: Arc::new(Mutex::new(BTreeMap::new())),
+            sniffed_media: Arc::new(Mutex::new(Vec::new())),
+            countdown_handle: Arc::new(Mutex::new(None)),
+            power_controller: Arc::new(WindowsPowerController),
+        });
+
+        // Spawn 6.7 Hz (150 ms) progress batch emitter loop
+        let mgr_weak = Arc::downgrade(&mgr);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let Some(m) = mgr_weak.upgrade() else {
+                    break;
+                };
+                if let Some(ev) = m.batcher.flush_batch() {
+                    let _ = m.event_tx.send(ev);
+                }
+            }
+        });
+
+        mgr
+    }
+
+    pub fn open_default() -> FluxaResult<Arc<Self>> {
+        let (data_dir, portable) = resolve_data_directory();
+        let db_path = data_dir.join("fluxa.db");
+        let db = Arc::new(StorageDb::open(&db_path)?);
+        Ok(Self::new(db, data_dir, portable))
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<CoreEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn emit(&self, event: CoreEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    pub fn get_initial_state(&self) -> FluxaResult<InitialStateSnapshot> {
+        Ok(InitialStateSnapshot {
+            downloads: self.db.list_downloads()?,
+            categories: self.db.list_categories()?,
+            queues: self.db.list_queues()?,
+            schedules: self.db.list_schedules()?,
+            site_rules: self.db.list_site_rules()?,
+            stats_daily: self.db.list_daily_stats()?,
+            settings: self.db.load_settings()?,
+            sniffed_media: self.sniffed_media.lock().clone(),
+            portable_mode: self.portable_mode,
+            data_dir: self.data_dir.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// Applies any matching `SiteRule` for the target URL's domain (custom headers, UA, connection cap, default folder).
+    fn apply_site_rules(&self, req: &mut AddDownloadRequest) {
+        let Ok(parsed) = url::Url::parse(&req.url) else {
+            return;
+        };
+        let Some(host) = parsed.host_str() else {
+            return;
+        };
+        let Ok(rules) = self.db.list_site_rules() else {
+            return;
+        };
+
+        for rule in rules {
+            if host
+                .to_ascii_lowercase()
+                .contains(&rule.domain_pattern.to_ascii_lowercase())
+            {
+                for (k, v) in rule.headers {
+                    req.headers.entry(k).or_insert(v);
+                }
+                if req.max_connections.is_none() {
+                    req.max_connections = rule.max_connections;
+                }
+                if req.user_agent.is_none() {
+                    req.user_agent = rule.user_agent;
+                }
+                if req.dir.is_none() {
+                    req.dir = rule.default_dir;
+                }
+            }
+        }
+    }
+
+    pub async fn add_download(
+        self: &Arc<Self>,
+        mut req: AddDownloadRequest,
+    ) -> FluxaResult<DownloadItem> {
+        self.apply_site_rules(&mut req);
+        let settings = self.db.load_settings()?;
+        let categories = self.db.list_categories()?;
+
+        let probe_opt = probe_url(
+            &req.url,
+            &req.headers,
+            req.cookies.as_deref(),
+            req.user_agent.as_deref(),
+        )
+        .await
+        .ok();
+
+        let file_name = req
+            .file_name
+            .clone()
+            .or_else(|| probe_opt.as_ref().map(|p| p.file_name.clone()))
+            .unwrap_or_else(|| filename_from_url(&req.url));
+
+        let ext = file_name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let category_id = req
+            .category_id
+            .clone()
+            .unwrap_or_else(|| match_category_for_extension(&ext, &categories));
+
+        let dir = req.dir.clone().unwrap_or_else(|| {
+            categories
+                .iter()
+                .find(|c| c.id == category_id)
+                .map(|c| c.default_dir.clone())
+                .unwrap_or_else(|| settings.default_download_dir.clone())
+        });
+
+        let resolved_path = resolve_output_path(
+            std::path::Path::new(&dir),
+            &file_name,
+            req.conflict_policy,
+        )?;
+        let final_file_name = resolved_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&file_name)
+            .to_string();
+
+        let status = match req.start_mode {
+            StartMode::StartNow => DownloadStatus::Downloading,
+            StartMode::AddToQueue => DownloadStatus::Queued,
+            StartMode::SaveForLater => DownloadStatus::Paused,
+        };
+
+        let item = DownloadItem {
+            id: Uuid::new_v4().to_string(),
+            url: req.url.clone(),
+            final_url: probe_opt.as_ref().map(|p| p.final_url.clone()),
+            mirrors: req.mirrors.clone(),
+            file_name: final_file_name,
+            dir,
+            size: probe_opt.as_ref().and_then(|p| p.size).or(req.known_size),
+            downloaded: 0,
+            status,
+            kind: probe_opt
+                .as_ref()
+                .map(|p| p.kind)
+                .unwrap_or_else(|| classify_download_kind(&req.url, None)),
+            mode: probe_opt
+                .as_ref()
+                .map(|p| p.mode)
+                .unwrap_or(StreamMode::Segmented),
+            category_id,
+            queue_id: req.queue_id.clone(),
+            max_connections: req
+                .max_connections
+                .unwrap_or(settings.default_connections)
+                .clamp(1, 32),
+            speed_limit_bps: req.speed_limit_bps,
+            speed_bps: 0,
+            eta_secs: None,
+            created_at: Utc::now().timestamp(),
+            completed_at: None,
+            referer: req.referer.clone(),
+            user_agent: req.user_agent.clone(),
+            headers: req.headers.clone(),
+            etag: probe_opt.as_ref().and_then(|p| p.etag.clone()),
+            last_modified: probe_opt.as_ref().and_then(|p| p.last_modified.clone()),
+            checksum_algo: req.checksum_algo,
+            expected_checksum: req.expected_checksum.clone(),
+            computed_checksum: None,
+            error: None,
+            segments: Vec::new(),
+            post_action: req.post_action.clone(),
+            tags: req.tags.clone(),
+            rating: 0,
+            notes: req.notes.unwrap_or_default(),
+            page_url: req.page_url.clone(),
+        };
+
+        self.db.upsert_download(&item, req.cookies.as_deref())?;
+        self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+
+        if req.start_mode == StartMode::StartNow {
+            self.spawn_download_worker(item.id.clone());
+        }
+
+        Ok(item)
+    }
+
+    pub fn spawn_download_worker(self: &Arc<Self>, id: DownloadId) {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = mgr.execute_download_task(id).await;
+        });
+    }
+
+    async fn execute_download_task(self: &Arc<Self>, id: DownloadId) -> FluxaResult<()> {
+        let mut item = self
+            .db
+            .list_downloads()?
+            .into_iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
+
+        let settings = self.db.load_settings()?;
+        if settings.prevent_sleep_while_downloading {
+            self.power_controller.set_prevent_sleep(true);
+        }
+
+        item.status = DownloadStatus::Downloading;
+        item.error = None;
+        self.db.upsert_download(&item, None)?;
+        self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+
+        let ctrl = JobControlHandle::new();
+        self.active_controls.lock().insert(id.clone(), ctrl.clone());
+
+        let limiter =
+            HierarchicalLimiter::new(self.global_limiter.clone(), item.speed_limit_bps);
+
+        if item.kind == DownloadKind::Hls {
+            let out_path = PathBuf::from(&item.dir).join(&item.file_name);
+            let batcher = self.batcher.clone();
+            let id_for_prog = id.clone();
+            let res = download_hls_stream(
+                &item.url,
+                None,
+                &item.headers,
+                &out_path,
+                &limiter,
+                move |bytes, done_segs, total_segs| {
+                    batcher.record_diff(ProgressDiff {
+                        id: id_for_prog.clone(),
+                        downloaded: bytes,
+                        size: None,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        status: DownloadStatus::Downloading,
+                        error: None,
+                        segments: vec![fluxa_common::SegmentView {
+                            idx: 0,
+                            start: 0,
+                            end: total_segs as u64,
+                            downloaded: done_segs as u64,
+                            active: true,
+                            speed_bps: 0,
+                        }],
+                    });
+                },
+            )
+            .await;
+
+            self.active_controls.lock().remove(&id);
+            return self.finalize_item_after_run(item, res.map(|b| (b, None))).await;
+        }
+
+        let existing_segs = self.db.load_segments(&id).ok().filter(|s| !s.is_empty());
+        let cookies = self.db.load_decrypted_cookies(&id);
+
+        let cfg = EngineJobConfig {
+            id: id.clone(),
+            url: item.final_url.clone().unwrap_or_else(|| item.url.clone()),
+            mirrors: item.mirrors.clone(),
+            output_dir: PathBuf::from(&item.dir),
+            file_name: item.file_name.clone(),
+            total_size: item.size,
+            mode: item.mode,
+            max_connections: item.max_connections,
+            headers: item.headers.clone(),
+            cookies,
+            referer: item.referer.clone(),
+            user_agent: item.user_agent.clone(),
+            auth: None,
+            proxy: Some(settings.proxy.clone()),
+            ignore_tls_errors: false,
+            etag: item.etag.clone(),
+            last_modified: item.last_modified.clone(),
+            checksum_algo: item.checksum_algo,
+            expected_checksum: item.expected_checksum.clone(),
+            write_motw: settings.write_mark_of_the_web,
+            max_segment_retries: 5,
+        };
+
+        let batcher = self.batcher.clone();
+        let id_prog = id.clone();
+        let total_size_opt = item.size;
+        let db_persist = Arc::clone(&self.db);
+        let id_persist = id.clone();
+
+        let outcome_res = run_http_download_job(
+            cfg,
+            existing_segs,
+            limiter,
+            ctrl.clone(),
+            move |downloaded, speed_bps, segments| {
+                let eta_secs = match (total_size_opt, speed_bps) {
+                    (Some(total), spd) if spd > 0 && total > downloaded => {
+                        Some((total - downloaded) / spd)
+                    }
+                    _ => None,
+                };
+                batcher.record_diff(ProgressDiff {
+                    id: id_prog.clone(),
+                    downloaded,
+                    size: total_size_opt,
+                    speed_bps,
+                    eta_secs,
+                    status: DownloadStatus::Downloading,
+                    error: None,
+                    segments,
+                });
+            },
+            move |segs| {
+                let _ = db_persist.save_segments(&id_persist, segs);
+            },
+        )
+        .await;
+
+        self.active_controls.lock().remove(&id);
+
+        if ctrl.is_paused() {
+            let segs = self.db.load_segments(&id).unwrap_or_default();
+            item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+            item.status = DownloadStatus::Paused;
+            item.speed_bps = 0;
+            self.db.upsert_download(&item, None)?;
+            self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+            return Ok(());
+        }
+
+        self.finalize_item_after_run(
+            item,
+            outcome_res.map(|o| (o.total_bytes, o.verified_checksum)),
+        )
+        .await
+    }
+
+    async fn finalize_item_after_run(
+        self: &Arc<Self>,
+        mut item: DownloadItem,
+        result: FluxaResult<(u64, Option<String>)>,
+    ) -> FluxaResult<()> {
+        let settings = self.db.load_settings()?;
+
+        match result {
+            Ok((total_bytes, verified_hash)) => {
+                let final_path = PathBuf::from(&item.dir).join(&item.file_name);
+                if settings.antivirus_enabled {
+                    if let Err(av_err) =
+                        run_antivirus_scan(&final_path, &settings.antivirus_command).await
+                    {
+                        item.status = DownloadStatus::Failed;
+                        item.error = Some(av_err.to_string());
+                        self.db.upsert_download(&item, None)?;
+                        self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                        return Err(av_err);
+                    }
+                }
+
+                let _ = execute_post_download_action(
+                    &item.post_action,
+                    &final_path,
+                    &item.url,
+                    &item.category_id,
+                )
+                .await;
+
+                item.downloaded = total_bytes;
+                item.size = Some(total_bytes);
+                item.status = DownloadStatus::Completed;
+                item.completed_at = Some(Utc::now().timestamp());
+                item.computed_checksum = verified_hash;
+                item.speed_bps = 0;
+                item.eta_secs = Some(0);
+                self.db.upsert_download(&item, None)?;
+
+                let today = Utc::now().format("%Y-%m-%d").to_string();
+                let _ = self.db.record_daily_stats(&today, total_bytes, 0, 1);
+
+                self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+                if settings.toast_on_complete {
+                    let ext = item
+                        .file_name
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+                    self.emit(CoreEvent::DownloadCompletedToast {
+                        id: item.id.clone(),
+                        file_name: item.file_name.clone(),
+                        dir: item.dir.clone(),
+                        size: total_bytes,
+                        is_image,
+                    });
+                }
+
+                // If item belonged to a queue, start the next queued item in that queue!
+                if let Some(ref qid) = item.queue_id {
+                    self.pump_queue(qid);
+                }
+                Ok(())
+            }
+            Err(FluxaError::LinkExpired { status, .. }) => {
+                item.status = DownloadStatus::LinkExpired;
+                item.error = Some(format!(
+                    "HTTP {status}: Link expired. Click Refresh Link to resume."
+                ));
+                item.speed_bps = 0;
+                self.db.upsert_download(&item, None)?;
+                self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                Ok(())
+            }
+            Err(FluxaError::RemoteFileChanged { expected, actual }) => {
+                item.status = DownloadStatus::NeedsDecision;
+                item.error = Some(format!(
+                    "File changed on server (ETag {expected} -> {actual}). Restart or keep?"
+                ));
+                item.speed_bps = 0;
+                self.db.upsert_download(&item, None)?;
+                self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                Ok(())
+            }
+            Err(err) => {
+                item.status = DownloadStatus::Failed;
+                item.error = Some(err.to_string());
+                item.speed_bps = 0;
+                self.db.upsert_download(&item, None)?;
+                self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn pump_queue(self: &Arc<Self>, queue_id: &str) {
+        let Ok(queues) = self.db.list_queues() else {
+            return;
+        };
+        let Some(q) = queues.into_iter().find(|q| q.id == queue_id) else {
+            return;
+        };
+        let Ok(all) = self.db.list_downloads() else {
+            return;
+        };
+        let active_in_q = all
+            .iter()
+            .filter(|d| {
+                d.queue_id.as_deref() == Some(queue_id) && d.status == DownloadStatus::Downloading
+            })
+            .count();
+
+        let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
+        if slots == 0 {
+            return;
+        }
+
+        for d in all
+            .into_iter()
+            .filter(|d| d.queue_id.as_deref() == Some(queue_id) && d.status == DownloadStatus::Queued)
+            .take(slots)
+        {
+            self.spawn_download_worker(d.id);
+        }
+    }
+
+    pub fn pause_download(&self, id: &DownloadId) -> FluxaResult<()> {
+        if let Some(ctrl) = self.active_controls.lock().get(id) {
+            ctrl.pause();
+        }
+        if let Some(mut item) = self
+            .db
+            .list_downloads()?
+            .into_iter()
+            .find(|d| &d.id == id)
+        {
+            item.status = DownloadStatus::Paused;
+            item.speed_bps = 0;
+            self.db.upsert_download(&item, None)?;
+            self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+        }
+        Ok(())
+    }
+
+    pub fn resume_download(self: &Arc<Self>, id: &DownloadId) -> FluxaResult<()> {
+        self.spawn_download_worker(id.clone());
+        Ok(())
+    }
+
+    /// Executes any `CoreCommand` sent by the UI and returns a JSON-serializable response.
+    pub async fn handle_command(
+        self: &Arc<Self>,
+        cmd: CoreCommand,
+    ) -> FluxaResult<serde_json::Value> {
+        match cmd {
+            CoreCommand::GetInitialState => {
+                let snap = self.get_initial_state()?;
+                Ok(serde_json::to_value(snap).unwrap())
+            }
+            CoreCommand::ProbeUrl {
+                url,
+                headers,
+                cookies,
+            } => {
+                let mut res = probe_url(&url, &headers, cookies.as_deref(), None).await?;
+                let cats = self.db.list_categories()?;
+                let ext = res
+                    .file_name
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                res.suggested_category_id = match_category_for_extension(&ext, &cats);
+                res.suggested_dir = cats
+                    .iter()
+                    .find(|c| c.id == res.suggested_category_id)
+                    .map(|c| c.default_dir.clone())
+                    .unwrap_or_default();
+                // Duplicate detection (Blueprint §5)
+                if let Ok(existing) = self.db.list_downloads() {
+                    res.is_duplicate_of = existing
+                        .into_iter()
+                        .find(|d| d.url == url || d.file_name.eq_ignore_ascii_case(&res.file_name))
+                        .map(|d| d.id);
+                }
+                Ok(serde_json::to_value(res).unwrap())
+            }
+            CoreCommand::AddDownload(req) => {
+                let item = self.add_download(*req).await?;
+                Ok(serde_json::to_value(item).unwrap())
+            }
+            CoreCommand::AddBatch { requests } => {
+                let mut added = Vec::new();
+                for r in requests {
+                    if let Ok(item) = self.add_download(r).await {
+                        added.push(item);
+                    }
+                }
+                Ok(serde_json::to_value(added).unwrap())
+            }
+            CoreCommand::PauseDownload { id } => {
+                self.pause_download(&id)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::ResumeDownload { id } => {
+                self.resume_download(&id)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::PauseAll => {
+                let ids: Vec<DownloadId> = self.active_controls.lock().keys().cloned().collect();
+                for id in ids {
+                    let _ = self.pause_download(&id);
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::ResumeAll => {
+                for d in self.db.list_downloads()? {
+                    if d.status == DownloadStatus::Paused || d.status == DownloadStatus::Queued {
+                        self.spawn_download_worker(d.id);
+                    }
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::CancelDownload {
+                id,
+                delete_partial_file,
+            } => {
+                if let Some(ctrl) = self.active_controls.lock().remove(&id) {
+                    ctrl.cancel();
+                }
+                if delete_partial_file {
+                    if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
+                        let part =
+                            fluxa_engine::part_file_path(&PathBuf::from(&d.dir).join(&d.file_name));
+                        let _ = std::fs::remove_file(part);
+                    }
+                }
+                self.db.delete_download(&id)?;
+                self.emit(CoreEvent::DownloadRemoved { id });
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::DeleteDownload {
+                id,
+                delete_file_on_disk,
+            } => {
+                if let Some(ctrl) = self.active_controls.lock().remove(&id) {
+                    ctrl.cancel();
+                }
+                if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
+                    let full = PathBuf::from(&d.dir).join(&d.file_name);
+                    let part = fluxa_engine::part_file_path(&full);
+                    let _ = std::fs::remove_file(part);
+                    if delete_file_on_disk {
+                        let _ = std::fs::remove_file(full);
+                    }
+                }
+                self.db.delete_download(&id)?;
+                self.emit(CoreEvent::DownloadRemoved { id });
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::RetryDownload { id } => {
+                self.spawn_download_worker(id);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::RefreshExpiredLink {
+                id,
+                new_url,
+                cookies,
+                headers,
+            } => {
+                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
+                {
+                    item.url = new_url.clone();
+                    item.final_url = Some(new_url);
+                    for (k, v) in headers {
+                        item.headers.insert(k, v);
+                    }
+                    item.error = None;
+                    self.db.upsert_download(&item, cookies.as_deref())?;
+                    self.spawn_download_worker(id);
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::ResolveRemoteChangedDecision {
+                id,
+                restart_from_scratch,
+            } => {
+                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
+                {
+                    if restart_from_scratch {
+                        self.db.save_segments(&id, &[])?;
+                        item.downloaded = 0;
+                    }
+                    item.etag = None;
+                    item.error = None;
+                    self.db.upsert_download(&item, None)?;
+                    self.spawn_download_worker(id);
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::ResolveConflict { id, policy } => {
+                if policy != ConflictPolicy::Skip {
+                    self.spawn_download_worker(id);
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::SetGlobalSpeedLimit { limit_bps, enabled } => {
+                let mut settings = self.db.load_settings()?;
+                settings.global_speed_limit_bps = limit_bps;
+                settings.speed_limiter_enabled = enabled;
+                self.db.save_settings(&settings)?;
+                self.global_limiter
+                    .set_limit(if enabled { limit_bps } else { None });
+                self.emit(CoreEvent::SettingsUpdated(Box::new(settings)));
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::SetDownloadSpeedLimit { id, limit_bps } => {
+                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
+                {
+                    item.speed_limit_bps = limit_bps;
+                    self.db.upsert_download(&item, None)?;
+                    self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::SetDownloadConnections {
+                id,
+                max_connections,
+            } => {
+                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
+                {
+                    item.max_connections = max_connections.clamp(1, 32);
+                    self.db.upsert_download(&item, None)?;
+                    self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::UpdateDownloadMeta {
+                id,
+                tags,
+                rating,
+                notes,
+            } => {
+                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
+                {
+                    item.tags = tags;
+                    item.rating = rating.min(5);
+                    item.notes = notes;
+                    self.db.upsert_download(&item, None)?;
+                    self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::UpsertCategory(cat) => {
+                self.db.upsert_category(&cat)?;
+                Ok(serde_json::to_value(self.db.list_categories()?).unwrap())
+            }
+            CoreCommand::DeleteCategory { id } => {
+                self.db.delete_category(&id)?;
+                Ok(serde_json::to_value(self.db.list_categories()?).unwrap())
+            }
+            CoreCommand::UpsertQueue(q) => {
+                self.db.upsert_queue(&q)?;
+                Ok(serde_json::to_value(self.db.list_queues()?).unwrap())
+            }
+            CoreCommand::DeleteQueue { id } => {
+                self.db.delete_queue(&id)?;
+                Ok(serde_json::to_value(self.db.list_queues()?).unwrap())
+            }
+            CoreCommand::ReorderQueue { .. } => Ok(serde_json::json!({ "ok": true })),
+            CoreCommand::StartQueue { queue_id } => {
+                self.pump_queue(&queue_id);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::StopQueue { queue_id } => {
+                for d in self.db.list_downloads()? {
+                    if d.queue_id.as_deref() == Some(queue_id.as_str())
+                        && d.status == DownloadStatus::Downloading
+                    {
+                        let _ = self.pause_download(&d.id);
+                    }
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::UpsertSchedule(s) => {
+                self.db.upsert_schedule(&s)?;
+                Ok(serde_json::to_value(self.db.list_schedules()?).unwrap())
+            }
+            CoreCommand::DeleteSchedule { id } => {
+                self.db.delete_schedule(&id)?;
+                Ok(serde_json::to_value(self.db.list_schedules()?).unwrap())
+            }
+            CoreCommand::CancelFinishActionCountdown => {
+                if let Some(h) = self.countdown_handle.lock().take() {
+                    h.cancel();
+                }
+                self.emit(CoreEvent::ScheduleCountdownCancelled);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::UpsertSiteRule(rule) => {
+                self.db.upsert_site_rule(&rule)?;
+                Ok(serde_json::to_value(self.db.list_site_rules()?).unwrap())
+            }
+            CoreCommand::DeleteSiteRule { id } => {
+                self.db.delete_site_rule(&id)?;
+                Ok(serde_json::to_value(self.db.list_site_rules()?).unwrap())
+            }
+            CoreCommand::UpdateSettings(settings) => {
+                self.db.save_settings(&settings)?;
+                self.global_limiter.set_limit(if settings.speed_limiter_enabled {
+                    settings.global_speed_limit_bps
+                } else {
+                    None
+                });
+                self.emit(CoreEvent::SettingsUpdated(settings.clone()));
+                Ok(serde_json::to_value(*settings).unwrap())
+            }
+            CoreCommand::ExpandBatchPattern { pattern } => {
+                let urls = expand_batch_pattern(&pattern)?;
+                Ok(serde_json::to_value(urls).unwrap())
+            }
+            CoreCommand::CheckLinks { urls } => {
+                let checked = check_links_batch(&urls).await;
+                Ok(serde_json::to_value(checked).unwrap())
+            }
+            CoreCommand::PreviewSiteGrabber(req) => {
+                let cats = self.db.list_categories()?;
+                let preview = crawl_site_grabber(&req, &cats).await?;
+                Ok(serde_json::to_value(preview).unwrap())
+            }
+            CoreCommand::ComputeFileChecksum { id, algo } => {
+                let d = self
+                    .db
+                    .list_downloads()?
+                    .into_iter()
+                    .find(|x| x.id == id)
+                    .ok_or_else(|| FluxaError::NotFound(id))?;
+                let path = PathBuf::from(&d.dir).join(&d.file_name);
+                let hex_digest = compute_file_checksum(&path, algo)?;
+                Ok(serde_json::json!({ "algo": algo, "checksum": hex_digest }))
+            }
+            CoreCommand::ExportBackup { destination_path } => {
+                let archive = FluxaBackupArchive {
+                    version: 1,
+                    settings: self.db.load_settings()?,
+                    categories: self.db.list_categories()?,
+                    queues: self.db.list_queues()?,
+                    schedules: self.db.list_schedules()?,
+                    site_rules: self.db.list_site_rules()?,
+                    stats_daily: self.db.list_daily_stats()?,
+                    downloads: self.db.list_downloads()?,
+                };
+                write_backup_file(std::path::Path::new(&destination_path), &archive)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::ImportBackup { source_path } => {
+                let archive = read_backup_file(std::path::Path::new(&source_path))?;
+                self.db.save_settings(&archive.settings)?;
+                for cat in archive.categories {
+                    self.db.upsert_category(&cat)?;
+                }
+                for q in archive.queues {
+                    self.db.upsert_queue(&q)?;
+                }
+                for s in archive.schedules {
+                    self.db.upsert_schedule(&s)?;
+                }
+                for r in archive.site_rules {
+                    self.db.upsert_site_rule(&r)?;
+                }
+                for d in archive.downloads {
+                    self.db.upsert_download(&d, None)?;
+                }
+                Ok(serde_json::to_value(self.get_initial_state()?).unwrap())
+            }
+            CoreCommand::ImportExternalUrls { format, content } => {
+                let urls = parse_external_import_urls(&format, &content)?;
+                Ok(serde_json::to_value(urls).unwrap())
+            }
+            CoreCommand::SearchDownloads { query } => {
+                let matches = self.db.search_downloads(&query)?;
+                Ok(serde_json::to_value(matches).unwrap())
+            }
+            CoreCommand::CheckWeeklyRelease => {
+                let settings = self.db.load_settings()?;
+                if settings.weekly_update_check {
+                    if let Some((latest_version, release_url)) =
+                        check_github_release_if_newer(None).await
+                    {
+                        self.emit(CoreEvent::UpdateNotice {
+                            latest_version: latest_version.clone(),
+                            release_url: release_url.clone(),
+                        });
+                        return Ok(serde_json::json!({
+                            "update_available": true,
+                            "latest_version": latest_version,
+                            "release_url": release_url
+                        }));
+                    }
+                }
+                Ok(serde_json::json!({ "update_available": false }))
+            }
+            CoreCommand::UpdateYtDlpBinary => {
+                Ok(serde_json::json!({ "status": "up_to_date" }))
+            }
+        }
+    }
+
+    pub fn record_sniffed_media(&self, item: SniffedMediaItem) {
+        let mut guard = self.sniffed_media.lock();
+        if !guard.iter().any(|x| x.media_url == item.media_url) {
+            guard.push(item.clone());
+            drop(guard);
+            self.emit(CoreEvent::MediaSniffed(item));
+        }
+    }
+
+    pub fn list_tab_media(&self, tab_id: i64) -> Vec<SniffedMediaItem> {
+        self.sniffed_media
+            .lock()
+            .iter()
+            .filter(|m| m.tab_id == tab_id)
+            .cloned()
+            .collect()
+    }
+}

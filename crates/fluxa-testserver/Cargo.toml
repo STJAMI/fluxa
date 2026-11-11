@@ -1,0 +1,22 @@
+[package]
+name = "fluxa-testserver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fluxa-common.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+aes.workspace = true
+cipher.workspace = true
+hex.workspace = true
+base64.workspace = true
+parking_lot.workspace = true
+url.workspace = true

@@ -1,0 +1,4 @@
+[build]
+# Redirect multi-GB Rust build artifacts outside the OneDrive workspace
+# so OneDrive sync never locks intermediate build files or wastes bandwidth.
+target-dir = "C:/Users/stjam/AppData/Local/Temp/fluxa-target"

@@ -1,0 +1,27 @@
+# Build artifacts (kept outside OneDrive via .cargo/config.toml, plus local fallback)
+target/
+node_modules/
+dist/
+web-ext-artifacts/
+
+# Runtime & user data
+*.db
+*.db-wal
+*.db-shm
+*.fluxa-part
+*.fluxabak
+portable.flag
+
+# Secrets / signing keys (never commit)
+.env
+.env.*
+*.pem
+*.pfx
+*.key
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,28 @@
+[package]
+name = "fluxa-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fluxa"
+path = "src/main.rs"
+
+[lib]
+name = "fluxa_desktop_lib"
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+fluxa-common.workspace = true
+fluxa-core.workspace = true
+fluxa-engine.workspace = true
+tauri.workspace = true
+window-vibrancy.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true

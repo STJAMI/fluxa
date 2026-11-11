@@ -1,0 +1,238 @@
+//! Windows Named Pipe IPC (`\\.\pipe\fluxa-core-ipc`), Native Messaging registry installer,
+//! CLI argument & `fluxa://` deep-link parser, and weekly GitHub release checker.
+//! Blueprint §3, §6, §11, §12.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use fluxa_common::{
+    brand::{APP_VERSION, EXTENSION_ID, GITHUB_RELEASES_API, NATIVE_HOST_NAME, URL_SCHEME},
+    AddDownloadRequest, FluxaError, FluxaResult, StartMode,
+};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// Native Messaging host manifest structure required by Firefox under
+/// `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirefoxNativeHostManifest {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub allowed_extensions: Vec<String>,
+}
+
+impl FirefoxNativeHostManifest {
+    pub fn for_binary_path(host_exe_path: &Path) -> Self {
+        Self {
+            name: NATIVE_HOST_NAME.to_string(),
+            description: "Fluxa Download Manager Native Messaging Bridge".to_string(),
+            path: host_exe_path.to_string_lossy().into_owned(),
+            kind: "stdio".to_string(),
+            allowed_extensions: vec![EXTENSION_ID.to_string()],
+        }
+    }
+}
+
+/// Writes the native host JSON manifest to `manifest_path` and registers it in
+/// `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host` (no admin privileges required).
+pub fn register_firefox_native_host(
+    host_exe_path: &Path,
+    manifest_path: &Path,
+) -> FluxaResult<()> {
+    if let Some(parent) = manifest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let manifest = FirefoxNativeHostManifest::for_binary_path(host_exe_path);
+    let json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| FluxaError::Io(e.to_string()))?;
+    std::fs::write(manifest_path, json)?;
+
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key_path = format!(r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}");
+        let (key, _) = hkcu
+            .create_subkey(&key_path)
+            .map_err(|e| FluxaError::Io(format!("Registry write failed: {e}")))?;
+        key.set_value("", &manifest_path.to_string_lossy().as_ref())
+            .map_err(|e| FluxaError::Io(format!("Registry value set failed: {e}")))?;
+    }
+
+    Ok(())
+}
+
+/// Parses a `fluxa://add?url=...&dir=...&referer=...` deep link or CLI invocation into an `AddDownloadRequest`.
+pub fn parse_deep_link_or_cli_url(raw: &str) -> FluxaResult<AddDownloadRequest> {
+    let trimmed = raw.trim();
+    let scheme_prefix = format!("{URL_SCHEME}://");
+    if trimmed.to_ascii_lowercase().starts_with(&scheme_prefix) {
+        let parsed = Url::parse(trimmed).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
+        let mut target_url: Option<String> = None;
+        let mut file_name: Option<String> = None;
+        let mut dir: Option<String> = None;
+        let mut referer: Option<String> = None;
+        let mut start_now = true;
+
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "url" => target_url = Some(v.into_owned()),
+                "name" | "filename" => file_name = Some(v.into_owned()),
+                "dir" => dir = Some(v.into_owned()),
+                "referer" => referer = Some(v.into_owned()),
+                "queue" if v == "1" || v == "true" => start_now = false,
+                _ => {}
+            }
+        }
+
+        let url = target_url
+            .ok_or_else(|| FluxaError::InvalidUrl("Deep link missing ?url= parameter".into()))?;
+        return Ok(AddDownloadRequest {
+            url,
+            mirrors: Vec::new(),
+            file_name,
+            dir,
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer,
+            user_agent: None,
+            headers: BTreeMap::new(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: Default::default(),
+            start_mode: if start_now {
+                StartMode::StartNow
+            } else {
+                StartMode::AddToQueue
+            },
+            post_action: Default::default(),
+            media_format_id: None,
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: Vec::new(),
+            notes: None,
+            page_url: None,
+            known_size: None,
+        });
+    }
+
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("ftp://")
+        || trimmed.starts_with("magnet:")
+    {
+        return Ok(AddDownloadRequest {
+            url: trimmed.to_string(),
+            mirrors: Vec::new(),
+            file_name: None,
+            dir: None,
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer: None,
+            user_agent: None,
+            headers: BTreeMap::new(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: Default::default(),
+            start_mode: StartMode::StartNow,
+            post_action: Default::default(),
+            media_format_id: None,
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: Vec::new(),
+            notes: None,
+            page_url: None,
+            known_size: None,
+        });
+    }
+
+    Err(FluxaError::InvalidUrl(format!(
+        "Unrecognized URL or deep link: {trimmed}"
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseDto {
+    pub tag_name: String,
+    pub html_url: String,
+}
+
+/// Queries the GitHub Releases API once a week (only when enabled in settings) and returns
+/// `Some((latest_version, html_url))` if a newer tag exists. Never auto-downloads anything (Blueprint §12).
+pub async fn check_github_release_if_newer(api_url_override: Option<&str>) -> Option<(String, String)> {
+    let url = api_url_override.unwrap_or(GITHUB_RELEASES_API);
+    let client = reqwest::Client::builder()
+        .user_agent(format!("Fluxa/{APP_VERSION}"))
+        .timeout(Duration::from_secs(6))
+        .build()
+        .ok()?;
+
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let dto: GithubReleaseDto = resp.json().await.ok()?;
+    let latest_clean = dto.tag_name.trim().trim_start_matches('v').to_string();
+    if is_semver_newer(&latest_clean, APP_VERSION) {
+        Some((latest_clean, dto.html_url))
+    } else {
+        None
+    }
+}
+
+pub fn is_semver_newer(candidate: &str, current: &str) -> bool {
+    let parse_parts = |s: &str| -> Vec<u32> {
+        s.trim_start_matches('v')
+            .split('.')
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect()
+    };
+    let c = parse_parts(candidate);
+    let cur = parse_parts(current);
+    c > cur
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_link_parser_extracts_url_and_options() {
+        let req = parse_deep_link_or_cli_url(
+            "fluxa://add?url=https%3A%2F%2Fexample.com%2Fvideo.mp4&name=clip.mp4&queue=1",
+        )
+        .unwrap();
+        assert_eq!(req.url, "https://example.com/video.mp4");
+        assert_eq!(req.file_name.as_deref(), Some("clip.mp4"));
+        assert_eq!(req.start_mode, StartMode::AddToQueue);
+    }
+
+    #[test]
+    fn semver_comparison_detects_newer_releases() {
+        assert!(is_semver_newer("1.1.0", "1.0.0"));
+        assert!(!is_semver_newer("1.0.0", "1.0.0"));
+        assert!(!is_semver_newer("0.9.9", "1.0.0"));
+    }
+}
