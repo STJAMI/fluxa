@@ -6,6 +6,7 @@ import {
   InitialStateSnapshot,
   ProbeResult,
   ProgressBatchPayload,
+  ProgressDiff,
   AppSettings,
   Category,
   QueueConfig,
@@ -29,6 +30,8 @@ export interface CoreClient {
   revealInFolder(path: string): Promise<void>;
   openFile(path: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
+  getSnapshot?(): InitialStateSnapshot;
+  simulateTick?(): void;
 }
 
 export function isTauriEnvironment(): boolean {
@@ -112,7 +115,7 @@ class TauriCoreClient implements CoreClient {
 // ---------------------------------------------------------------------------
 // Realistic Mock Core Client for Offline Browser Dev & Playwright E2E Tests
 // ---------------------------------------------------------------------------
-class MockCoreClient implements CoreClient {
+export class MockCoreClient implements CoreClient {
   private subscribers = new Set<(event: CoreEvent) => void>();
   private snapshot: InitialStateSnapshot;
 
@@ -205,7 +208,7 @@ class MockCoreClient implements CoreClient {
         last_modified: 'Thu, 25 Apr 2024 14:00:00 GMT',
         checksum_algo: 'sha256',
         expected_checksum: '81ae68e9e4a81d0dfa0d2449fc10ee1eb270a4a8',
-        segments: this.createMockSegments(5_153_960_960, 2_320_000_000, 8),
+        segments: this.createMockSegments(5_153_960_960, 2_320_000_000, 8, 28_450_000),
         post_action: { type: 'none' },
         tags: ['iso', 'linux', 'ubuntu'],
         rating: 5,
@@ -232,7 +235,7 @@ class MockCoreClient implements CoreClient {
         created_at: Date.now() - 45_000,
         headers: {},
         etag: '"3b80-60a4f5d"',
-        segments: this.createMockSegments(367_000_000, 256_000_000, 4),
+        segments: this.createMockSegments(367_000_000, 256_000_000, 4, 12_800_000),
         post_action: { type: 'open_folder' },
         tags: ['3d', 'modeling'],
         rating: 4,
@@ -388,113 +391,194 @@ class MockCoreClient implements CoreClient {
     };
   }
 
-  private createMockSegments(totalSize: number, totalDownloaded: number, count: number): SegmentView[] {
+  private createMockSegments(
+    totalSize: number,
+    totalDownloaded: number,
+    count: number,
+    totalSpeed: number = 0
+  ): SegmentView[] {
     const segments: SegmentView[] = [];
     const chunkSize = Math.floor(totalSize / count);
-    let remainingToDistribute = totalDownloaded;
+    const overallRatio = totalSize > 0 ? Math.min(1, totalDownloaded / totalSize) : 0;
 
     for (let i = 0; i < count; i++) {
       const start = i * chunkSize;
       const end = i === count - 1 ? totalSize - 1 : (i + 1) * chunkSize - 1;
       const segLen = end - start + 1;
-      const segDownloaded = Math.min(segLen, Math.max(0, remainingToDistribute));
-      remainingToDistribute -= segDownloaded;
-
+      // In IDM parallel segmentation, each connection downloads its chunk concurrently
+      const jitter = (i % 2 === 0 ? 0.015 : -0.015) * (1 - overallRatio);
+      const ratio = Math.max(0, Math.min(1, overallRatio + jitter));
+      const segDownloaded = Math.min(segLen, Math.floor(segLen * ratio));
       const active = segDownloaded < segLen && totalDownloaded < totalSize;
+
       segments.push({
         idx: i,
         start,
         end,
         downloaded: segDownloaded,
         active,
-        speed_bps: active ? Math.floor((30_000_000 / count) * (0.8 + Math.random() * 0.4)) : 0,
+        speed_bps: 0,
+      });
+    }
+
+    // Ensure the sum of segment downloaded equals totalDownloaded exactly
+    let sumDownloaded = segments.reduce((sum, s) => sum + s.downloaded, 0);
+    const diff = totalDownloaded - sumDownloaded;
+    if (diff !== 0 && segments.length > 0) {
+      segments[0].downloaded = Math.max(0, Math.min(segments[0].end - segments[0].start + 1, segments[0].downloaded + diff));
+    }
+
+    // Distribute totalSpeed across active segments
+    const activeSegments = segments.filter((s) => s.active);
+    if (activeSegments.length > 0 && totalSpeed > 0) {
+      const baseSpeed = Math.floor(totalSpeed / activeSegments.length);
+      const remSpeed = totalSpeed - baseSpeed * activeSegments.length;
+      activeSegments.forEach((s, idx) => {
+        s.speed_bps = baseSpeed + (idx < remSpeed ? 1 : 0);
       });
     }
 
     return segments;
   }
 
+  public getSnapshot(): InitialStateSnapshot {
+    return this.snapshot;
+  }
+
+  public simulateTick(): void {
+    const downloadingItems = this.snapshot.downloads.filter((d) => d.status === 'downloading');
+    if (downloadingItems.length === 0) return;
+
+    const diffs: ProgressDiff[] = [];
+    let globalSpeed = 0;
+
+    for (const item of downloadingItems) {
+      if (!item.size) continue;
+
+      const deltaBytes = Math.floor(item.speed_bps * 0.2);
+      item.downloaded = Math.min(item.size, item.downloaded + deltaBytes);
+      globalSpeed += item.speed_bps;
+
+      const remainingBytes = item.size - item.downloaded;
+      item.eta_secs = item.speed_bps > 0 ? Math.ceil(remainingBytes / item.speed_bps) : null;
+
+      if (item.segments.length > 0) {
+        const activeSegments = item.segments.filter((s) => s.downloaded < (s.end - s.start + 1));
+        if (activeSegments.length > 0) {
+          let remainingDelta = deltaBytes;
+          const targetAdd = Math.floor(deltaBytes / activeSegments.length);
+
+          for (let i = 0; i < activeSegments.length; i++) {
+            const seg = activeSegments[i];
+            const segCap = seg.end - seg.start + 1;
+            const segRemaining = segCap - seg.downloaded;
+            const toAdd = i === activeSegments.length - 1 ? remainingDelta : Math.min(targetAdd, remainingDelta);
+            const addBytes = Math.min(segRemaining, toAdd);
+            seg.downloaded += addBytes;
+            remainingDelta -= addBytes;
+            seg.active = seg.downloaded < segCap;
+          }
+
+          if (remainingDelta > 0) {
+            for (const seg of activeSegments) {
+              const segCap = seg.end - seg.start + 1;
+              const canTake = Math.min(segCap - seg.downloaded, remainingDelta);
+              seg.downloaded += canTake;
+              remainingDelta -= canTake;
+              seg.active = seg.downloaded < segCap;
+              if (remainingDelta <= 0) break;
+            }
+          }
+
+          // Exact sum check for segment bytes vs total downloaded
+          const currentSum = item.segments.reduce((acc, s) => acc + s.downloaded, 0);
+          const sumDiff = item.downloaded - currentSum;
+          if (sumDiff !== 0) {
+            for (const seg of item.segments) {
+              const segCap = seg.end - seg.start + 1;
+              if (sumDiff > 0 && seg.downloaded < segCap) {
+                const take = Math.min(segCap - seg.downloaded, sumDiff);
+                seg.downloaded += take;
+                seg.active = seg.downloaded < segCap;
+                break;
+              } else if (sumDiff < 0 && seg.downloaded > 0) {
+                const reduce = Math.min(seg.downloaded, -sumDiff);
+                seg.downloaded -= reduce;
+                seg.active = seg.downloaded < segCap;
+                break;
+              }
+            }
+          }
+
+          // Distribute speed_bps so their sum equals item.speed_bps exactly
+          const stillActive = item.segments.filter((s) => s.active);
+          if (stillActive.length > 0) {
+            const baseSpeed = Math.floor(item.speed_bps / stillActive.length);
+            const remSpeed = item.speed_bps - baseSpeed * stillActive.length;
+            stillActive.forEach((s, idx) => {
+              s.speed_bps = baseSpeed + (idx < remSpeed ? 1 : 0);
+            });
+            item.segments.filter((s) => !s.active).forEach((s) => {
+              s.speed_bps = 0;
+            });
+          } else {
+            item.segments.forEach((s) => {
+              s.speed_bps = 0;
+            });
+          }
+        }
+      }
+
+      if (item.downloaded >= item.size) {
+        item.status = 'completed';
+        item.speed_bps = 0;
+        item.eta_secs = null;
+        item.completed_at = Date.now();
+        item.segments.forEach((s) => {
+          s.active = false;
+          s.downloaded = s.end - s.start + 1;
+          s.speed_bps = 0;
+        });
+
+        this.emit({
+          event: 'download_completed_toast',
+          payload: {
+            id: item.id,
+            file_name: item.file_name,
+            dir: item.dir,
+            size: item.size,
+            is_image: /\.(png|jpe?g|webp|gif)$/i.test(item.file_name),
+          },
+        });
+      }
+
+      diffs.push({
+        id: item.id,
+        downloaded: item.downloaded,
+        size: item.size,
+        speed_bps: item.speed_bps,
+        eta_secs: item.eta_secs,
+        status: item.status,
+        error: item.error,
+        segments: item.segments,
+      });
+    }
+
+    const batchPayload: ProgressBatchPayload = {
+      timestamp_ms: Date.now(),
+      global_speed_bps: globalSpeed,
+      active_count: downloadingItems.filter((d) => d.status === 'downloading').length,
+      diffs,
+    };
+
+    this.emit({ event: 'progress_batch', payload: batchPayload });
+  }
+
   private startProgressSimulation() {
     if (typeof window === 'undefined') return;
 
     window.setInterval(() => {
-      const downloadingItems = this.snapshot.downloads.filter((d) => d.status === 'downloading');
-      if (downloadingItems.length === 0) return;
-
-      const diffs = [];
-      let globalSpeed = 0;
-
-      for (const item of downloadingItems) {
-        if (!item.size) continue;
-
-        const deltaBytes = Math.floor(item.speed_bps * 0.2);
-        item.downloaded = Math.min(item.size, item.downloaded + deltaBytes);
-        globalSpeed += item.speed_bps;
-
-        const remainingBytes = item.size - item.downloaded;
-        item.eta_secs = item.speed_bps > 0 ? Math.ceil(remainingBytes / item.speed_bps) : null;
-
-        if (item.segments.length > 0) {
-          let segDelta = deltaBytes;
-          for (const seg of item.segments) {
-            const segCap = seg.end - seg.start + 1;
-            if (seg.downloaded < segCap) {
-              const segInc = Math.min(segCap - seg.downloaded, segDelta);
-              seg.downloaded += segInc;
-              segDelta -= segInc;
-              seg.active = seg.downloaded < segCap;
-              if (seg.active) {
-                seg.speed_bps = Math.floor((item.speed_bps / item.segments.length) * (0.85 + Math.random() * 0.3));
-              } else {
-                seg.speed_bps = 0;
-              }
-            }
-          }
-        }
-
-        if (item.downloaded >= item.size) {
-          item.status = 'completed';
-          item.speed_bps = 0;
-          item.eta_secs = null;
-          item.completed_at = Date.now();
-          item.segments.forEach((s) => {
-            s.active = false;
-            s.downloaded = s.end - s.start + 1;
-            s.speed_bps = 0;
-          });
-
-          this.emit({
-            event: 'download_completed_toast',
-            payload: {
-              id: item.id,
-              file_name: item.file_name,
-              dir: item.dir,
-              size: item.size,
-              is_image: /\.(png|jpe?g|webp|gif)$/i.test(item.file_name),
-            },
-          });
-        }
-
-        diffs.push({
-          id: item.id,
-          downloaded: item.downloaded,
-          size: item.size,
-          speed_bps: item.speed_bps,
-          eta_secs: item.eta_secs,
-          status: item.status,
-          error: item.error,
-          segments: item.segments,
-        });
-      }
-
-      const batchPayload: ProgressBatchPayload = {
-        timestamp_ms: Date.now(),
-        global_speed_bps: globalSpeed,
-        active_count: downloadingItems.filter((d) => d.status === 'downloading').length,
-        diffs,
-      };
-
-      this.emit({ event: 'progress_batch', payload: batchPayload });
+      this.simulateTick();
     }, 200);
   }
 
@@ -548,7 +632,12 @@ class MockCoreClient implements CoreClient {
           speed_bps: req.start_mode === 'save_for_later' || req.start_mode === 'add_to_queue' ? 0 : 25_000_000,
           created_at: Date.now(),
           headers: req.headers || {},
-          segments: this.createMockSegments(req.known_size || 150_000_000, 0, req.max_connections || 8),
+          segments: this.createMockSegments(
+            req.known_size || 150_000_000,
+            0,
+            req.max_connections || 8,
+            req.start_mode === 'save_for_later' || req.start_mode === 'add_to_queue' ? 0 : 25_000_000
+          ),
           post_action: req.post_action || { type: 'none' },
           tags: req.tags || [],
           rating: 0,
@@ -646,7 +735,7 @@ class MockCoreClient implements CoreClient {
           item.error = null;
           item.downloaded = 0;
           item.speed_bps = 20_000_000;
-          item.segments = this.createMockSegments(item.size || 100_000_000, 0, item.max_connections);
+          item.segments = this.createMockSegments(item.size || 100_000_000, 0, item.max_connections, 20_000_000);
           this.emit({ event: 'download_upserted', payload: item });
         }
         return { ok: true } as CoreCommandMap[K]['result'];

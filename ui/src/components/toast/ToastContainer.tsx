@@ -22,6 +22,33 @@ const ToastCard: React.FC<{ toast: ToastItem; onDismiss: () => void }> = ({
   toast,
   onDismiss,
 }) => {
+  const remainingRef = React.useRef(5000);
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startTimeRef = React.useRef<number>(Date.now());
+
+  const startTimer = React.useCallback(() => {
+    startTimeRef.current = Date.now();
+    timerRef.current = setTimeout(() => {
+      onDismiss();
+    }, remainingRef.current);
+  }, [onDismiss]);
+
+  const pauseTimer = React.useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const elapsed = Date.now() - startTimeRef.current;
+    remainingRef.current = Math.max(500, remainingRef.current - elapsed);
+  }, []);
+
+  React.useEffect(() => {
+    startTimer();
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, [startTimer]);
+
   const handleOpenFile = async () => {
     const fullPath = `${toast.dir}\\${toast.fileName}`;
     await coreClient.openFile(fullPath);
@@ -34,7 +61,11 @@ const ToastCard: React.FC<{ toast: ToastItem; onDismiss: () => void }> = ({
   };
 
   return (
-    <div className="pointer-events-auto glass-panel shadow-glass border border-status-success/30 rounded-card p-3 flex flex-col gap-2 select-none animate-in fade-in slide-in-from-right-4 duration-200">
+    <div
+      onMouseEnter={pauseTimer}
+      onMouseLeave={startTimer}
+      className="pointer-events-auto glass-panel shadow-glass border border-status-success/30 rounded-card p-3 flex flex-col gap-2 select-none animate-in fade-in slide-in-from-right-4 duration-200"
+    >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-2 truncate">
           <div className="p-1 rounded-full bg-status-success/15 text-status-success shrink-0">
