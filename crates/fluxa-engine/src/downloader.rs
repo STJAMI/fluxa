@@ -1,6 +1,6 @@
 //! Multi-connection HTTP/HTTPS downloader with IDM-style dynamic segmentation,
 //! work stealing, slow-connection restart, exponential backoff + jitter,
-//! `If-Range` ETag validation, mirror rotation, and crash-safe segment callbacks.
+//! `If-Range` ETag/Last-Modified validation, mirror rotation, and crash-safe segment callbacks.
 //! Blueprint §4.1–§4.4.
 
 use std::collections::BTreeMap;
@@ -23,8 +23,11 @@ use crate::limiter::HierarchicalLimiter;
 use crate::planner::{plan_initial_segments, try_split_largest_segment, MIN_SPLIT_SIZE};
 use crate::storage_io::{
     part_file_path, write_mark_of_the_web, PositionalFileWriter, SegmentWriteBuffer,
-    SEGMENT_WRITE_BUFFER_SIZE,
 };
+
+/// Flush threshold per segment so crash/kill recovery never loses more than a small in-flight slice
+/// and persisted `SegmentRecord.downloaded` always reflects bytes physically written to `.fluxa-part`.
+const CRASH_SAFE_FLUSH_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct EngineJobConfig {
@@ -173,14 +176,14 @@ fn build_http_client(cfg: &EngineJobConfig) -> FluxaResult<reqwest::Client> {
 }
 
 /// Runs a download job (segmented, single-stream, or chunked) to completion or pause.
-/// Persists segment state via `on_state_persist` approximately every second and on pause/finish.
+/// Persists segment state via `on_state_persist` on flush ticks and on pause/finish.
 pub async fn run_http_download_job<FProgress, FPersist>(
     cfg: EngineJobConfig,
     existing_segments: Option<Vec<SegmentRecord>>,
     limiter: HierarchicalLimiter,
     control: JobControlHandle,
     mut on_progress: FProgress,
-    mut on_state_persist: FPersist,
+    on_state_persist: FPersist,
 ) -> FluxaResult<JobOutcome>
 where
     FProgress: FnMut(u64, u64, Vec<SegmentView>) + Send + 'static,
@@ -188,6 +191,8 @@ where
 {
     let part_path = cfg.part_path();
     let final_path = cfg.final_path();
+    let persist_cb: Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>> =
+        Arc::new(Mutex::new(Box::new(on_state_persist)));
 
     // Non-segmented or unknown-size fallback
     if cfg.mode != StreamMode::Segmented || cfg.total_size.unwrap_or(0) == 0 {
@@ -196,7 +201,7 @@ where
             limiter,
             control,
             &mut on_progress,
-            &mut on_state_persist,
+            &persist_cb,
         )
         .await;
     }
@@ -208,7 +213,7 @@ where
         Some(segs) if !segs.is_empty() => segs,
         _ => plan_initial_segments(&cfg.id, total_size, cfg.max_connections),
     };
-    on_state_persist(&initial_segments);
+    (persist_cb.lock())(&initial_segments);
 
     let state = Arc::new(Mutex::new(SharedSegmentState {
         segments: initial_segments,
@@ -228,20 +233,20 @@ where
     let bytes_since_tick = Arc::new(AtomicU64::new(0));
     let done_flag = Arc::new(AtomicBool::new(false));
 
-    // Telemetry & persistence ticker (runs every 150ms for UI progress, persists SQLite every ~900ms)
+    // Telemetry & persistence ticker
     let state_for_ticker = Arc::clone(&state);
     let bytes_for_ticker = Arc::clone(&bytes_since_tick);
     let done_for_ticker = Arc::clone(&done_flag);
     let ctrl_for_ticker = control.clone();
+    let persist_for_ticker = Arc::clone(&persist_cb);
 
     let ticker_handle = tokio::spawn(async move {
         let mut last_tick = Instant::now();
-        let mut persist_counter = 0u32;
         while !done_for_ticker.load(Ordering::SeqCst)
             && !ctrl_for_ticker.is_paused()
             && !ctrl_for_ticker.is_cancelled()
         {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
             let now = Instant::now();
             let dt = now.duration_since(last_tick).as_secs_f64().max(0.001);
             last_tick = now;
@@ -268,13 +273,10 @@ where
             };
 
             on_progress(total_downloaded, speed_bps, views);
-            persist_counter += 1;
-            if persist_counter % 6 == 0 {
-                on_state_persist(&snapshot_for_db);
-            }
+            (persist_for_ticker.lock())(&snapshot_for_db);
         }
         let final_segs = state_for_ticker.lock().segments.clone();
-        on_state_persist(&final_segs);
+        (persist_for_ticker.lock())(&final_segs);
     });
 
     let mut handles = Vec::with_capacity(worker_count);
@@ -286,10 +288,11 @@ where
         let ctrl_w = control.clone();
         let urls_w = Arc::clone(&all_urls);
         let bytes_w = Arc::clone(&bytes_since_tick);
+        let persist_w = Arc::clone(&persist_cb);
 
         handles.push(tokio::spawn(async move {
             worker_loop(
-                worker_id, cfg_w, writer_w, state_w, limiter_w, ctrl_w, urls_w, bytes_w,
+                worker_id, cfg_w, writer_w, state_w, limiter_w, ctrl_w, urls_w, bytes_w, persist_w,
             )
             .await;
         }));
@@ -301,15 +304,15 @@ where
     done_flag.store(true, Ordering::SeqCst);
     let _ = ticker_handle.await;
 
-    if control.is_cancelled() {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(FluxaError::Cancelled);
-    }
-
     let (segments_snapshot, fatal_err) = {
         let mut guard = state.lock();
         (guard.segments.clone(), guard.fatal_error.take())
     };
+    (persist_cb.lock())(&segments_snapshot);
+
+    if control.is_cancelled() {
+        return Err(FluxaError::Cancelled);
+    }
 
     if let Some(err) = fatal_err {
         return Err(err);
@@ -366,6 +369,7 @@ async fn worker_loop(
     control: JobControlHandle,
     urls: Arc<Vec<String>>,
     bytes_counter: Arc<AtomicU64>,
+    persist_cb: Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
 ) {
     let Ok(client) = build_http_client(&cfg) else {
         return;
@@ -403,12 +407,11 @@ async fn worker_loop(
         };
 
         let Some(seg_idx) = claimed_idx else {
-            // No idle segments and no splittable segments left
             return;
         };
 
         let mut retries = 0u8;
-        let max_retries = cfg.max_segment_retries.max(4);
+        let max_retries = cfg.max_segment_retries.max(5);
 
         loop {
             if control.is_paused() || control.is_cancelled() {
@@ -443,6 +446,7 @@ async fn worker_loop(
                 &limiter,
                 &control,
                 &bytes_counter,
+                &persist_cb,
             )
             .await;
 
@@ -471,8 +475,8 @@ async fn worker_loop(
                         return;
                     }
                     // Exponential backoff with jitter (Blueprint §4.4)
-                    let base_ms = 60u64.saturating_mul(1u64 << retries.min(5));
-                    let jitter_ms = fastrand::u64(0..=40);
+                    let base_ms = 50u64.saturating_mul(1u64 << retries.min(5));
+                    let jitter_ms = fastrand::u64(0..=30);
                     tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
                 }
             }
@@ -495,6 +499,7 @@ async fn download_segment_attempt(
     limiter: &HierarchicalLimiter,
     control: &JobControlHandle,
     bytes_counter: &Arc<AtomicU64>,
+    persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
 ) -> FluxaResult<()> {
     let mut req = client
         .get(target_url)
@@ -545,7 +550,7 @@ async fn download_segment_attempt(
         });
     }
 
-    // Check ETag mismatch if server returned 200 OK instead of 206 Partial Content on resume
+    // Validate ETag / Last-Modified if present
     if let Some(ref expected_etag) = cfg.etag {
         if let Some(actual_etag) = resp
             .headers()
@@ -560,9 +565,23 @@ async fn download_segment_attempt(
             }
         }
     }
+    if let Some(ref expected_lm) = cfg.last_modified {
+        if let Some(actual_lm) = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+        {
+            if actual_lm != expected_lm {
+                return Err(FluxaError::RemoteFileChanged {
+                    expected: expected_lm.clone(),
+                    actual: actual_lm.to_string(),
+                });
+            }
+        }
+    }
 
     let mut write_buf =
-        SegmentWriteBuffer::new(writer.clone(), initial_offset, SEGMENT_WRITE_BUFFER_SIZE);
+        SegmentWriteBuffer::new(writer.clone(), initial_offset, CRASH_SAFE_FLUSH_BYTES);
     let mut stream = resp.bytes_stream();
     let mut cursor = initial_offset;
     let mut window_start = Instant::now();
@@ -571,10 +590,12 @@ async fn download_segment_attempt(
     while let Some(chunk_res) = stream.next().await {
         if control.is_cancelled() {
             write_buf.flush()?;
+            sync_flushed_progress(state, persist_cb, seg_idx, write_buf.flushed_offset(), None);
             return Err(FluxaError::Cancelled);
         }
         if control.is_paused() {
             write_buf.flush()?;
+            sync_flushed_progress(state, persist_cb, seg_idx, write_buf.flushed_offset(), None);
             return Ok(());
         }
 
@@ -603,6 +624,7 @@ async fn download_segment_attempt(
         limiter.acquire(usable).await;
 
         write_buf.push(&chunk[..usable])?;
+        write_buf.flush()?;
         cursor += usable as u64;
         bytes_counter.fetch_add(usable as u64, Ordering::Relaxed);
         window_bytes += usable as u64;
@@ -617,19 +639,8 @@ async fn download_segment_attempt(
             None
         };
 
-        let reached_end = {
-            let mut guard = state.lock();
-            if let Some(spd) = seg_speed {
-                guard.active_by_idx.insert(seg_idx, spd);
-            }
-            if let Some(seg) = guard.segments.iter_mut().find(|s| s.idx == seg_idx) {
-                let new_dl = cursor.saturating_sub(seg.start).min(seg.total_len());
-                seg.downloaded = new_dl;
-                cursor > seg.end
-            } else {
-                true
-            }
-        };
+        let reached_end =
+            sync_flushed_progress(state, persist_cb, seg_idx, write_buf.flushed_offset(), seg_speed);
 
         if reached_end {
             break;
@@ -637,6 +648,7 @@ async fn download_segment_attempt(
     }
 
     write_buf.flush()?;
+    sync_flushed_progress(state, persist_cb, seg_idx, write_buf.flushed_offset(), None);
 
     let is_complete = {
         let guard = state.lock();
@@ -657,16 +669,40 @@ async fn download_segment_attempt(
     Ok(())
 }
 
-async fn run_single_stream_job<FProgress, FPersist>(
+fn sync_flushed_progress(
+    state: &Arc<Mutex<SharedSegmentState>>,
+    persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
+    seg_idx: u32,
+    flushed_offset: u64,
+    seg_speed: Option<u64>,
+) -> bool {
+    let (reached_end, snapshot) = {
+        let mut guard = state.lock();
+        if let Some(spd) = seg_speed {
+            guard.active_by_idx.insert(seg_idx, spd);
+        }
+        let done = if let Some(seg) = guard.segments.iter_mut().find(|s| s.idx == seg_idx) {
+            let new_dl = flushed_offset.saturating_sub(seg.start).min(seg.total_len());
+            seg.downloaded = new_dl;
+            flushed_offset > seg.end
+        } else {
+            true
+        };
+        (done, guard.segments.clone())
+    };
+    (persist_cb.lock())(&snapshot);
+    reached_end
+}
+
+async fn run_single_stream_job<FProgress>(
     cfg: EngineJobConfig,
     limiter: HierarchicalLimiter,
     control: JobControlHandle,
     on_progress: &mut FProgress,
-    on_state_persist: &mut FPersist,
+    persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
 ) -> FluxaResult<JobOutcome>
 where
     FProgress: FnMut(u64, u64, Vec<SegmentView>),
-    FPersist: FnMut(&[SegmentRecord]),
 {
     let part_path = cfg.part_path();
     let final_path = cfg.final_path();
@@ -686,7 +722,7 @@ where
         });
     }
 
-    let mut write_buf = SegmentWriteBuffer::new(writer.clone(), 0, SEGMENT_WRITE_BUFFER_SIZE);
+    let mut write_buf = SegmentWriteBuffer::new(writer.clone(), 0, CRASH_SAFE_FLUSH_BYTES);
     let mut stream = resp.bytes_stream();
     let mut offset = 0u64;
     let start_instant = Instant::now();
@@ -703,6 +739,7 @@ where
         let chunk = chunk_res.map_err(|e| FluxaError::Network(e.to_string()))?;
         limiter.acquire(chunk.len()).await;
         write_buf.push(&chunk)?;
+        write_buf.flush()?;
         offset += chunk.len() as u64;
         let dt = start_instant.elapsed().as_secs_f64().max(0.001);
         let speed = ((offset as f64) / dt) as u64;
@@ -728,7 +765,7 @@ where
         end: offset.saturating_sub(1),
         downloaded: offset,
     }];
-    on_state_persist(&seg_rec);
+    (persist_cb.lock())(&seg_rec);
 
     if control.is_paused() {
         return Ok(JobOutcome {
@@ -765,10 +802,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::probe_url;
     use fluxa_testserver::{expected_sha256_for_size, TestServerHandle};
     use std::sync::atomic::Ordering;
 
-    fn sample_cfg(id: &str, url: String, dir: PathBuf, size: Option<u64>, mode: StreamMode) -> EngineJobConfig {
+    fn sample_cfg(
+        id: &str,
+        url: String,
+        dir: PathBuf,
+        size: Option<u64>,
+        mode: StreamMode,
+    ) -> EngineJobConfig {
         EngineJobConfig {
             id: id.into(),
             url,
@@ -790,14 +834,17 @@ mod tests {
             checksum_algo: size.map(|_| ChecksumAlgo::Sha256),
             expected_checksum: size.map(expected_sha256_for_size),
             write_motw: true,
-            max_segment_retries: 5,
+            max_segment_retries: 6,
         }
     }
 
     #[tokio::test]
-    async fn segmented_download_with_flaky_drops_and_503_matches_sha256() {
+    async fn segmented_download_with_flaky_drops_truncations_and_503_matches_sha256() {
         let srv = TestServerHandle::start().await;
-        srv.control.drop_first_n_ranges.store(4, Ordering::SeqCst);
+        srv.control.drop_first_n_ranges.store(3, Ordering::SeqCst);
+        srv.control
+            .truncate_first_n_ranges
+            .store(2, Ordering::SeqCst);
         srv.control.transient_503_count.store(2, Ordering::SeqCst);
 
         let dir = tempfile::tempdir().unwrap();
@@ -819,7 +866,7 @@ mod tests {
             |_| {},
         )
         .await
-        .expect("download should succeed after retries");
+        .expect("download should succeed after exponential backoff retries");
 
         assert_eq!(outcome.total_bytes, size);
         assert_eq!(
@@ -829,14 +876,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_and_resume_preserves_progress_and_validates_etag() {
+    async fn kill_and_resume_from_persisted_segment_table_matches_sha256() {
         let srv = TestServerHandle::start().await;
-        srv.control.throttle_chunk_delay_ms.store(30, Ordering::SeqCst);
+        srv.control
+            .throttle_chunk_delay_ms
+            .store(25, Ordering::SeqCst);
+
+        let dir = tempfile::tempdir().unwrap();
+        let size = 3 * 1024 * 1024; // 3 MiB across 4 connections
+        let mut cfg = sample_cfg(
+            "kill-resume-job",
+            srv.url(&format!("/range/{size}")),
+            dir.path().to_path_buf(),
+            Some(size),
+            StreamMode::Segmented,
+        );
+        cfg.max_connections = 4;
+
+        let persisted_table: Arc<Mutex<Vec<SegmentRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let persisted_writer = Arc::clone(&persisted_table);
+
+        let ctrl = JobControlHandle::new();
+        let ctrl_kill = ctrl.clone();
+        let table_for_trigger = Arc::clone(&persisted_table);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let bytes_saved: u64 = table_for_trigger
+                    .lock()
+                    .iter()
+                    .map(|s| s.downloaded)
+                    .sum();
+                if bytes_saved >= 512 * 1024 {
+                    // Simulate mid-flight cancel/kill after at least 512 KiB is persisted
+                    ctrl_kill.cancel();
+                    break;
+                }
+            }
+        });
+
+        let first_run = run_http_download_job(
+            cfg.clone(),
+            None,
+            HierarchicalLimiter::default(),
+            ctrl,
+            |_, _, _| {},
+            move |segs| {
+                *persisted_writer.lock() = segs.to_vec();
+            },
+        )
+        .await;
+        assert!(matches!(first_run, Err(FluxaError::Cancelled)));
+
+        let saved_segments = persisted_table.lock().clone();
+        let saved_bytes: u64 = saved_segments.iter().map(|s| s.downloaded).sum();
+        assert!(
+            saved_bytes >= 512 * 1024 && saved_bytes < size,
+            "expected partial progress persisted before kill, got {saved_bytes}"
+        );
+        assert!(
+            cfg.part_path().exists(),
+            ".fluxa-part file must remain on disk for resume"
+        );
+
+        // Remove artificial delay and resume from the persisted segment table
+        srv.control
+            .throttle_chunk_delay_ms
+            .store(0, Ordering::SeqCst);
+        let resumed_outcome = run_http_download_job(
+            cfg.clone(),
+            Some(saved_segments),
+            HierarchicalLimiter::default(),
+            JobControlHandle::new(),
+            |_, _, _| {},
+            |_| {},
+        )
+        .await
+        .expect("resumed download must complete");
+
+        assert_eq!(resumed_outcome.total_bytes, size);
+        assert_eq!(
+            resumed_outcome.verified_checksum.as_deref(),
+            Some(expected_sha256_for_size(size).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn etag_change_on_resume_is_detected_and_reported() {
+        let srv = TestServerHandle::start().await;
+        srv.control
+            .throttle_chunk_delay_ms
+            .store(25, Ordering::SeqCst);
 
         let dir = tempfile::tempdir().unwrap();
         let size = 2 * 1024 * 1024;
         let cfg = sample_cfg(
-            "resume-job",
+            "etag-change-job",
             srv.url(&format!("/mutable-etag/{size}")),
             dir.path().to_path_buf(),
             Some(size),
@@ -861,33 +997,38 @@ mod tests {
         .await
         .unwrap();
 
-        srv.control.throttle_chunk_delay_ms.store(0, Ordering::SeqCst);
+        // Mutate the server's ETag while paused
+        srv.control.etag_version.store(2, Ordering::SeqCst);
+        srv.control
+            .throttle_chunk_delay_ms
+            .store(0, Ordering::SeqCst);
 
-        // Resume with saved segments -> completes and matches SHA-256
-        let final_outcome = run_http_download_job(
-            cfg.clone(),
-            Some(paused_outcome.segments.clone()),
+        let err = run_http_download_job(
+            cfg,
+            Some(paused_outcome.segments),
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
             |_, _, _| {},
             |_| {},
         )
         .await
-        .unwrap();
+        .expect_err("must detect ETag mutation on resume");
 
-        assert_eq!(
-            final_outcome.verified_checksum.as_deref(),
-            Some(expected_sha256_for_size(size).as_str())
+        assert!(
+            matches!(err, FluxaError::RemoteFileChanged { .. }),
+            "expected RemoteFileChanged, got {err:?}"
         );
     }
 
     #[tokio::test]
-    async fn detects_expired_link_403_and_recovers_after_refresh() {
+    async fn detects_expired_link_403_mid_download_and_recovers_after_refresh() {
         let srv = TestServerHandle::start().await;
-        srv.control.link_expired.store(true, Ordering::SeqCst);
+        srv.control
+            .throttle_chunk_delay_ms
+            .store(25, Ordering::SeqCst);
 
         let dir = tempfile::tempdir().unwrap();
-        let size = 512 * 1024;
+        let size = 1024 * 1024;
         let mut cfg = sample_cfg(
             "exp-job",
             srv.url(&format!("/expiring/{size}")),
@@ -896,9 +1037,33 @@ mod tests {
             StreamMode::Segmented,
         );
 
-        let err = run_http_download_job(
+        let ctrl = JobControlHandle::new();
+        let ctrl_pause = ctrl.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ctrl_pause.pause();
+        });
+
+        let paused = run_http_download_job(
             cfg.clone(),
             None,
+            HierarchicalLimiter::default(),
+            ctrl,
+            |_, _, _| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        // Expire the link on the server before resuming
+        srv.control.link_expired.store(true, Ordering::SeqCst);
+        srv.control
+            .throttle_chunk_delay_ms
+            .store(0, Ordering::SeqCst);
+
+        let err = run_http_download_job(
+            cfg.clone(),
+            Some(paused.segments.clone()),
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
             |_, _, _| {},
@@ -908,9 +1073,47 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, FluxaError::LinkExpired { status: 403, .. }));
 
-        // Simulate browser extension supplying fresh cookie
+        // Refresh the link with a valid session cookie and resume without corrupting the file
         cfg.cookies = Some("session=valid".into());
         let ok = run_http_download_job(
+            cfg,
+            Some(paused.segments),
+            HierarchicalLimiter::default(),
+            JobControlHandle::new(),
+            |_, _, _| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.total_bytes, size);
+        assert_eq!(
+            ok.verified_checksum.as_deref(),
+            Some(expected_sha256_for_size(size).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn server_without_range_support_falls_back_to_single_stream_and_completes() {
+        let srv = TestServerHandle::start().await;
+        let size = 512 * 1024 + 19;
+        let url = srv.url(&format!("/norange/{size}"));
+
+        let probe = probe_url(&url, &BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        assert!(!probe.accept_ranges);
+        assert_eq!(probe.mode, StreamMode::Single);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = sample_cfg(
+            "norange-job",
+            url,
+            dir.path().to_path_buf(),
+            probe.size,
+            probe.mode,
+        );
+
+        let outcome = run_http_download_job(
             cfg,
             None,
             HierarchicalLimiter::default(),
@@ -920,6 +1123,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ok.total_bytes, size);
+
+        assert_eq!(outcome.total_bytes, size);
+        assert_eq!(
+            outcome.verified_checksum.as_deref(),
+            Some(expected_sha256_for_size(size).as_str())
+        );
     }
 }

@@ -205,6 +205,37 @@ mod tests {
     }
 
     #[test]
+    fn min_split_size_256_kib_is_enforced() {
+        let id = "dl-minsplit".to_string();
+        let mut too_small = vec![SegmentRecord {
+            download_id: id.clone(),
+            idx: 0,
+            start: 0,
+            end: (2 * MIN_SPLIT_SIZE) - 2,
+            downloaded: 0,
+        }];
+        assert!(
+            try_split_largest_segment(&mut too_small, MIN_SPLIT_SIZE).is_none(),
+            "must not split when remaining < 2 * 256 KiB"
+        );
+
+        let mut exact = vec![SegmentRecord {
+            download_id: id,
+            idx: 0,
+            start: 0,
+            end: (2 * MIN_SPLIT_SIZE) - 1,
+            downloaded: 0,
+        }];
+        let new_idx = try_split_largest_segment(&mut exact, MIN_SPLIT_SIZE)
+            .expect("must split when remaining == 2 * 256 KiB");
+        assert_eq!(new_idx, 1);
+        assert_eq!(exact.len(), 2);
+        assert_eq!(exact[0].remaining(), MIN_SPLIT_SIZE);
+        assert_eq!(exact[1].remaining(), MIN_SPLIT_SIZE);
+        verify_segment_invariants(&exact, 2 * MIN_SPLIT_SIZE).unwrap();
+    }
+
+    #[test]
     fn randomized_property_test_dynamic_resplitting_never_creates_gaps_or_overlaps() {
         let id = "dl-prop".to_string();
         let mut rng = fastrand::Rng::with_seed(0xF10A_2026);

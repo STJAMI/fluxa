@@ -289,6 +289,11 @@ impl SegmentWriteBuffer {
         }
         Ok(())
     }
+
+    /// Returns the exact byte offset in the file up to which buffered data has been physically flushed.
+    pub fn flushed_offset(&self) -> u64 {
+        self.base_offset
+    }
 }
 
 /// Writes the Windows Mark-of-the-Web (`:Zone.Identifier` NTFS Alternate Data Stream)

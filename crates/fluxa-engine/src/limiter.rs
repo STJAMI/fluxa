@@ -32,7 +32,7 @@ impl TokenBucketLimiter {
         Self {
             rate_bps: Arc::new(AtomicU64::new(rate)),
             inner: Arc::new(Mutex::new(BucketInner {
-                available_tokens: rate as f64,
+                available_tokens: 0.0,
                 last_refill: Instant::now(),
             })),
         }
@@ -42,7 +42,7 @@ impl TokenBucketLimiter {
         let rate = limit_bps.unwrap_or(0);
         self.rate_bps.store(rate, Ordering::SeqCst);
         let mut guard = self.inner.lock();
-        guard.available_tokens = (rate as f64).min(guard.available_tokens);
+        guard.available_tokens = 0.0;
         guard.last_refill = Instant::now();
     }
 
@@ -59,35 +59,47 @@ impl TokenBucketLimiter {
         if bytes == 0 {
             return;
         }
-        loop {
+        // Break large acquisitions into smaller slices so token refill stays smooth and accurate.
+        let mut remaining = bytes;
+        while remaining > 0 {
             let rate = self.rate_bps.load(Ordering::Relaxed);
             if rate == 0 {
                 return;
             }
-            let wait_dur = {
-                let mut guard = self.inner.lock();
-                let now = Instant::now();
-                let elapsed = now.duration_since(guard.last_refill).as_secs_f64();
-                guard.last_refill = now;
-                let max_burst = (rate as f64).max(bytes as f64);
-                guard.available_tokens =
-                    (guard.available_tokens + elapsed * (rate as f64)).min(max_burst);
+            let slice_cap = ((rate as usize) / 20).clamp(1024, 32 * 1024);
+            let step = remaining.min(slice_cap);
 
-                let needed = bytes as f64;
-                if guard.available_tokens >= needed {
-                    guard.available_tokens -= needed;
-                    None
-                } else {
-                    let deficit = needed - guard.available_tokens;
-                    guard.available_tokens = 0.0;
-                    Some(Duration::from_secs_f64((deficit / (rate as f64)).min(0.25)))
+            loop {
+                let rate_now = self.rate_bps.load(Ordering::Relaxed);
+                if rate_now == 0 {
+                    return;
                 }
-            };
+                let wait_dur = {
+                    let mut guard = self.inner.lock();
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(guard.last_refill).as_secs_f64();
+                    guard.last_refill = now;
+                    let max_burst = ((rate_now as f64) * 0.05).max(step as f64);
+                    guard.available_tokens =
+                        (guard.available_tokens + elapsed * (rate_now as f64)).min(max_burst);
 
-            match wait_dur {
-                None => return,
-                Some(d) => tokio::time::sleep(d).await,
+                    let needed = step as f64;
+                    if guard.available_tokens >= needed {
+                        guard.available_tokens -= needed;
+                        None
+                    } else {
+                        let deficit = needed - guard.available_tokens;
+                        Some(Duration::from_secs_f64((deficit / (rate_now as f64)).min(0.1)))
+                    }
+                };
+
+                match wait_dur {
+                    None => break,
+                    Some(d) => tokio::time::sleep(d).await,
+                }
             }
+
+            remaining -= step;
         }
     }
 }
@@ -110,5 +122,32 @@ impl HierarchicalLimiter {
     pub async fn acquire(&self, bytes: usize) {
         self.local.acquire(bytes).await;
         self.global.acquire(bytes).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn speed_limiter_holds_configured_rate_within_ten_percent() {
+        let target_rate_bps = 500_000u64; // 500 KB/s
+        let total_bytes = 500_000usize; // 500 KB -> expected ~1.0s
+        let limiter = TokenBucketLimiter::new(Some(target_rate_bps));
+
+        let start = Instant::now();
+        let mut sent = 0usize;
+        while sent < total_bytes {
+            let chunk = (total_bytes - sent).min(25_000);
+            limiter.acquire(chunk).await;
+            sent += chunk;
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let measured_rate = (total_bytes as f64) / elapsed;
+        let ratio = measured_rate / (target_rate_bps as f64);
+        assert!(
+            (0.90..=1.10).contains(&ratio),
+            "expected rate within 10% of {target_rate_bps} B/s, got {measured_rate:.1} B/s (ratio {ratio:.3}, elapsed {elapsed:.3}s)"
+        );
     }
 }

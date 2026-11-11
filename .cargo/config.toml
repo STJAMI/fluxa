@@ -1,3 +1,3 @@
 [build]
-target-dir = "C:/Users/stjam/AppData/Local/Temp/fluxa-target"
+target-dir = "C:/dev/fluxa-target"
 incremental = false

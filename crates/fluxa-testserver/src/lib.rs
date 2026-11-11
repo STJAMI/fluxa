@@ -9,13 +9,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::Full;
-use hyper::body::Incoming;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+
+type RespBody = BoxBody<Bytes, Infallible>;
+
+fn full_body(bytes: impl Into<Bytes>) -> RespBody {
+    Full::new(bytes.into()).boxed()
+}
 
 /// Deterministic byte value at offset `offset` so arbitrary-size files (up to multi-GB)
 /// can be synthesized without allocating full buffers in memory.
@@ -52,6 +59,7 @@ pub struct HarnessControl {
     pub total_requests: AtomicUsize,
     pub range_requests: AtomicUsize,
     pub drop_first_n_ranges: AtomicUsize,
+    pub truncate_first_n_ranges: AtomicUsize,
     pub transient_503_count: AtomicUsize,
     pub slow_worker_once_delay_ms: AtomicU64,
     pub etag_version: AtomicU32,
@@ -142,7 +150,7 @@ async fn handle_request(
     req: Request<Incoming>,
     ctrl: Arc<HarnessControl>,
     addr: SocketAddr,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<RespBody>, Infallible> {
     ctrl.total_requests.fetch_add(1, Ordering::SeqCst);
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -161,7 +169,7 @@ async fn handle_request(
         {
             return Ok(Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(Full::new(Bytes::from_static(b"Simulated 503")))
+                .body(full_body(&b"Simulated 503"[..]))
                 .unwrap());
         }
     }
@@ -192,20 +200,28 @@ async fn handle_request(
                     "Content-Disposition",
                     format!("attachment; filename=\"norange-{size}.bin\""),
                 )
-                .body(Full::new(Bytes::from(body)))
+                .body(full_body(body))
                 .unwrap())
         }
         ["chunked", size_s] => {
             let size: u64 = size_s.parse().unwrap_or(1024);
-            let body = if method == Method::HEAD {
-                Vec::new()
-            } else {
-                generate_deterministic_range(0, size as usize)
-            };
+            if method == Method::HEAD {
+                // Streaming endpoints without known size refuse HEAD so prober falls back to GET
+                return Ok(Response::builder()
+                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                    .body(full_body(Bytes::new()))
+                    .unwrap());
+            }
+            let data = generate_deterministic_range(0, size as usize);
+            let chunks: Vec<Bytes> = data
+                .chunks(512)
+                .map(Bytes::copy_from_slice)
+                .collect();
+            let stream_body = ChunkedDataBody(chunks.into_iter()).boxed();
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "application/octet-stream")
-                .body(Full::new(Bytes::from(body)))
+                .body(stream_body)
                 .unwrap())
         }
         ["redirect", hops_s, size_s] => {
@@ -216,7 +232,7 @@ async fn handle_request(
                 Ok(Response::builder()
                     .status(StatusCode::FOUND)
                     .header("Location", next)
-                    .body(Full::new(Bytes::new()))
+                    .body(full_body(Bytes::new()))
                     .unwrap())
             } else {
                 let mut resp = serve_range_endpoint(&req, &method, size, &ctrl, false)
@@ -240,7 +256,7 @@ async fn handle_request(
                     return Ok(Response::builder()
                         .status(StatusCode::PRECONDITION_FAILED)
                         .header("ETag", current_etag)
-                        .body(Full::new(Bytes::from_static(b"ETag changed")))
+                        .body(full_body(&b"ETag changed"[..]))
                         .unwrap());
                 }
             }
@@ -263,14 +279,17 @@ async fn handle_request(
             if ctrl.link_expired.load(Ordering::SeqCst) && !cookie_ok && !token_ok {
                 return Ok(Response::builder()
                     .status(StatusCode::FORBIDDEN)
-                    .body(Full::new(Bytes::from_static(b"Link expired")))
+                    .body(full_body(&b"Link expired"[..]))
                     .unwrap());
             }
             serve_range_endpoint(&req, &method, size, &ctrl, false).await
         }
         ["auth-basic", size_s] => {
             let size: u64 = size_s.parse().unwrap_or(1024);
-            let expected = format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "fluxa:secret"));
+            let expected = format!(
+                "Basic {}",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "fluxa:secret")
+            );
             let auth_ok = req
                 .headers()
                 .get("authorization")
@@ -281,7 +300,7 @@ async fn handle_request(
                 return Ok(Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
                     .header("WWW-Authenticate", "Basic realm=\"FluxaTest\"")
-                    .body(Full::new(Bytes::from_static(b"Unauthorized")))
+                    .body(full_body(&b"Unauthorized"[..]))
                     .unwrap());
             }
             serve_range_endpoint(&req, &method, size, &ctrl, false).await
@@ -289,9 +308,7 @@ async fn handle_request(
         ["robots.txt"] => Ok(Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "text/plain")
-            .body(Full::new(Bytes::from_static(
-                b"User-agent: *\nDisallow: /site/private/\n",
-            )))
+            .body(full_body(&b"User-agent: *\nDisallow: /site/private/\n"[..]))
             .unwrap()),
         ["site", "index.html"] => {
             let html = format!(
@@ -305,7 +322,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "text/html")
-                .body(Full::new(Bytes::from(html)))
+                .body(full_body(html))
                 .unwrap())
         }
         ["site", "page2.html"] => {
@@ -316,10 +333,13 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "text/html")
-                .body(Full::new(Bytes::from_static(html.as_bytes())))
+                .body(full_body(html.as_bytes()))
                 .unwrap())
         }
-        ["site", "photo.jpg"] | ["site", "manual.pdf"] | ["site", "clip.mp4"] | ["site", "private", "secret.zip"] => {
+        ["site", "photo.jpg"]
+        | ["site", "manual.pdf"]
+        | ["site", "clip.mp4"]
+        | ["site", "private", "secret.zip"] => {
             serve_range_endpoint(&req, &method, 2048, &ctrl, false).await
         }
         ["hls", "master.m3u8"] => {
@@ -331,7 +351,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "application/vnd.apple.mpegurl")
-                .body(Full::new(Bytes::from_static(m3u8.as_bytes())))
+                .body(full_body(m3u8.as_bytes()))
                 .unwrap())
         }
         ["hls", "variant_720p.m3u8"] | ["hls", "variant_1080p.m3u8"] => {
@@ -348,7 +368,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "application/vnd.apple.mpegurl")
-                .body(Full::new(Bytes::from_static(m3u8.as_bytes())))
+                .body(full_body(m3u8.as_bytes()))
                 .unwrap())
         }
         ["hls", seg_name] if seg_name.starts_with("seg_") => {
@@ -362,13 +382,27 @@ async fn handle_request(
                 .status(StatusCode::OK)
                 .header("Content-Type", "video/mp2t")
                 .header("Content-Length", data.len().to_string())
-                .body(Full::new(Bytes::from(data)))
+                .body(full_body(data))
                 .unwrap())
         }
         _ => Ok(Response::builder()
             .status(StatusCode::NOT_FOUND)
-            .body(Full::new(Bytes::from_static(b"Not Found")))
+            .body(full_body(&b"Not Found"[..]))
             .unwrap()),
+    }
+}
+
+struct ChunkedDataBody(std::vec::IntoIter<Bytes>);
+
+impl hyper::body::Body for ChunkedDataBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.0.next().map(|b| Ok(Frame::data(b))))
     }
 }
 
@@ -378,7 +412,7 @@ async fn serve_range_endpoint(
     total_size: u64,
     ctrl: &Arc<HarnessControl>,
     flaky: bool,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<RespBody>, Infallible> {
     let etag = format!("\"etag-v1-{total_size}\"");
     let last_mod = "Wed, 11 Nov 2026 12:00:00 GMT";
     let disp = format!("attachment; filename=\"test-{total_size}.bin\"");
@@ -392,7 +426,7 @@ async fn serve_range_endpoint(
             .header("Last-Modified", last_mod)
             .header("Content-Type", "application/octet-stream")
             .header("Content-Disposition", &disp)
-            .body(Full::new(Bytes::new()))
+            .body(full_body(Bytes::new()))
             .unwrap());
     }
 
@@ -417,7 +451,7 @@ async fn serve_range_endpoint(
                 {
                     return Ok(Response::builder()
                         .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(Full::new(Bytes::from_static(b"Simulated dropped range")))
+                        .body(full_body(&b"Simulated dropped range"[..]))
                         .unwrap());
                 }
             }
@@ -429,6 +463,37 @@ async fn serve_range_endpoint(
             if chunk_delay > 0 {
                 tokio::time::sleep(Duration::from_millis(chunk_delay)).await;
             }
+
+            // Simulate mid-stream socket truncation on first N range requests if configured
+            if flaky {
+                loop {
+                    let truncs = ctrl.truncate_first_n_ranges.load(Ordering::SeqCst);
+                    if truncs == 0 {
+                        break;
+                    }
+                    if ctrl
+                        .truncate_first_n_ranges
+                        .compare_exchange(truncs, truncs - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        let half_len = (len / 2).max(1);
+                        let partial = generate_deterministic_range(start, half_len);
+                        return Ok(Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header("Accept-Ranges", "bytes")
+                            .header(
+                                "Content-Range",
+                                format!("bytes {start}-{end}/{total_size}"),
+                            )
+                            .header("ETag", &etag)
+                            .header("Last-Modified", last_mod)
+                            .header("Content-Type", "application/octet-stream")
+                            .body(full_body(partial))
+                            .unwrap());
+                    }
+                }
+            }
+
             let body = generate_deterministic_range(start, len);
             return Ok(Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
@@ -442,13 +507,13 @@ async fn serve_range_endpoint(
                 .header("Last-Modified", last_mod)
                 .header("Content-Type", "application/octet-stream")
                 .header("Content-Disposition", &disp)
-                .body(Full::new(Bytes::from(body)))
+                .body(full_body(body))
                 .unwrap());
         } else {
             return Ok(Response::builder()
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header("Content-Range", format!("bytes */{total_size}"))
-                .body(Full::new(Bytes::new()))
+                .body(full_body(Bytes::new()))
                 .unwrap());
         }
     }
@@ -462,7 +527,7 @@ async fn serve_range_endpoint(
         .header("Last-Modified", last_mod)
         .header("Content-Type", "application/octet-stream")
         .header("Content-Disposition", &disp)
-        .body(Full::new(Bytes::from(body)))
+        .body(full_body(body))
         .unwrap())
 }
 
