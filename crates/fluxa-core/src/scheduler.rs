@@ -48,14 +48,14 @@ impl PowerController for WindowsPowerController {
             FinishScheduleAction::Sleep => {
                 #[cfg(windows)]
                 unsafe {
-                    windows_sys::Win32::System::Power::SetSuspendState(0, 0, 0);
+                    windows_sys::Win32::System::Power::SetSuspendState(false, false, false);
                 }
                 Ok(())
             }
             FinishScheduleAction::Hibernate => {
                 #[cfg(windows)]
                 unsafe {
-                    windows_sys::Win32::System::Power::SetSuspendState(1, 0, 0);
+                    windows_sys::Win32::System::Power::SetSuspendState(true, false, false);
                 }
                 Ok(())
             }

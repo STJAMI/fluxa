@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use fluxa_common::{
-    AddDownloadRequest, Category, ConflictPolicy, CoreCommand, CoreEvent, DownloadId, DownloadItem,
+    AddDownloadRequest, ConflictPolicy, CoreCommand, CoreEvent, DownloadId, DownloadItem,
     DownloadKind, DownloadStatus, FluxaError, FluxaResult, InitialStateSnapshot, ProgressDiff,
-    SiteRule, SniffedMediaItem, StartMode, StreamMode,
+    SniffedMediaItem, StartMode, StreamMode,
 };
 use fluxa_engine::{
     classify_download_kind, compute_file_checksum, filename_from_url, probe_url,

@@ -3,7 +3,7 @@
 //! Blueprint §4.2, §4.3, §4.4.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 use fluxa_common::{
     brand::{APP_NAME, PORTABLE_FLAG_FILE},
     AppSettings, Category, ChecksumAlgo, ConflictPolicy, DailyStats, DownloadId, DownloadItem,
-    DownloadKind, DownloadStatus, FinishScheduleAction, FluxaError, FluxaResult,
-    PostDownloadAction, ProxyConfig, QueueConfig, ScheduleConfig, SegmentRecord, SegmentView,
-    SiteRule, StreamMode, ThemeMode,
+    DownloadKind, DownloadStatus, FinishScheduleAction, FluxaError, FluxaResult, ProxyConfig,
+    QueueConfig, ScheduleConfig, SegmentRecord, SegmentView, SiteRule, StreamMode, ThemeMode,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -1104,6 +1103,7 @@ impl StorageDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluxa_common::PostDownloadAction;
 
     #[test]
     fn dpapi_roundtrip_never_stores_plaintext() {

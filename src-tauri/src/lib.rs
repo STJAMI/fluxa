@@ -26,7 +26,7 @@ pub struct AppState {
 }
 
 #[tauri::command]
-pub async fn fluxa_dispatch(
+async fn fluxa_dispatch(
     state: State<'_, AppState>,
     command: CoreCommand,
 ) -> Result<serde_json::Value, String> {

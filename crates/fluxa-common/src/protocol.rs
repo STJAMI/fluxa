@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::{
     AddDownloadRequest, AppSettings, Category, ChecksumAlgo, ConflictPolicy, DailyStats,
     DownloadId, DownloadItem, DownloadStatus, FinishScheduleAction, GrabbedFileCandidate,
-    LinkCheckItem, ProbeResult, QueueConfig, ScheduleConfig, SegmentView, SiteGrabberRequest,
+    LinkCheckItem, QueueConfig, ScheduleConfig, SegmentView, SiteGrabberRequest,
     SiteRule, SniffedMediaItem,
 };
 
