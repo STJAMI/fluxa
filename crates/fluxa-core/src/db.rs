@@ -893,6 +893,20 @@ impl StorageDb {
         Ok(())
     }
 
+    pub fn reorder_queue(&self, queue_id: &str, ordered_ids: &[DownloadId]) -> FluxaResult<()> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().timestamp();
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            let fake_ts = now + (ordered_ids.len().saturating_sub(idx)) as i64 * 10;
+            conn.execute(
+                "UPDATE downloads SET created_at = ?1 WHERE id = ?2 AND queue_id = ?3",
+                params![fake_ts, id, queue_id],
+            )
+            .map_err(|e| FluxaError::Database(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub fn list_schedules(&self) -> FluxaResult<Vec<ScheduleConfig>> {
         let conn = self.conn.lock();
         let mut stmt = conn

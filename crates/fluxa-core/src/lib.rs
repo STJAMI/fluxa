@@ -13,3 +13,6 @@ pub use ipc::*;
 pub use manager::*;
 pub use post_actions::*;
 pub use scheduler::*;
+
+#[cfg(test)]
+mod tests;

@@ -43,6 +43,7 @@ pub struct CoreManager {
     sniffed_media: Arc<Mutex<Vec<SniffedMediaItem>>>,
     countdown_handle: Arc<Mutex<Option<FinishCountdownHandle>>>,
     power_controller: Arc<dyn PowerController>,
+    clock: Arc<parking_lot::RwLock<Arc<dyn crate::scheduler::Clock>>>,
 }
 
 impl CoreManager {
@@ -65,6 +66,9 @@ impl CoreManager {
             sniffed_media: Arc::new(Mutex::new(Vec::new())),
             countdown_handle: Arc::new(Mutex::new(None)),
             power_controller: Arc::new(WindowsPowerController),
+            clock: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::scheduler::SystemClock,
+            ))),
         });
 
         // Spawn 6.7 Hz (150 ms) progress batch emitter loop
@@ -97,6 +101,14 @@ impl CoreManager {
 
     pub fn emit(&self, event: CoreEvent) {
         let _ = self.event_tx.send(event);
+    }
+
+    pub fn set_clock(&self, clock: Arc<dyn crate::scheduler::Clock>) {
+        *self.clock.write() = clock;
+    }
+
+    pub fn get_clock(&self) -> Arc<dyn crate::scheduler::Clock> {
+        self.clock.read().clone()
     }
 
     pub fn get_initial_state(&self) -> FluxaResult<InitialStateSnapshot> {
@@ -398,6 +410,13 @@ impl CoreManager {
 
         self.active_controls.lock().remove(&id);
 
+        if ctrl.is_cancelled() || matches!(outcome_res, Err(FluxaError::Cancelled)) {
+            if let Some(ref qid) = item.queue_id {
+                self.pump_queue(qid);
+            }
+            return Ok(());
+        }
+
         if ctrl.is_paused() {
             let segs = self.db.load_segments(&id).unwrap_or_default();
             item.downloaded = segs.iter().map(|s| s.downloaded).sum();
@@ -487,7 +506,10 @@ impl CoreManager {
                 ));
                 item.speed_bps = 0;
                 self.db.upsert_download(&item, None)?;
-                self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+                if let Some(ref qid) = item.queue_id {
+                    self.pump_queue(qid);
+                }
                 Ok(())
             }
             Err(FluxaError::RemoteFileChanged { expected, actual }) => {
@@ -497,7 +519,16 @@ impl CoreManager {
                 ));
                 item.speed_bps = 0;
                 self.db.upsert_download(&item, None)?;
-                self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+                if let Some(ref qid) = item.queue_id {
+                    self.pump_queue(qid);
+                }
+                Ok(())
+            }
+            Err(FluxaError::Cancelled) => {
+                if let Some(ref qid) = item.queue_id {
+                    self.pump_queue(qid);
+                }
                 Ok(())
             }
             Err(err) => {
@@ -505,7 +536,10 @@ impl CoreManager {
                 item.error = Some(err.to_string());
                 item.speed_bps = 0;
                 self.db.upsert_download(&item, None)?;
-                self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+                if let Some(ref qid) = item.queue_id {
+                    self.pump_queue(qid);
+                }
                 Err(err)
             }
         }
@@ -518,27 +552,55 @@ impl CoreManager {
         let Some(q) = queues.into_iter().find(|q| q.id == queue_id) else {
             return;
         };
+        if let Some(ref sched_id) = q.schedule_id {
+            if let Ok(schedules) = self.db.list_schedules() {
+                if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
+                    let clk = self.get_clock();
+                    if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
+                        return;
+                    }
+                }
+            }
+        }
         let Ok(all) = self.db.list_downloads() else {
             return;
         };
-        let active_in_q = all
-            .iter()
-            .filter(|d| {
-                d.queue_id.as_deref() == Some(queue_id) && d.status == DownloadStatus::Downloading
-            })
-            .count();
 
-        let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
-        if slots == 0 {
-            return;
+        let mut to_spawn = Vec::new();
+        {
+            let active_ctrls = self.active_controls.lock();
+            let active_in_q = all
+                .iter()
+                .filter(|d| {
+                    d.queue_id.as_deref() == Some(queue_id)
+                        && (d.status == DownloadStatus::Downloading
+                            || active_ctrls.contains_key(&d.id))
+                })
+                .count();
+
+            let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
+            if slots == 0 {
+                return;
+            }
+
+            for mut d in all
+                .into_iter()
+                .filter(|d| {
+                    d.queue_id.as_deref() == Some(queue_id)
+                        && d.status == DownloadStatus::Queued
+                        && !active_ctrls.contains_key(&d.id)
+                })
+                .take(slots)
+            {
+                d.status = DownloadStatus::Downloading;
+                let _ = self.db.upsert_download(&d, None);
+                self.emit(CoreEvent::DownloadUpserted(Box::new(d.clone())));
+                to_spawn.push(d.id);
+            }
         }
 
-        for d in all
-            .into_iter()
-            .filter(|d| d.queue_id.as_deref() == Some(queue_id) && d.status == DownloadStatus::Queued)
-            .take(slots)
-        {
-            self.spawn_download_worker(d.id);
+        for id in to_spawn {
+            self.spawn_download_worker(id);
         }
     }
 
@@ -792,7 +854,13 @@ impl CoreManager {
                 self.db.delete_queue(&id)?;
                 Ok(serde_json::to_value(self.db.list_queues()?).unwrap())
             }
-            CoreCommand::ReorderQueue { .. } => Ok(serde_json::json!({ "ok": true })),
+            CoreCommand::ReorderQueue {
+                queue_id,
+                ordered_download_ids,
+            } => {
+                self.db.reorder_queue(&queue_id, &ordered_download_ids)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
             CoreCommand::StartQueue { queue_id } => {
                 self.pump_queue(&queue_id);
                 Ok(serde_json::json!({ "ok": true }))

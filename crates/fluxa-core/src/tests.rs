@@ -1,0 +1,721 @@
+//! STEP 3: Core Integration Tests
+//! Covers all 11 core engine and manager workflows:
+//! 1. Add download & completes with SHA-256
+//! 2. Pause midway with partial progress preserved
+//! 3. Resume paused download and verify SHA-256
+//! 4. Cancel active download deletes .fluxa-part and removes DB record
+//! 5. Queue ordering changes execution order via ReorderQueue
+//! 6. Parallel limit enforces max_parallel and starts next when slot frees
+//! 7. Schedule start/stop with FakeClock gates pump_queue
+//! 8. SQLite persistence across restart
+//! 9. Batched progress events never emit per-chunk and diffs coalesce
+//! 10. Duplicate detection via probe_url
+//! 11. Filename conflict policy with ConflictPolicy::Rename
+
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fluxa_common::{
+    AddDownloadRequest, ChecksumAlgo, ConflictPolicy, CoreCommand, CoreEvent, DownloadItem,
+    DownloadStatus, FinishScheduleAction, ProgressDiff, ProxyConfig, QueueConfig, ScheduleConfig,
+    SegmentRecord, StartMode,
+};
+use fluxa_engine::compute_file_checksum;
+use fluxa_testserver::{expected_sha256_for_size, TestServerHandle};
+use tempfile::TempDir;
+
+use crate::db::StorageDb;
+use crate::event_batcher::EventBatcher;
+use crate::manager::CoreManager;
+use crate::scheduler::Clock;
+
+struct FakeClock {
+    day: u8,
+    hh_mm: (u8, u8),
+}
+
+impl Clock for FakeClock {
+    fn now_weekday_sun0(&self) -> u8 {
+        self.day
+    }
+
+    fn now_hh_mm(&self) -> (u8, u8) {
+        self.hh_mm
+    }
+}
+
+fn create_test_manager(tmp: &TempDir) -> Arc<CoreManager> {
+    let db = Arc::new(StorageDb::open_in_memory().expect("open test in-memory db"));
+    let mut settings = db.load_settings().expect("load default settings");
+    settings.proxy = ProxyConfig::none();
+    settings.prevent_sleep_while_downloading = false;
+    settings.toast_on_complete = false;
+    settings.default_download_dir = tmp.path().to_string_lossy().to_string();
+    db.save_settings(&settings).expect("save test settings");
+
+    CoreManager::new(db, tmp.path().to_path_buf(), false)
+}
+
+fn sample_request(url: &str, file_name: &str, dir: &TempDir) -> AddDownloadRequest {
+    AddDownloadRequest {
+        url: url.to_string(),
+        mirrors: Vec::new(),
+        file_name: Some(file_name.to_string()),
+        dir: Some(dir.path().to_string_lossy().to_string()),
+        category_id: None,
+        queue_id: None,
+        max_connections: Some(4),
+        speed_limit_bps: None,
+        referer: None,
+        user_agent: None,
+        headers: BTreeMap::new(),
+        cookies: None,
+        auth: None,
+        proxy: Some(ProxyConfig::none()),
+        ignore_tls_errors: Some(false),
+        checksum_algo: None,
+        expected_checksum: None,
+        conflict_policy: ConflictPolicy::Rename,
+        start_mode: StartMode::StartNow,
+        post_action: Default::default(),
+        media_format_id: None,
+        subtitle_langs: None,
+        audio_only_format: None,
+        selected_file_indices: None,
+        sequential_torrent: None,
+        tags: Vec::new(),
+        notes: None,
+        page_url: None,
+        known_size: None,
+    }
+}
+
+// 1. Add download & completes with SHA-256
+#[tokio::test]
+async fn test_01_add_download_and_completes_verifies_sha256() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let total_size = 512 * 1024u64; // 512 KiB
+    let url = server.url(&format!("/range/{total_size}"));
+    let req = sample_request(&url, "complete_test.bin", &tmp);
+
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut finished = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+            if d.status == DownloadStatus::Completed {
+                assert_eq!(d.downloaded, total_size);
+                finished = true;
+                break;
+            }
+            if d.status == DownloadStatus::Failed {
+                panic!("download failed: {:?}", d.error);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(finished, "download did not complete within timeout");
+
+    let final_path = tmp.path().join("complete_test.bin");
+    assert!(final_path.exists(), "final file must exist on disk");
+    let file_bytes = std::fs::read(&final_path).unwrap();
+    assert_eq!(file_bytes.len() as u64, total_size);
+
+    let expected_hash = expected_sha256_for_size(total_size);
+    let actual_hash = compute_file_checksum(&final_path, ChecksumAlgo::Sha256).unwrap();
+    assert_eq!(actual_hash, expected_hash, "SHA-256 must match testserver source hash");
+}
+
+// 2. Pause — start a throttled download, pause mid-way, verify DownloadStatus::Paused and 0 < downloaded < size
+// 3. Resume — continue the paused download, verify completion and SHA-256
+#[tokio::test]
+async fn test_02_and_03_pause_and_resume_preserves_progress_and_matches_sha256() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(10, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let total_size = 1024 * 1024u64; // 1 MiB
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "pause_resume.bin", &tmp);
+    req.speed_limit_bps = Some(150_000); // 150 KB/s throttled
+
+    let item = mgr.add_download(req).await.expect("add download");
+
+    // Wait for partial progress (at least 32 KiB, but before finishing)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_progress = false;
+    while tokio::time::Instant::now() < deadline {
+        let segs = mgr.db.load_segments(&item.id).unwrap_or_default();
+        let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+        if downloaded >= 32 * 1024 {
+            saw_progress = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(saw_progress, "must see initial partial progress");
+
+    // Pause download
+    mgr.pause_download(&item.id).expect("pause download");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let paused_item = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .expect("find paused download");
+
+    assert_eq!(paused_item.status, DownloadStatus::Paused);
+    assert!(
+        paused_item.downloaded > 0,
+        "downloaded must be > 0 while paused, got {}",
+        paused_item.downloaded
+    );
+    assert!(
+        paused_item.downloaded < total_size,
+        "downloaded must be < total_size while paused, got {}",
+        paused_item.downloaded
+    );
+
+    // STEP 3: Resume the paused download
+    server.control.throttle_chunk_delay_ms.store(0, Ordering::SeqCst);
+    mgr.handle_command(CoreCommand::SetDownloadSpeedLimit {
+        id: item.id.clone(),
+        limit_bps: None,
+    })
+    .await
+    .unwrap();
+
+    mgr.resume_download(&item.id).expect("resume download");
+
+    // Wait for completion
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut resumed_complete = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+            if d.status == DownloadStatus::Completed {
+                assert_eq!(d.downloaded, total_size);
+                resumed_complete = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(resumed_complete, "download must complete after resume");
+
+    let final_path = tmp.path().join("pause_resume.bin");
+    assert!(final_path.exists());
+    let file_bytes = std::fs::read(&final_path).unwrap();
+    assert_eq!(file_bytes.len() as u64, total_size);
+
+    let expected_hash = expected_sha256_for_size(total_size);
+    let actual_hash = compute_file_checksum(&final_path, ChecksumAlgo::Sha256).unwrap();
+    assert_eq!(actual_hash, expected_hash, "SHA-256 must match after resume");
+}
+
+// 4. Cancel — cancel an active download, verify .fluxa-part is deleted and DB record removed
+#[tokio::test]
+async fn test_04_cancel_download_deletes_partial_file_and_removes_db_record() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(15, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let total_size = 1024 * 1024u64;
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "cancel_test.bin", &tmp);
+    req.speed_limit_bps = Some(80_000);
+
+    let item = mgr.add_download(req).await.expect("add download");
+    let part_path = fluxa_engine::part_file_path(&tmp.path().join("cancel_test.bin"));
+
+    // Wait until .fluxa-part file is created on disk
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if part_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(part_path.exists(), "part file must exist during active download");
+
+    // Cancel with delete_partial_file: true
+    mgr.handle_command(CoreCommand::CancelDownload {
+        id: item.id.clone(),
+        delete_partial_file: true,
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(
+        !part_path.exists(),
+        ".fluxa-part file must be deleted upon cancel with delete_partial_file: true"
+    );
+    let all = mgr.db.list_downloads().unwrap();
+    assert!(
+        all.iter().all(|d| d.id != item.id),
+        "download record must be deleted from database"
+    );
+}
+
+// 5. Queue ordering — add 3 queued downloads with different created_at, call ReorderQueue, verify execution order changes (use max_parallel = 1)
+#[tokio::test]
+async fn test_05_queue_reordering_changes_execution_order() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(20, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let queue_id = "test_q_order".to_string();
+    let q = QueueConfig {
+        id: queue_id.clone(),
+        name: "Order Queue".into(),
+        max_parallel: 1,
+        schedule_id: None,
+        speed_limit_bps: None,
+    };
+    mgr.db.upsert_queue(&q).unwrap();
+
+    let url = server.url("/range/524288");
+
+    let mut req_a = sample_request(&url, "file_a.bin", &tmp);
+    req_a.queue_id = Some(queue_id.clone());
+    req_a.start_mode = StartMode::AddToQueue;
+    req_a.speed_limit_bps = Some(50_000);
+    let item_a = mgr.add_download(req_a).await.unwrap();
+
+    let mut req_b = sample_request(&url, "file_b.bin", &tmp);
+    req_b.queue_id = Some(queue_id.clone());
+    req_b.start_mode = StartMode::AddToQueue;
+    req_b.speed_limit_bps = Some(50_000);
+    let item_b = mgr.add_download(req_b).await.unwrap();
+
+    let mut req_c = sample_request(&url, "file_c.bin", &tmp);
+    req_c.queue_id = Some(queue_id.clone());
+    req_c.start_mode = StartMode::AddToQueue;
+    req_c.speed_limit_bps = Some(50_000);
+    let item_c = mgr.add_download(req_c).await.unwrap();
+
+    // Reorder queue: explicitly put item_b first, then item_a, then item_c
+    mgr.handle_command(CoreCommand::ReorderQueue {
+        queue_id: queue_id.clone(),
+        ordered_download_ids: vec![item_b.id.clone(), item_a.id.clone(), item_c.id.clone()],
+    })
+    .await
+    .unwrap();
+
+    // Pump queue (max_parallel = 1, so only the top item should start)
+    mgr.pump_queue(&queue_id);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let downloads = mgr.db.list_downloads().unwrap();
+    let d_b = downloads.iter().find(|d| d.id == item_b.id).unwrap();
+    let d_a = downloads.iter().find(|d| d.id == item_a.id).unwrap();
+    let d_c = downloads.iter().find(|d| d.id == item_c.id).unwrap();
+
+    // item_b must have been picked first
+    assert_eq!(
+        d_b.status,
+        DownloadStatus::Downloading,
+        "item_b should be downloading as first in reordered queue, got {:?}",
+        d_b.status
+    );
+    assert_eq!(d_a.status, DownloadStatus::Queued, "item_a must still be queued");
+    assert_eq!(d_c.status, DownloadStatus::Queued, "item_c must still be queued");
+
+    // Clean up active download
+    let _ = mgr.handle_command(CoreCommand::CancelDownload {
+        id: item_b.id,
+        delete_partial_file: true,
+    })
+    .await;
+}
+
+// 6. Parallel limit — set max_parallel = 2 on queue, add 4 downloads, verify at most 2 run concurrently, next starts when slot frees
+#[tokio::test]
+async fn test_06_queue_parallel_limit_and_slot_refill() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(20, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let queue_id = "test_q_parallel".to_string();
+    let q = QueueConfig {
+        id: queue_id.clone(),
+        name: "Parallel Limit Queue".into(),
+        max_parallel: 2,
+        schedule_id: None,
+        speed_limit_bps: None,
+    };
+    mgr.db.upsert_queue(&q).unwrap();
+
+    let mut ids = Vec::new();
+    for i in 1..=4 {
+        let url = server.url(&format!("/range/262144?i={i}"));
+        let mut req = sample_request(&url, &format!("parallel_{i}.bin"), &tmp);
+        req.queue_id = Some(queue_id.clone());
+        req.start_mode = StartMode::AddToQueue;
+        let item = mgr.add_download(req).await.unwrap();
+        ids.push(item.id);
+    }
+
+    // Pump queue: with max_parallel = 2, only 2 should start
+    mgr.pump_queue(&queue_id);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let all = mgr.db.list_downloads().unwrap();
+    let active_count = all
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some(&queue_id) && d.status == DownloadStatus::Downloading)
+        .count();
+    assert_eq!(active_count, 2, "exactly 2 downloads must run concurrently");
+
+    // Remove throttle so downloads complete and trigger queue pump for remaining slots
+    server.control.throttle_chunk_delay_ms.store(0, Ordering::SeqCst);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut all_completed = false;
+    while tokio::time::Instant::now() < deadline {
+        let list = mgr.db.list_downloads().unwrap();
+        let completed = list
+            .iter()
+            .filter(|d| d.queue_id.as_deref() == Some(&queue_id) && d.status == DownloadStatus::Completed)
+            .count();
+        if completed == 4 {
+            all_completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !all_completed {
+        let list = mgr.db.list_downloads().unwrap();
+        let statuses: Vec<_> = list
+            .iter()
+            .map(|d| (&d.file_name, d.status, &d.error))
+            .collect();
+        panic!(
+            "all 4 downloads must complete sequentially in slots of 2, actual: {:?}",
+            statuses
+        );
+    }
+}
+
+// 7. Schedule start/stop — use FakeClock from scheduler.rs tests, verify is_schedule_active gates pump_queue
+#[tokio::test]
+async fn test_07_schedule_start_stop_with_fake_clock_gates_pump_queue() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let sched_id = "sched_night".to_string();
+    let sched = ScheduleConfig {
+        id: sched_id.clone(),
+        name: "Night Download Window".into(),
+        start_time: "22:00".into(),
+        stop_time: Some("06:00".into()),
+        days_of_week: vec![1, 2, 3, 4, 5],
+        repeat: true,
+        action_on_finish: FinishScheduleAction::None,
+        speed_limit_during_bps: None,
+        enabled: true,
+    };
+    mgr.db.upsert_schedule(&sched).unwrap();
+
+    let queue_id = "q_scheduled".to_string();
+    let q = QueueConfig {
+        id: queue_id.clone(),
+        name: "Scheduled Queue".into(),
+        max_parallel: 1,
+        schedule_id: Some(sched_id),
+        speed_limit_bps: None,
+    };
+    mgr.db.upsert_queue(&q).unwrap();
+
+    let url = server.url("/range/65536");
+    let mut req = sample_request(&url, "sched_file.bin", &tmp);
+    req.queue_id = Some(queue_id.clone());
+    req.start_mode = StartMode::AddToQueue;
+    let item = mgr.add_download(req).await.unwrap();
+
+    // 1. Clock is outside window (day 1, 14:00 daytime)
+    mgr.set_clock(Arc::new(FakeClock {
+        day: 1,
+        hh_mm: (14, 0),
+    }));
+
+    mgr.pump_queue(&queue_id);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cur = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .unwrap();
+    assert_eq!(
+        cur.status,
+        DownloadStatus::Queued,
+        "download must remain Queued while schedule is inactive"
+    );
+
+    // 2. Clock moves into active window (day 1, 23:30 night)
+    mgr.set_clock(Arc::new(FakeClock {
+        day: 1,
+        hh_mm: (23, 30),
+    }));
+
+    mgr.pump_queue(&queue_id);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cur_active = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .unwrap();
+    assert!(
+        matches!(
+            cur_active.status,
+            DownloadStatus::Downloading | DownloadStatus::Completed
+        ),
+        "download must start when schedule is active, got {:?}",
+        cur_active.status
+    );
+}
+
+// 8. SQLite persistence across restart — open StorageDb::open(path), add download, drop it, re-open from same path, verify download still present with correct segments
+#[test]
+fn test_08_sqlite_persistence_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa_persist.db");
+
+    let test_id = "persist_dl_1".to_string();
+    let seg1 = SegmentRecord {
+        download_id: test_id.clone(),
+        idx: 0,
+        start: 0,
+        end: 524287,
+        downloaded: 524288,
+    };
+    let seg2 = SegmentRecord {
+        download_id: test_id.clone(),
+        idx: 1,
+        start: 524288,
+        end: 1048575,
+        downloaded: 262144,
+    };
+
+    // First session: open db, insert download and segments, then drop
+    {
+        let db = StorageDb::open(&db_path).expect("open db first session");
+        let item = DownloadItem {
+            id: test_id.clone(),
+            url: "https://example.com/test_persist.iso".into(),
+            final_url: None,
+            mirrors: vec!["https://mirror.example.com/test_persist.iso".into()],
+            file_name: "test_persist.iso".into(),
+            dir: tmp.path().to_string_lossy().to_string(),
+            size: Some(1048576),
+            downloaded: 786432,
+            status: DownloadStatus::Paused,
+            kind: fluxa_common::DownloadKind::Https,
+            mode: fluxa_common::StreamMode::Segmented,
+            category_id: "other".into(),
+            queue_id: None,
+            max_connections: 8,
+            speed_limit_bps: Some(500_000),
+            speed_bps: 0,
+            eta_secs: None,
+            created_at: 1700000000,
+            completed_at: None,
+            referer: None,
+            user_agent: None,
+            headers: BTreeMap::new(),
+            etag: Some("\"etag123\"".into()),
+            last_modified: None,
+            checksum_algo: Some(ChecksumAlgo::Sha256),
+            expected_checksum: Some("abcdef1234567890".into()),
+            computed_checksum: None,
+            error: None,
+            segments: Vec::new(),
+            post_action: Default::default(),
+            tags: vec!["iso".into()],
+            rating: 4,
+            notes: "persisted notes".into(),
+            page_url: None,
+        };
+        db.upsert_download(&item, None).unwrap();
+        db.save_segments(&test_id, &[seg1.clone(), seg2.clone()])
+            .unwrap();
+    }
+
+    // Second session: re-open from same file path
+    {
+        let db2 = StorageDb::open(&db_path).expect("re-open db second session");
+        let downloads = db2.list_downloads().unwrap();
+        assert_eq!(downloads.len(), 1);
+        let d = &downloads[0];
+        assert_eq!(d.id, test_id);
+        assert_eq!(d.file_name, "test_persist.iso");
+        assert_eq!(d.status, DownloadStatus::Paused);
+        assert_eq!(d.size, Some(1048576));
+        assert_eq!(d.downloaded, 786432);
+        assert_eq!(d.etag.as_deref(), Some("\"etag123\""));
+
+        let loaded_segs = db2.load_segments(&test_id).unwrap();
+        assert_eq!(loaded_segs.len(), 2);
+        assert_eq!(loaded_segs[0], seg1);
+        assert_eq!(loaded_segs[1], seg2);
+    }
+}
+
+// 9. Batched progress events — subscribe to events, run a download, verify only CoreEvent::ProgressBatch events arrive (never per-chunk), and diffs coalesce
+#[tokio::test]
+async fn test_09_batched_progress_events_and_coalescing() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let mut event_rx = mgr.subscribe_events();
+
+    let total_size = 512 * 1024u64;
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "batch_test.bin", &tmp);
+    req.speed_limit_bps = Some(200_000);
+
+    let item = mgr.add_download(req).await.unwrap();
+
+    // Verify EventBatcher unit behavior: recording 100 fast chunk diffs coalesces into 1 diff
+    let batcher = EventBatcher::new();
+    for i in 1..=100 {
+        batcher.record_diff(ProgressDiff {
+            id: "dl_stress".into(),
+            downloaded: i * 1000,
+            size: Some(100_000),
+            speed_bps: 50_000,
+            eta_secs: None,
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: Vec::new(),
+        });
+    }
+    let flushed = batcher.flush_batch().expect("batch must not be empty");
+    match flushed {
+        CoreEvent::ProgressBatch(payload) => {
+            assert_eq!(payload.diffs.len(), 1, "100 updates must coalesce to 1 diff");
+            assert_eq!(payload.diffs[0].downloaded, 100_000);
+        }
+        _ => panic!("expected ProgressBatch event"),
+    }
+    assert!(batcher.flush_batch().is_none(), "second flush must be empty");
+
+    // Collect events while manager runs download
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut saw_progress_batch = false;
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                CoreEvent::ProgressBatch(payload) => {
+                    saw_progress_batch = true;
+                    // Verify every diff inside belongs to a known id
+                    for diff in payload.diffs {
+                        assert_eq!(diff.id, item.id);
+                    }
+                }
+                CoreEvent::DownloadUpserted(_) => {}
+                other => {
+                    panic!("unexpected raw event during progress: {:?}", other);
+                }
+            }
+        }
+        let cur = mgr
+            .db
+            .list_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == item.id)
+            .unwrap();
+        if cur.status == DownloadStatus::Completed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_progress_batch, "must receive at least one batched progress event");
+}
+
+// 10. Duplicate detection — add a download, probe the same URL, verify ProbeResult::is_duplicate_of is set
+#[tokio::test]
+async fn test_10_duplicate_detection_via_probe() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let url = server.url("/range/65536");
+    let mut req = sample_request(&url, "duplicate.zip", &tmp);
+    req.start_mode = StartMode::SaveForLater; // Keep paused, no download needed
+    let item = mgr.add_download(req).await.unwrap();
+
+    // Probe the same URL via handle_command
+    let probe_resp = mgr
+        .handle_command(CoreCommand::ProbeUrl {
+            url: url.clone(),
+            headers: BTreeMap::new(),
+            cookies: None,
+        })
+        .await
+        .expect("probe command");
+
+    let is_dup = probe_resp.get("is_duplicate_of").and_then(|v| v.as_str());
+    assert_eq!(
+        is_dup,
+        Some(item.id.as_str()),
+        "probe result must detect existing download as duplicate"
+    );
+}
+
+// 11. Filename conflict policy — add a download for a file that already exists on disk with ConflictPolicy::Rename, verify the filename is suffixed
+#[tokio::test]
+async fn test_11_filename_conflict_rename_policy() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // Pre-create file on disk
+    let existing_path = tmp.path().join("report.pdf");
+    std::fs::write(&existing_path, b"Existing report contents on disk").unwrap();
+
+    let url = server.url("/range/1024");
+    let mut req = sample_request(&url, "report.pdf", &tmp);
+    req.conflict_policy = ConflictPolicy::Rename;
+    req.start_mode = StartMode::SaveForLater;
+
+    let item = mgr.add_download(req).await.expect("add download");
+
+    assert_eq!(
+        item.file_name, "report (1).pdf",
+        "conflict policy Rename must rename to 'report (1).pdf'"
+    );
+    assert_eq!(
+        std::fs::read(&existing_path).unwrap(),
+        b"Existing report contents on disk",
+        "original file must not be modified"
+    );
+}
