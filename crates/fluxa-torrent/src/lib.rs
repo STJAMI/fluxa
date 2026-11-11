@@ -441,7 +441,10 @@ where
         .ok_or_else(|| FluxaError::Protocol("No active peers or web seeds available".into()))?;
 
     let pieces = schedule_pieces_for_selected_files(meta, selected_indices, sequential);
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| FluxaError::Network(e.to_string()))?;
     let out_file = output_dir.join(&meta.name);
     let writer =
         fluxa_engine::PositionalFileWriter::open_or_create(&out_file, Some(meta.total_size))?;
@@ -502,7 +505,7 @@ mod tests {
 
         // Build a valid single-file bencoded torrent
         let mut raw = Vec::new();
-        raw.extend_from_slice(b"d8:announce27:http://tracker.local/ann4:infod6:lengthi20e4:name8:test.bin12:piece lengthi20e6:pieces20:");
+        raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi20e4:name8:test.bin12:piece lengthi20e6:pieces20:");
         raw.extend_from_slice(&p_hash);
         raw.extend_from_slice(b"ee");
 

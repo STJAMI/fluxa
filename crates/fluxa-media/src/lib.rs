@@ -256,6 +256,7 @@ where
     }
     let client = reqwest::Client::builder()
         .default_headers(hdr_map)
+        .no_proxy()
         .build()
         .map_err(|e| FluxaError::Network(e.to_string()))?;
 

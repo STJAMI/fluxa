@@ -64,6 +64,7 @@ pub struct HarnessControl {
     pub slow_worker_once_delay_ms: AtomicU64,
     pub etag_version: AtomicU32,
     pub link_expired: AtomicBool,
+    pub expire_after_n_ranges: AtomicUsize,
     pub throttle_chunk_delay_ms: AtomicU64,
 }
 
@@ -276,11 +277,31 @@ async fn handle_request(
                 .map(|c| c.contains("session=valid"))
                 .unwrap_or(false);
             let token_ok = query.contains("token=fresh");
-            if ctrl.link_expired.load(Ordering::SeqCst) && !cookie_ok && !token_ok {
-                return Ok(Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .body(full_body(&b"Link expired"[..]))
-                    .unwrap());
+            if !cookie_ok && !token_ok {
+                if ctrl.link_expired.load(Ordering::SeqCst) {
+                    return Ok(Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(full_body(&b"Link expired"[..]))
+                        .unwrap());
+                }
+                if method != Method::HEAD && req.headers().contains_key("range") {
+                    loop {
+                        let rem = ctrl.expire_after_n_ranges.load(Ordering::SeqCst);
+                        if rem == 0 {
+                            break;
+                        }
+                        if ctrl
+                            .expire_after_n_ranges
+                            .compare_exchange(rem, rem - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            if rem == 1 {
+                                ctrl.link_expired.store(true, Ordering::SeqCst);
+                            }
+                            break;
+                        }
+                    }
+                }
             }
             serve_range_endpoint(&req, &method, size, &ctrl, false).await
         }

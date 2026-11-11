@@ -1,4 +1,4 @@
-//! Hierarchical token-bucket speed limiter (global + per-download).
+//! Hierarchical speed limiter (global + per-download) using absolute-schedule pacing.
 //! Blueprint §4.4: "Speed limiter: token bucket, global and per-download, plus scheduled limits."
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,10 +7,15 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-#[derive(Debug)]
+/// Maximum burst credit (~2 Windows timer ticks of 15.625 ms) so idle buckets cannot
+/// dump a large unthrottled burst, while any single timer-tick sleep overshoot self-corrects
+/// against the absolute schedule on the next slice.
+const MAX_BURST_WINDOW: Duration = Duration::from_millis(32);
+
+#[derive(Debug, Default)]
 struct BucketInner {
-    available_tokens: f64,
-    last_refill: Instant,
+    /// Absolute instant at which the next byte is scheduled to be transmitted without debt.
+    next_allowed: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,10 +36,7 @@ impl TokenBucketLimiter {
         let rate = limit_bps.unwrap_or(0);
         Self {
             rate_bps: Arc::new(AtomicU64::new(rate)),
-            inner: Arc::new(Mutex::new(BucketInner {
-                available_tokens: 0.0,
-                last_refill: Instant::now(),
-            })),
+            inner: Arc::new(Mutex::new(BucketInner { next_allowed: None })),
         }
     }
 
@@ -42,8 +44,7 @@ impl TokenBucketLimiter {
         let rate = limit_bps.unwrap_or(0);
         self.rate_bps.store(rate, Ordering::SeqCst);
         let mut guard = self.inner.lock();
-        guard.available_tokens = 0.0;
-        guard.last_refill = Instant::now();
+        guard.next_allowed = None;
     }
 
     pub fn limit(&self) -> Option<u64> {
@@ -59,44 +60,36 @@ impl TokenBucketLimiter {
         if bytes == 0 {
             return;
         }
-        // Break large acquisitions into smaller slices so token refill stays smooth and accurate.
         let mut remaining = bytes;
         while remaining > 0 {
             let rate = self.rate_bps.load(Ordering::Relaxed);
             if rate == 0 {
                 return;
             }
-            let slice_cap = ((rate as usize) / 20).clamp(1024, 32 * 1024);
+            // Slice large acquisitions into ~50 ms quanta so concurrent workers interleave
+            // smoothly and dynamic rate changes take effect promptly.
+            let slice_cap = ((rate as usize) / 20).clamp(1024, 64 * 1024);
             let step = remaining.min(slice_cap);
 
-            loop {
-                let rate_now = self.rate_bps.load(Ordering::Relaxed);
-                if rate_now == 0 {
-                    return;
+            let wait_until = {
+                let mut guard = self.inner.lock();
+                let now = Instant::now();
+                let next = guard.next_allowed.get_or_insert(now);
+                let min_allowed = now.checked_sub(MAX_BURST_WINDOW).unwrap_or(now);
+                if *next < min_allowed {
+                    *next = min_allowed;
                 }
-                let wait_dur = {
-                    let mut guard = self.inner.lock();
-                    let now = Instant::now();
-                    let elapsed = now.duration_since(guard.last_refill).as_secs_f64();
-                    guard.last_refill = now;
-                    let max_burst = ((rate_now as f64) * 0.05).max(step as f64);
-                    guard.available_tokens =
-                        (guard.available_tokens + elapsed * (rate_now as f64)).min(max_burst);
-
-                    let needed = step as f64;
-                    if guard.available_tokens >= needed {
-                        guard.available_tokens -= needed;
-                        None
-                    } else {
-                        let deficit = needed - guard.available_tokens;
-                        Some(Duration::from_secs_f64((deficit / (rate_now as f64)).min(0.1)))
-                    }
-                };
-
-                match wait_dur {
-                    None => break,
-                    Some(d) => tokio::time::sleep(d).await,
+                let step_dur = Duration::from_secs_f64((step as f64) / (rate as f64));
+                *next += step_dur;
+                if *next > now {
+                    Some(*next)
+                } else {
+                    None
                 }
+            };
+
+            if let Some(target) = wait_until {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
             }
 
             remaining -= step;
@@ -104,7 +97,7 @@ impl TokenBucketLimiter {
     }
 }
 
-/// Combines global and per-download token buckets.
+/// Combines global and per-download limiters.
 #[derive(Debug, Clone, Default)]
 pub struct HierarchicalLimiter {
     pub global: TokenBucketLimiter,

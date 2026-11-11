@@ -213,6 +213,7 @@ pub async fn probe_url(
     let client = reqwest::Client::builder()
         .user_agent(user_agent.unwrap_or(DEFAULT_USER_AGENT))
         .default_headers(req_headers)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
