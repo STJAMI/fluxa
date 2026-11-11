@@ -84,6 +84,8 @@ interface FluxaState {
   toggleSpeedLimiter: () => Promise<void>;
 }
 
+let isStoreInitializing = false;
+
 export const useFluxaStore = create<FluxaState>((set, get) => ({
   downloads: {},
   downloadIds: [],
@@ -133,7 +135,8 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   initialized: false,
 
   init: async () => {
-    if (get().initialized) return;
+    if (get().initialized || isStoreInitializing) return;
+    isStoreInitializing = true;
 
     try {
       const snapshot = await coreClient.dispatch('get_initial_state');
@@ -238,8 +241,12 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               size: number;
               is_image: boolean;
             };
+            // Deduplicate by downloadId: never stack identical ones
+            if (state.toasts.some((t) => t.downloadId === toastPayload.id)) {
+              break;
+            }
             const newToast: ToastItem = {
-              id: `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              id: `toast-${toastPayload.id}-${Date.now()}`,
               downloadId: toastPayload.id,
               fileName: toastPayload.file_name,
               dir: toastPayload.dir,
@@ -247,7 +254,8 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               isImage: toastPayload.is_image,
               createdAt: Date.now(),
             };
-            set({ toasts: [newToast, ...state.toasts.slice(0, 4)] });
+            // Max 3 visible
+            set({ toasts: [newToast, ...state.toasts.slice(0, 2)] });
             break;
           }
 
@@ -368,3 +376,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     });
   },
 }));
+
+if (typeof window !== 'undefined') {
+  (window as any).__fluxaStore = useFluxaStore;
+}

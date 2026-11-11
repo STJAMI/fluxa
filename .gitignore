@@ -25,3 +25,9 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+
+# Test & coverage artifacts
+**/test-results/
+**/playwright-report/
+**/blob-report/
+
