@@ -1,0 +1,465 @@
+import React, { useState } from 'react';
+import {
+  X,
+  Search,
+  Settings as SettingsIcon,
+  HardDrive,
+  Network,
+  Palette,
+  Bell,
+  Shield,
+  Info,
+  FolderOpen,
+  Check,
+} from 'lucide-react';
+import { useFluxaStore } from '../../store/useFluxaStore';
+import { coreClient } from '../../lib/coreClient';
+import { AppSettings, ConflictPolicy, ThemeMode } from '../../lib/types.gen';
+import { APP_NAME, APP_VERSION } from '../../lib/brand.gen';
+
+export const SettingsModal: React.FC = () => {
+  const { settings, settingsOpen, setSettingsOpen, setTheme, setCompactDensity } = useFluxaStore();
+
+  const [activeSection, setActiveSection] = useState<'general' | 'connection' | 'appearance' | 'notifications' | 'advanced' | 'about'>('general');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [localSettings, setLocalSettings] = useState<AppSettings>(settings);
+  const [saved, setSaved] = useState(false);
+  const [updateCheckResult, setUpdateCheckResult] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  React.useEffect(() => {
+    setLocalSettings(settings);
+  }, [settings]);
+
+  if (!settingsOpen) return null;
+
+  const handlePickDirectory = async () => {
+    const dir = await coreClient.pickDirectory();
+    if (dir) {
+      setLocalSettings((prev) => ({ ...prev, default_download_dir: dir }));
+    }
+  };
+
+  const handleSave = async () => {
+    await coreClient.dispatch('update_settings', localSettings);
+    setTheme(localSettings.theme);
+    setCompactDensity(localSettings.compact_density);
+    setSaved(true);
+    setTimeout(() => {
+      setSaved(false);
+      setSettingsOpen(false);
+    }, 500);
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateCheckResult(null);
+    try {
+      const res = await coreClient.dispatch('check_weekly_release');
+      if (res.update_available) {
+        setUpdateCheckResult(`Update available: v${res.latest_version}`);
+      } else {
+        setUpdateCheckResult('You are on the latest release (v1.0.0).');
+      }
+    } catch {
+      setUpdateCheckResult('Check skipped (offline mode).');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const navItems = [
+    { id: 'general', label: 'General', icon: HardDrive },
+    { id: 'connection', label: 'Connection', icon: Network },
+    { id: 'appearance', label: 'Appearance', icon: Palette },
+    { id: 'notifications', label: 'Notifications', icon: Bell },
+    { id: 'advanced', label: 'Advanced', icon: Shield },
+    { id: 'about', label: 'About', icon: Info },
+  ] as const;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-base/60 backdrop-blur-sm select-none animate-in fade-in duration-150">
+      <div className="glass-panel w-full max-w-2xl h-[580px] rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+        {/* Header */}
+        <div className="h-12 border-b border-border bg-surface px-4 flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2">
+            <div className="p-1 rounded-control bg-accent-primary/10 text-accent-primary">
+              <SettingsIcon className="w-4 h-4" />
+            </div>
+            <h2 className="text-sm font-semibold text-content-primary">
+              Fluxa Settings
+            </h2>
+          </div>
+
+          <button
+            onClick={() => setSettingsOpen(false)}
+            className="text-content-muted hover:text-content-primary p-1 rounded-control transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Content split */}
+        <div className="flex-1 flex overflow-hidden">
+          {/* Navigation Sidebar */}
+          <div className="w-48 border-r border-border bg-surface/50 p-2 flex flex-col gap-1 shrink-0">
+            {/* Search inside settings */}
+            <div className="relative mb-2">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-content-muted" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search settings..."
+                className="w-full glass-input text-xs pl-8 h-8 rounded-control"
+              />
+            </div>
+
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveSection(item.id)}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-control text-xs font-medium transition-colors text-left ${
+                    active
+                      ? 'bg-accent-primary/15 text-accent-primary'
+                      : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Section Panel */}
+          <div className="flex-1 overflow-y-auto p-5 text-xs space-y-5">
+            {/* General Section */}
+            {activeSection === 'general' && (
+              <div className="space-y-4">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-content-muted">
+                  General Preferences
+                </h3>
+
+                <div>
+                  <label className="block text-content-secondary font-medium mb-1">
+                    Default Download Folder
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={localSettings.default_download_dir}
+                      onChange={(e) => setLocalSettings({ ...localSettings, default_download_dir: e.target.value })}
+                      className="flex-1 glass-input text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={handlePickDirectory}
+                      className="glass-btn h-9 w-9 p-0 shrink-0 text-content-secondary hover:text-content-primary"
+                    >
+                      <FolderOpen className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 pt-2 border-t border-border">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.close_to_tray}
+                      onChange={(e) => setLocalSettings({ ...localSettings, close_to_tray: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Minimize to system tray when window is closed</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.start_minimized}
+                      onChange={(e) => setLocalSettings({ ...localSettings, start_minimized: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Start minimized on system login</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.prevent_sleep_while_downloading}
+                      onChange={(e) => setLocalSettings({ ...localSettings, prevent_sleep_while_downloading: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Prevent Windows from going to sleep during active downloads</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.clipboard_monitor}
+                      onChange={(e) => setLocalSettings({ ...localSettings, clipboard_monitor: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Monitor clipboard for downloadable URLs</span>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* Connection Section */}
+            {activeSection === 'connection' && (
+              <div className="space-y-4">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-content-muted">
+                  Connection & Acceleration
+                </h3>
+
+                <div>
+                  <div className="flex justify-between mb-1">
+                    <label className="text-content-secondary font-medium">Default connections per download</label>
+                    <span className="font-mono text-accent-primary font-bold">{localSettings.default_connections}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="1"
+                    max="32"
+                    value={localSettings.default_connections}
+                    onChange={(e) => setLocalSettings({ ...localSettings, default_connections: parseInt(e.target.value, 10) })}
+                    className="w-full accent-accent-primary"
+                  />
+                  <span className="text-[10px] text-content-muted">IDM defaults to 8 connections. Up to 32 connections for gigabit links.</span>
+                </div>
+
+                <div>
+                  <div className="flex justify-between mb-1">
+                    <label className="text-content-secondary font-medium">Global max simultaneous connections</label>
+                    <span className="font-mono text-accent-primary font-bold">{localSettings.max_global_connections}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="4"
+                    max="128"
+                    value={localSettings.max_global_connections}
+                    onChange={(e) => setLocalSettings({ ...localSettings, max_global_connections: parseInt(e.target.value, 10) })}
+                    className="w-full accent-accent-primary"
+                  />
+                </div>
+
+                <div className="pt-2 border-t border-border space-y-2.5">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.speed_limiter_enabled}
+                      onChange={(e) => setLocalSettings({ ...localSettings, speed_limiter_enabled: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Enable Token-Bucket Speed Limiter</span>
+                  </label>
+
+                  {localSettings.speed_limiter_enabled && (
+                    <div className="pl-6">
+                      <label className="block text-content-muted text-[11px] mb-1">Speed Limit (bytes per second)</label>
+                      <input
+                        type="number"
+                        value={localSettings.global_speed_limit_bps || 10_000_000}
+                        onChange={(e) => setLocalSettings({ ...localSettings, global_speed_limit_bps: parseInt(e.target.value, 10) })}
+                        className="glass-input text-xs w-48 font-mono"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Appearance Section */}
+            {activeSection === 'appearance' && (
+              <div className="space-y-4">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-content-muted">
+                  Appearance & Design
+                </h3>
+
+                <div>
+                  <label className="block text-content-secondary font-medium mb-1.5">Theme Mode</label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['dark', 'light', 'system'] as ThemeMode[]).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setLocalSettings({ ...localSettings, theme: mode })}
+                        className={`px-3 py-2 rounded-control text-xs font-medium border text-center capitalize transition-all ${
+                          localSettings.theme === mode
+                            ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                            : 'border-border text-content-muted hover:text-content-primary'
+                        }`}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 pt-2 border-t border-border">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.compact_density}
+                      onChange={(e) => setLocalSettings({ ...localSettings, compact_density: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Use Compact IDM Row Density</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.reduce_motion}
+                      onChange={(e) => setLocalSettings({ ...localSettings, reduce_motion: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Reduce animations and motion</span>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* Notifications & Security */}
+            {activeSection === 'notifications' && (
+              <div className="space-y-4">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-content-muted">
+                  Notifications & Antivirus
+                </h3>
+
+                <div className="space-y-2.5">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.toast_on_complete}
+                      onChange={(e) => setLocalSettings({ ...localSettings, toast_on_complete: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Show desktop notification toast on download completion</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.sound_on_complete}
+                      onChange={(e) => setLocalSettings({ ...localSettings, sound_on_complete: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Play subtle notification sound on completion</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.antivirus_enabled}
+                      onChange={(e) => setLocalSettings({ ...localSettings, antivirus_enabled: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Scan completed files with Windows Defender (MpCmdRun)</span>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* Advanced Section */}
+            {activeSection === 'advanced' && (
+              <div className="space-y-4">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-content-muted">
+                  File Conflict & Integrity
+                </h3>
+
+                <div>
+                  <label className="block text-content-secondary font-medium mb-1">
+                    Duplicate Filename Conflict Policy
+                  </label>
+                  <select
+                    value={localSettings.conflict_policy}
+                    onChange={(e) => setLocalSettings({ ...localSettings, conflict_policy: e.target.value as ConflictPolicy })}
+                    className="w-full glass-input text-xs bg-surface text-content-primary"
+                  >
+                    <option value="rename" className="bg-base text-content-primary">Auto-rename (e.g. file (1).iso)</option>
+                    <option value="ask" className="bg-base text-content-primary">Always prompt / ask</option>
+                    <option value="overwrite" className="bg-base text-content-primary">Overwrite existing file</option>
+                    <option value="skip" className="bg-base text-content-primary">Skip download</option>
+                  </select>
+                </div>
+
+                <div className="space-y-2.5 pt-2 border-t border-border">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={localSettings.write_mark_of_the_web}
+                      onChange={(e) => setLocalSettings({ ...localSettings, write_mark_of_the_web: e.target.checked })}
+                      className="accent-accent-primary rounded"
+                    />
+                    <span className="text-content-primary">Attach Windows Mark-of-the-Web (Zone.Identifier)</span>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* About Section */}
+            {activeSection === 'about' && (
+              <div className="space-y-4">
+                <div className="glass-card p-4 flex flex-col items-center text-center">
+                  <h3 className="text-base font-bold text-gradient">{APP_NAME}</h3>
+                  <span className="text-[11px] text-content-muted font-mono mt-0.5">Version {APP_VERSION}</span>
+                  <p className="text-xs text-content-secondary mt-2 max-w-sm">
+                    A modern, no-registration, fully offline download manager for Windows 11 with dynamic multi-connection segmentation.
+                  </p>
+                  <div className="flex gap-2 mt-4">
+                    <button
+                      onClick={handleCheckUpdate}
+                      disabled={checkingUpdate}
+                      className="glass-btn h-8 px-3 text-xs"
+                    >
+                      <span>{checkingUpdate ? 'Checking...' : 'Check for Updates'}</span>
+                    </button>
+                  </div>
+                  {updateCheckResult && (
+                    <span className="text-[11px] text-accent-secondary mt-2 font-mono">
+                      {updateCheckResult}
+                    </span>
+                  )}
+                </div>
+
+                <div className="text-[11px] text-content-muted text-center">
+                  Zero telemetry. Zero accounts. Zero ads. Built with Rust + Tauri 2 + React.
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div className="h-12 border-t border-border bg-surface px-4 flex items-center justify-end gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(false)}
+            className="glass-btn h-8 px-4 text-xs font-medium text-content-secondary hover:text-content-primary"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={handleSave}
+            className="gradient-btn h-8 px-5 text-xs font-semibold rounded-control"
+          >
+            {saved ? (
+              <span className="flex items-center gap-1">
+                <Check className="w-3.5 h-3.5" />
+                <span>Saved</span>
+              </span>
+            ) : (
+              <span>Save Changes</span>
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

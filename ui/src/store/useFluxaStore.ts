@@ -1,0 +1,370 @@
+import { create } from 'zustand';
+import {
+  DownloadId,
+  DownloadItem,
+  DownloadStatus,
+  Category,
+  QueueConfig,
+  ScheduleConfig,
+  AppSettings,
+  DailyStats,
+  ThemeMode,
+  CoreEvent,
+  ProgressBatchPayload,
+} from '../lib/types.gen';
+import { coreClient } from '../lib/coreClient';
+
+export type FilterKind =
+  | { type: 'all' }
+  | { type: 'status'; status: DownloadStatus }
+  | { type: 'category'; categoryId: string }
+  | { type: 'queue'; queueId: string };
+
+export interface ToastItem {
+  id: string;
+  downloadId: DownloadId;
+  fileName: string;
+  dir: string;
+  size: number;
+  isImage: boolean;
+  createdAt: number;
+}
+
+interface FluxaState {
+  // Data
+  downloads: Record<DownloadId, DownloadItem>;
+  downloadIds: DownloadId[];
+  categories: Category[];
+  queues: QueueConfig[];
+  schedules: ScheduleConfig[];
+  settings: AppSettings;
+  stats: DailyStats[];
+  toasts: ToastItem[];
+
+  // Global telemetry
+  globalSpeedBps: number;
+  activeCount: number;
+
+  // UI State
+  activeFilter: FilterKind;
+  searchQuery: string;
+  selectedIds: DownloadId[];
+  activeDrawerId: DownloadId | null;
+  sidebarCollapsed: boolean;
+  addDialogOpen: boolean;
+  settingsOpen: boolean;
+  theme: ThemeMode;
+  compactDensity: boolean;
+  initialized: boolean;
+
+  // Actions
+  init: () => Promise<void>;
+  setActiveFilter: (filter: FilterKind) => void;
+  setSearchQuery: (query: string) => void;
+  selectDownload: (id: DownloadId, multi?: boolean, range?: boolean) => void;
+  selectAll: () => void;
+  clearSelection: () => void;
+  openDrawer: (id: DownloadId) => void;
+  closeDrawer: () => void;
+  toggleSidebar: () => void;
+  setAddDialogOpen: (open: boolean) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setTheme: (theme: ThemeMode) => void;
+  setCompactDensity: (compact: boolean) => void;
+  dismissToast: (id: string) => void;
+
+  // Core Commands
+  pauseDownload: (id: DownloadId) => Promise<void>;
+  resumeDownload: (id: DownloadId) => Promise<void>;
+  cancelDownload: (id: DownloadId, deleteFile?: boolean) => Promise<void>;
+  deleteDownload: (id: DownloadId, deleteDisk?: boolean) => Promise<void>;
+  retryDownload: (id: DownloadId) => Promise<void>;
+  pauseAll: () => Promise<void>;
+  resumeAll: () => Promise<void>;
+  toggleSpeedLimiter: () => Promise<void>;
+}
+
+export const useFluxaStore = create<FluxaState>((set, get) => ({
+  downloads: {},
+  downloadIds: [],
+  categories: [],
+  queues: [],
+  schedules: [],
+  settings: {
+    default_download_dir: '',
+    default_connections: 8,
+    max_global_connections: 32,
+    global_speed_limit_bps: null,
+    speed_limiter_enabled: false,
+    theme: 'dark',
+    compact_density: false,
+    reduce_motion: false,
+    close_to_tray: true,
+    start_minimized: false,
+    clipboard_monitor: true,
+    show_mini_widget: false,
+    prevent_sleep_while_downloading: true,
+    write_mark_of_the_web: true,
+    antivirus_enabled: true,
+    antivirus_command: '',
+    sound_on_complete: true,
+    toast_on_complete: true,
+    weekly_update_check: true,
+    conflict_policy: 'rename',
+    proxy: { kind: 'system' },
+    language: 'en',
+    onboarding_completed: true,
+  },
+  stats: [],
+  toasts: [],
+
+  globalSpeedBps: 0,
+  activeCount: 0,
+
+  activeFilter: { type: 'all' },
+  searchQuery: '',
+  selectedIds: [],
+  activeDrawerId: null,
+  sidebarCollapsed: false,
+  addDialogOpen: false,
+  settingsOpen: false,
+  theme: 'dark',
+  compactDensity: false,
+  initialized: false,
+
+  init: async () => {
+    if (get().initialized) return;
+
+    try {
+      const snapshot = await coreClient.dispatch('get_initial_state');
+      const downloadsMap: Record<DownloadId, DownloadItem> = {};
+      const ids: DownloadId[] = [];
+
+      for (const item of snapshot.downloads) {
+        downloadsMap[item.id] = item;
+        ids.push(item.id);
+      }
+
+      const initialTheme = snapshot.settings.theme === 'system' ? 'dark' : snapshot.settings.theme;
+      if (typeof document !== 'undefined') {
+        document.documentElement.dataset.theme = initialTheme;
+      }
+
+      set({
+        downloads: downloadsMap,
+        downloadIds: ids,
+        categories: snapshot.categories,
+        queues: snapshot.queues,
+        schedules: snapshot.schedules,
+        settings: snapshot.settings,
+        stats: snapshot.stats_daily,
+        theme: snapshot.settings.theme,
+        compactDensity: snapshot.settings.compact_density,
+        initialized: true,
+      });
+
+      // Subscribe to backend core events
+      coreClient.subscribe((event: CoreEvent) => {
+        const state = get();
+        switch (event.event) {
+          case 'progress_batch': {
+            const payload = event.payload as ProgressBatchPayload;
+            const updatedDownloads = { ...state.downloads };
+            let changed = false;
+
+            for (const diff of payload.diffs) {
+              const current = updatedDownloads[diff.id];
+              if (current) {
+                updatedDownloads[diff.id] = {
+                  ...current,
+                  downloaded: diff.downloaded,
+                  size: diff.size !== undefined ? diff.size : current.size,
+                  speed_bps: diff.speed_bps,
+                  eta_secs: diff.eta_secs,
+                  status: diff.status,
+                  error: diff.error ?? current.error,
+                  segments: diff.segments,
+                };
+                changed = true;
+              }
+            }
+
+            if (changed || state.globalSpeedBps !== payload.global_speed_bps) {
+              set({
+                downloads: updatedDownloads,
+                globalSpeedBps: payload.global_speed_bps,
+                activeCount: payload.active_count,
+              });
+            }
+            break;
+          }
+
+          case 'download_upserted': {
+            const item = event.payload as DownloadItem;
+            const updatedDownloads = { ...state.downloads, [item.id]: item };
+            const updatedIds = state.downloadIds.includes(item.id)
+              ? state.downloadIds
+              : [item.id, ...state.downloadIds];
+
+            set({
+              downloads: updatedDownloads,
+              downloadIds: updatedIds,
+            });
+            break;
+          }
+
+          case 'download_removed': {
+            const { id } = event.payload as { id: DownloadId };
+            const updatedDownloads = { ...state.downloads };
+            delete updatedDownloads[id];
+            const updatedIds = state.downloadIds.filter((itemId) => itemId !== id);
+            const updatedSelected = state.selectedIds.filter((itemId) => itemId !== id);
+            const updatedDrawer = state.activeDrawerId === id ? null : state.activeDrawerId;
+
+            set({
+              downloads: updatedDownloads,
+              downloadIds: updatedIds,
+              selectedIds: updatedSelected,
+              activeDrawerId: updatedDrawer,
+            });
+            break;
+          }
+
+          case 'download_completed_toast': {
+            const toastPayload = event.payload as {
+              id: DownloadId;
+              file_name: string;
+              dir: string;
+              size: number;
+              is_image: boolean;
+            };
+            const newToast: ToastItem = {
+              id: `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              downloadId: toastPayload.id,
+              fileName: toastPayload.file_name,
+              dir: toastPayload.dir,
+              size: toastPayload.size,
+              isImage: toastPayload.is_image,
+              createdAt: Date.now(),
+            };
+            set({ toasts: [newToast, ...state.toasts.slice(0, 4)] });
+            break;
+          }
+
+          case 'settings_updated': {
+            const newSettings = event.payload as AppSettings;
+            set({
+              settings: newSettings,
+              theme: newSettings.theme,
+              compactDensity: newSettings.compact_density,
+            });
+            break;
+          }
+
+          default:
+            break;
+        }
+      });
+    } catch (err) {
+      console.error('[useFluxaStore] Init error:', err);
+    }
+  },
+
+  setActiveFilter: (filter: FilterKind) => set({ activeFilter: filter, selectedIds: [] }),
+  setSearchQuery: (query: string) => set({ searchQuery: query }),
+
+  selectDownload: (id: DownloadId, multi = false, range = false) => {
+    const { selectedIds, downloadIds } = get();
+    if (range && selectedIds.length > 0) {
+      const lastSelected = selectedIds[selectedIds.length - 1];
+      const startIdx = downloadIds.indexOf(lastSelected);
+      const endIdx = downloadIds.indexOf(id);
+      if (startIdx !== -1 && endIdx !== -1) {
+        const [low, high] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+        const rangeSlice = downloadIds.slice(low, high + 1);
+        set({ selectedIds: Array.from(new Set([...selectedIds, ...rangeSlice])) });
+        return;
+      }
+    }
+
+    if (multi) {
+      if (selectedIds.includes(id)) {
+        set({ selectedIds: selectedIds.filter((itemId) => itemId !== id) });
+      } else {
+        set({ selectedIds: [...selectedIds, id] });
+      }
+    } else {
+      set({ selectedIds: [id] });
+    }
+  },
+
+  selectAll: () => set((state) => ({ selectedIds: [...state.downloadIds] })),
+  clearSelection: () => set({ selectedIds: [] }),
+
+  openDrawer: (id: DownloadId) => set({ activeDrawerId: id }),
+  closeDrawer: () => set({ activeDrawerId: null }),
+
+  toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
+  setAddDialogOpen: (open: boolean) => set({ addDialogOpen: open }),
+  setSettingsOpen: (open: boolean) => set({ settingsOpen: open }),
+
+  setTheme: (theme: ThemeMode) => {
+    const effectiveTheme =
+      theme === 'system'
+        ? window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light'
+        : theme;
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = effectiveTheme;
+    }
+    set({ theme });
+    coreClient.dispatch('update_settings', { ...get().settings, theme });
+  },
+
+  setCompactDensity: (compactDensity: boolean) => {
+    set({ compactDensity });
+    coreClient.dispatch('update_settings', { ...get().settings, compact_density: compactDensity });
+  },
+
+  dismissToast: (id: string) =>
+    set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) })),
+
+  pauseDownload: async (id: DownloadId) => {
+    await coreClient.dispatch('pause_download', { id });
+  },
+
+  resumeDownload: async (id: DownloadId) => {
+    await coreClient.dispatch('resume_download', { id });
+  },
+
+  cancelDownload: async (id: DownloadId, deleteFile = true) => {
+    await coreClient.dispatch('cancel_download', { id, delete_partial_file: deleteFile });
+  },
+
+  deleteDownload: async (id: DownloadId, deleteDisk = false) => {
+    await coreClient.dispatch('delete_download', { id, delete_file_on_disk: deleteDisk });
+  },
+
+  retryDownload: async (id: DownloadId) => {
+    await coreClient.dispatch('retry_download', { id });
+  },
+
+  pauseAll: async () => {
+    await coreClient.dispatch('pause_all');
+  },
+
+  resumeAll: async () => {
+    await coreClient.dispatch('resume_all');
+  },
+
+  toggleSpeedLimiter: async () => {
+    const { settings } = get();
+    const newEnabled = !settings.speed_limiter_enabled;
+    const limit = settings.global_speed_limit_bps || 10_000_000;
+    await coreClient.dispatch('set_global_speed_limit', {
+      enabled: newEnabled,
+      limit_bps: newEnabled ? limit : null,
+    });
+  },
+}));

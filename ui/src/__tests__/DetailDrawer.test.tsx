@@ -1,0 +1,45 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { DetailDrawer } from '../components/drawer/DetailDrawer';
+import { useFluxaStore } from '../store/useFluxaStore';
+
+describe('DetailDrawer', () => {
+  beforeEach(async () => {
+    await useFluxaStore.getState().init();
+    useFluxaStore.getState().openDrawer('dl-ubuntu-2404');
+  });
+
+  it('renders overview tab with live throughput for active download', () => {
+    render(<DetailDrawer />);
+    expect(screen.getByText('ubuntu-24.04-desktop-amd64.iso')).toBeInTheDocument();
+    expect(screen.getByText('Live Throughput')).toBeInTheDocument();
+    expect(screen.getByText('Overall Progress')).toBeInTheDocument();
+  });
+
+  it('switches tabs to Segments, Headers, Verify, and Notes', () => {
+    render(<DetailDrawer />);
+
+    const segmentsTab = screen.getByRole('button', { name: /Segments/i });
+    fireEvent.click(segmentsTab);
+    expect(screen.getByText(/Connection Segments/i)).toBeInTheDocument();
+
+    const headersTab = screen.getByRole('button', { name: /Headers/i });
+    fireEvent.click(headersTab);
+    expect(screen.getByText(/Server Response Headers/i)).toBeInTheDocument();
+
+    const verifyTab = screen.getByRole('button', { name: /Verify/i });
+    fireEvent.click(verifyTab);
+    expect(screen.getByText(/Cryptographic Integrity/i)).toBeInTheDocument();
+
+    const notesTab = screen.getByRole('button', { name: /Notes/i });
+    fireEvent.click(notesTab);
+    expect(screen.getByText(/Organization & Notes/i)).toBeInTheDocument();
+  });
+
+  it('closes drawer when clicking close button', () => {
+    render(<DetailDrawer />);
+    const closeBtn = screen.getByTitle('Close details');
+    fireEvent.click(closeBtn);
+    expect(useFluxaStore.getState().activeDrawerId).toBe(null);
+  });
+});

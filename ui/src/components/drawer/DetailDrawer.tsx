@@ -1,0 +1,573 @@
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  X,
+  Activity,
+  Layers,
+  FileCode,
+  ShieldCheck,
+  Tag,
+  FolderOpen,
+  Copy,
+  Check,
+  Star,
+  RefreshCw,
+} from 'lucide-react';
+import { useFluxaStore } from '../../store/useFluxaStore';
+import { coreClient } from '../../lib/coreClient';
+import { formatBytes, formatSpeed, formatEta, formatPercent, formatDate } from '../../lib/formatters';
+import { ChecksumAlgo } from '../../lib/types.gen';
+
+export const DetailDrawer: React.FC = () => {
+  const { activeDrawerId, closeDrawer, downloads } = useFluxaStore();
+  const item = activeDrawerId ? downloads[activeDrawerId] : null;
+
+  const [activeTab, setActiveTab] = useState<'overview' | 'segments' | 'headers' | 'checksum' | 'meta'>('overview');
+
+  // Copy feedback
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  // Speed history for canvas chart (last 30 samples)
+  const [speedHistory, setSpeedHistory] = useState<number[]>([]);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  // Checksum computation state
+  const [checksumAlgo, setChecksumAlgo] = useState<ChecksumAlgo>('sha256');
+  const [computedHash, setComputedHash] = useState<string | null>(null);
+  const [computingHash, setComputingHash] = useState(false);
+
+  // Metadata form state
+  const [tags, setTags] = useState<string[]>([]);
+  const [tagInput, setTagInput] = useState('');
+  const [rating, setRating] = useState(0);
+  const [notes, setNotes] = useState('');
+  const [metaSaved, setMetaSaved] = useState(false);
+
+  // Sync state when active item changes
+  useEffect(() => {
+    if (item) {
+      setTags(item.tags || []);
+      setRating(item.rating || 0);
+      setNotes(item.notes || '');
+      setSpeedHistory([item.speed_bps]);
+      setComputedHash(item.computed_checksum || null);
+    }
+  }, [item?.id]);
+
+  // Update speed history buffer
+  useEffect(() => {
+    if (!item) return;
+    setSpeedHistory((prev) => {
+      const next = [...prev, item.speed_bps];
+      return next.slice(-30);
+    });
+  }, [item?.speed_bps]);
+
+  // Draw real-time canvas speed graph
+  useEffect(() => {
+    if (activeTab !== 'overview' || !canvasRef.current || speedHistory.length === 0) return;
+
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const width = canvas.width;
+    const height = canvas.height;
+    ctx.clearRect(0, 0, width, height);
+
+    const maxSpeed = Math.max(...speedHistory, 1_000_000); // at least 1 MB/s scale
+
+    // Background grid lines
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
+    ctx.lineWidth = 1;
+    for (let y = 0; y < height; y += height / 4) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+    }
+
+    // Speed curve
+    ctx.beginPath();
+    const step = width / (Math.max(2, speedHistory.length) - 1);
+    speedHistory.forEach((speed, i) => {
+      const x = i * step;
+      const y = height - (speed / maxSpeed) * (height - 10) - 5;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+
+    // Stroke curve
+    ctx.strokeStyle = '#7C5CFF';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Area fill
+    ctx.lineTo(width, height);
+    ctx.lineTo(0, height);
+    ctx.closePath();
+    const gradient = ctx.createLinearGradient(0, 0, 0, height);
+    gradient.addColorStop(0, 'rgba(124, 92, 255, 0.35)');
+    gradient.addColorStop(1, 'rgba(34, 211, 238, 0.0)');
+    ctx.fillStyle = gradient;
+    ctx.fill();
+  }, [activeTab, speedHistory]);
+
+  if (!item) return null;
+
+  const percent = formatPercent(item.downloaded, item.size);
+
+  const handleCopyUrl = async () => {
+    await navigator.clipboard.writeText(item.url);
+    setCopiedUrl(true);
+    setTimeout(() => setCopiedUrl(false), 1500);
+  };
+
+  const handleRevealFolder = async () => {
+    await coreClient.revealInFolder(item.dir);
+  };
+
+  const handleComputeChecksum = async () => {
+    setComputingHash(true);
+    try {
+      const res = await coreClient.dispatch('compute_file_checksum', {
+        id: item.id,
+        algo: checksumAlgo,
+      });
+      setComputedHash(res.checksum);
+    } catch (err) {
+      console.error('[DetailDrawer] Checksum error:', err);
+    } finally {
+      setComputingHash(false);
+    }
+  };
+
+  const handleSaveMeta = async () => {
+    await coreClient.dispatch('update_download_meta', {
+      id: item.id,
+      tags,
+      rating,
+      notes,
+    });
+    setMetaSaved(true);
+    setTimeout(() => setMetaSaved(false), 1500);
+  };
+
+  const handleAddTag = (e: React.KeyboardEvent) => {
+    if ((e.key === 'Enter' || e.key === ',') && tagInput.trim()) {
+      e.preventDefault();
+      const newTag = tagInput.trim().replace(/^,|,$/g, '');
+      if (newTag && !tags.includes(newTag)) {
+        setTags([...tags, newTag]);
+      }
+      setTagInput('');
+    }
+  };
+
+  const handleRemoveTag = (tagToRemove: string) => {
+    setTags(tags.filter((t) => t !== tagToRemove));
+  };
+
+  return (
+    <aside className="w-96 border-l border-border bg-surface backdrop-blur-glass flex flex-col h-full shrink-0 select-none z-20 animate-in slide-in-from-right-4 duration-200">
+      {/* Drawer Header */}
+      <div className="h-14 border-b border-border bg-surface px-4 flex items-center justify-between select-none shrink-0">
+        <div className="flex flex-col truncate pr-2">
+          <span className="font-semibold text-xs text-content-primary truncate" title={item.file_name}>
+            {item.file_name}
+          </span>
+          <span className="text-[10px] text-content-muted font-mono truncate">
+            {formatBytes(item.size)} | {item.status.toUpperCase()}
+          </span>
+        </div>
+
+        <button
+          onClick={closeDrawer}
+          className="glass-btn h-8 w-8 p-0 rounded-control text-content-muted hover:text-content-primary shrink-0"
+          title="Close details"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* Drawer Tabs */}
+      <div className="flex border-b border-border bg-surface/50 text-xs shrink-0 px-2 pt-1 gap-1">
+        <button
+          onClick={() => setActiveTab('overview')}
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+            activeTab === 'overview'
+              ? 'border-accent-primary text-accent-primary bg-surface'
+              : 'border-transparent text-content-muted hover:text-content-primary'
+          }`}
+        >
+          <div className="flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5" />
+            <span>Overview</span>
+          </div>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('segments')}
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+            activeTab === 'segments'
+              ? 'border-accent-primary text-accent-primary bg-surface'
+              : 'border-transparent text-content-muted hover:text-content-primary'
+          }`}
+        >
+          <div className="flex items-center gap-1.5">
+            <Layers className="w-3.5 h-3.5" />
+            <span>Segments</span>
+          </div>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('headers')}
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+            activeTab === 'headers'
+              ? 'border-accent-primary text-accent-primary bg-surface'
+              : 'border-transparent text-content-muted hover:text-content-primary'
+          }`}
+        >
+          <div className="flex items-center gap-1.5">
+            <FileCode className="w-3.5 h-3.5" />
+            <span>Headers</span>
+          </div>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('checksum')}
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+            activeTab === 'checksum'
+              ? 'border-accent-primary text-accent-primary bg-surface'
+              : 'border-transparent text-content-muted hover:text-content-primary'
+          }`}
+        >
+          <div className="flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Verify</span>
+          </div>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('meta')}
+          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors ${
+            activeTab === 'meta'
+              ? 'border-accent-primary text-accent-primary bg-surface'
+              : 'border-transparent text-content-muted hover:text-content-primary'
+          }`}
+        >
+          <div className="flex items-center gap-1.5">
+            <Tag className="w-3.5 h-3.5" />
+            <span>Notes</span>
+          </div>
+        </button>
+      </div>
+
+      {/* Tab Contents */}
+      <div className="flex-1 overflow-y-auto p-4 text-xs space-y-4">
+        {/* Tab 1: Overview */}
+        {activeTab === 'overview' && (
+          <div className="space-y-4">
+            {/* Live Speed Graph */}
+            <div className="glass-card p-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-content-muted uppercase tracking-wider">
+                  Live Throughput
+                </span>
+                <span className="font-mono text-xs font-bold text-accent-secondary tabular-nums">
+                  {formatSpeed(item.speed_bps)}
+                </span>
+              </div>
+              <div className="h-28 w-full bg-base/60 rounded-control overflow-hidden border border-border">
+                <canvas ref={canvasRef} width={340} height={112} className="w-full h-full" />
+              </div>
+            </div>
+
+            {/* Progress summary */}
+            <div className="glass-card p-3 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-content-primary">Overall Progress</span>
+                <span className="font-mono font-bold text-accent-primary tabular-nums">{percent}%</span>
+              </div>
+              <div className="relative w-full h-2 bg-surface rounded-full overflow-hidden border border-border">
+                <div
+                  className="h-full bg-gradient-progress transition-all duration-200"
+                  style={{ width: `${percent}%` }}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-[11px] pt-1 text-content-muted">
+                <div>Downloaded: <span className="font-mono text-content-primary">{formatBytes(item.downloaded)}</span></div>
+                <div>Total Size: <span className="font-mono text-content-primary">{formatBytes(item.size)}</span></div>
+                <div>Remaining: <span className="font-mono text-content-primary">{formatBytes((item.size || 0) - item.downloaded)}</span></div>
+                <div>ETA: <span className="font-mono text-content-primary">{formatEta(item.eta_secs)}</span></div>
+              </div>
+            </div>
+
+            {/* Properties List */}
+            <div className="glass-card p-3 space-y-2.5 text-[11px]">
+              <div>
+                <span className="text-content-muted block mb-0.5">Source URL</span>
+                <div className="flex items-center gap-1.5 font-mono text-[10px] text-content-secondary bg-surface p-1.5 rounded-control border border-border break-all">
+                  <span className="flex-1 truncate">{item.url}</span>
+                  <button onClick={handleCopyUrl} className="text-content-muted hover:text-content-primary">
+                    {copiedUrl ? <Check className="w-3.5 h-3.5 text-status-success" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <span className="text-content-muted block mb-0.5">Destination Directory</span>
+                <div className="flex items-center justify-between bg-surface p-1.5 rounded-control border border-border">
+                  <span className="truncate text-content-primary font-mono text-[10px]">{item.dir}</span>
+                  <button onClick={handleRevealFolder} className="text-content-muted hover:text-accent-primary ml-1">
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-1 border-t border-border">
+                <div>Created: <span className="text-content-primary">{formatDate(item.created_at)}</span></div>
+                <div>Mode: <span className="text-content-primary uppercase font-mono">{item.mode}</span></div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 2: Segments */}
+        {activeTab === 'segments' && (
+          <div className="space-y-3">
+            <div className="text-xs text-content-muted flex items-center justify-between">
+              <span>{item.segments.length} Connection Segments</span>
+              <span className="font-mono text-[11px] text-accent-primary">{item.max_connections} max connections</span>
+            </div>
+
+            {item.segments.length === 0 ? (
+              <div className="glass-card p-4 text-center text-content-muted text-xs">
+                No active segment breakdown available.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {item.segments.map((seg) => {
+                  const segLen = seg.end - seg.start + 1;
+                  const segPct = segLen > 0 ? Math.round((seg.downloaded / segLen) * 100) : 0;
+                  return (
+                    <div key={seg.idx} className="glass-card p-2.5 flex flex-col gap-1.5 text-xs">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <span className={`w-2 h-2 rounded-full ${seg.active ? 'bg-status-success animate-pulse' : 'bg-content-muted'}`} />
+                          <span>Part #{seg.idx + 1}</span>
+                        </div>
+                        <span className="font-mono text-[11px] text-accent-secondary tabular-nums">
+                          {formatSpeed(seg.speed_bps)}
+                        </span>
+                      </div>
+
+                      <div className="w-full h-1.5 bg-surface rounded-full overflow-hidden border border-border">
+                        <div
+                          className={`h-full transition-all duration-150 ${seg.active ? 'bg-gradient-accent' : 'bg-accent-primary/50'}`}
+                          style={{ width: `${segPct}%` }}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between text-[10px] font-mono text-content-muted">
+                        <span>Range: {formatBytes(seg.start)} - {formatBytes(seg.end)}</span>
+                        <span>{segPct}%</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Tab 3: Headers & Mirrors */}
+        {activeTab === 'headers' && (
+          <div className="space-y-3">
+            <div className="glass-card p-3 space-y-2">
+              <span className="text-[11px] font-semibold text-content-muted uppercase tracking-wider block">
+                Server Response Headers
+              </span>
+              <div className="space-y-1.5 font-mono text-[11px]">
+                {item.etag && (
+                  <div className="flex justify-between border-b border-border/50 pb-1">
+                    <span className="text-content-muted">ETag</span>
+                    <span className="text-content-primary truncate max-w-[180px]">{item.etag}</span>
+                  </div>
+                )}
+                {item.last_modified && (
+                  <div className="flex justify-between border-b border-border/50 pb-1">
+                    <span className="text-content-muted">Last-Modified</span>
+                    <span className="text-content-primary">{item.last_modified}</span>
+                  </div>
+                )}
+                {Object.entries(item.headers).map(([k, v]) => (
+                  <div key={k} className="flex justify-between border-b border-border/50 pb-1">
+                    <span className="text-content-muted truncate mr-2">{k}</span>
+                    <span className="text-content-primary truncate max-w-[180px]">{v}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Mirrors */}
+            <div className="glass-card p-3 space-y-2">
+              <span className="text-[11px] font-semibold text-content-muted uppercase tracking-wider block">
+                Mirrors ({item.mirrors.length})
+              </span>
+              {item.mirrors.length === 0 ? (
+                <p className="text-[11px] text-content-muted">No mirror URLs configured for this file.</p>
+              ) : (
+                <div className="space-y-1 font-mono text-[10px] text-content-secondary">
+                  {item.mirrors.map((m, i) => (
+                    <div key={i} className="p-1.5 rounded-control bg-surface border border-border truncate">
+                      {m}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Tab 4: Checksum Verifier */}
+        {activeTab === 'checksum' && (
+          <div className="glass-card p-3 space-y-3">
+            <span className="text-[11px] font-semibold text-content-muted uppercase tracking-wider block">
+              Cryptographic Integrity
+            </span>
+
+            <div>
+              <label className="block text-[11px] text-content-muted mb-1">Algorithm</label>
+              <select
+                value={checksumAlgo}
+                onChange={(e) => setChecksumAlgo(e.target.value as ChecksumAlgo)}
+                className="w-full glass-input text-xs bg-surface text-content-primary"
+              >
+                <option value="sha256" className="bg-base text-content-primary">SHA-256 (Default)</option>
+                <option value="sha1" className="bg-base text-content-primary">SHA-1</option>
+                <option value="md5" className="bg-base text-content-primary">MD5</option>
+                <option value="sha512" className="bg-base text-content-primary">SHA-512</option>
+              </select>
+            </div>
+
+            {item.expected_checksum && (
+              <div>
+                <label className="block text-[11px] text-content-muted mb-1">Expected Hash</label>
+                <div className="p-2 rounded-control bg-surface border border-border font-mono text-[10px] break-all text-content-primary">
+                  {item.expected_checksum}
+                </div>
+              </div>
+            )}
+
+            {computedHash && (
+              <div>
+                <label className="block text-[11px] text-content-muted mb-1">Computed Hash</label>
+                <div className="p-2 rounded-control bg-surface border border-border font-mono text-[10px] break-all text-accent-secondary">
+                  {computedHash}
+                </div>
+
+                {item.expected_checksum && (
+                  <div className="mt-2 flex items-center gap-1.5 text-xs font-semibold">
+                    {computedHash.toLowerCase() === item.expected_checksum.toLowerCase() ? (
+                      <span className="text-status-success flex items-center gap-1">
+                        <Check className="w-4 h-4" />
+                        <span>Checksum Matches Successfully</span>
+                      </span>
+                    ) : (
+                      <span className="text-status-error flex items-center gap-1">
+                        <X className="w-4 h-4" />
+                        <span>Checksum Mismatch! File may be corrupted.</span>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              onClick={handleComputeChecksum}
+              disabled={computingHash}
+              className="gradient-btn w-full h-8 text-xs font-semibold rounded-control"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${computingHash ? 'animate-spin' : ''}`} />
+              <span>{computingHash ? 'Computing Checksum...' : 'Compute File Hash'}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Tab 5: Properties & Notes */}
+        {activeTab === 'meta' && (
+          <div className="glass-card p-3 space-y-3.5">
+            <span className="text-[11px] font-semibold text-content-muted uppercase tracking-wider block">
+              Organization & Notes
+            </span>
+
+            {/* Rating */}
+            <div>
+              <label className="block text-[11px] text-content-muted mb-1">Rating</label>
+              <div className="flex items-center gap-1">
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    onClick={() => setRating(star === rating ? 0 : star)}
+                    className="p-1 text-content-muted hover:text-amber-400 transition-colors"
+                  >
+                    <Star
+                      className={`w-4 h-4 ${star <= rating ? 'fill-amber-400 text-amber-400' : 'text-content-muted'}`}
+                    />
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Tags */}
+            <div>
+              <label className="block text-[11px] text-content-muted mb-1">Tags (press Enter or comma)</label>
+              <div className="flex flex-wrap gap-1.5 mb-1.5">
+                {tags.map((t) => (
+                  <span
+                    key={t}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-accent-primary/15 text-accent-primary text-[10px] font-medium border border-accent-primary/20"
+                  >
+                    <span>{t}</span>
+                    <button onClick={() => handleRemoveTag(t)} className="hover:text-status-error">
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={tagInput}
+                onChange={(e) => setTagInput(e.target.value)}
+                onKeyDown={handleAddTag}
+                placeholder="Add tag..."
+                className="w-full glass-input text-xs"
+              />
+            </div>
+
+            {/* Notes */}
+            <div>
+              <label className="block text-[11px] text-content-muted mb-1">Notes</label>
+              <textarea
+                rows={4}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Personal notes about this download..."
+                className="w-full glass-input text-xs resize-none"
+              />
+            </div>
+
+            <button
+              onClick={handleSaveMeta}
+              className="gradient-btn w-full h-8 text-xs font-semibold rounded-control"
+            >
+              <span>{metaSaved ? 'Saved!' : 'Save Properties'}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+};

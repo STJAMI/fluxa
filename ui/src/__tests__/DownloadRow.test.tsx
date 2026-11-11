@@ -1,0 +1,104 @@
+import { describe, it, expect, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { DownloadRow } from '../components/downloads/DownloadRow';
+import { DownloadItem } from '../lib/types.gen';
+
+const sampleItem: DownloadItem = {
+  id: 'dl-test-row-1',
+  url: 'https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso',
+  mirrors: [],
+  file_name: 'ubuntu-24.04-desktop-amd64.iso',
+  dir: 'C:\\Downloads',
+  size: 5_153_960_960,
+  downloaded: 2_576_980_480,
+  status: 'downloading',
+  kind: 'https',
+  mode: 'segmented',
+  category_id: 'cat-programs',
+  max_connections: 8,
+  speed_bps: 25_000_000,
+  eta_secs: 103,
+  created_at: Date.now(),
+  headers: {},
+  segments: [
+    { idx: 0, start: 0, end: 1_000_000, downloaded: 500_000, active: true, speed_bps: 5_000_000 },
+  ],
+  post_action: { type: 'none' },
+  tags: ['iso'],
+  rating: 4,
+  notes: 'Ubuntu test',
+};
+
+describe('DownloadRow', () => {
+  it('renders filename, progress percentage, and speed', () => {
+    const onSelect = vi.fn();
+    const onOpenDrawer = vi.fn();
+    const onPause = vi.fn();
+    const onResume = vi.fn();
+    const onRetry = vi.fn();
+    const onDelete = vi.fn();
+
+    render(
+      <DownloadRow
+        item={sampleItem}
+        selected={false}
+        compact={false}
+        onSelect={onSelect}
+        onOpenDrawer={onOpenDrawer}
+        onPause={onPause}
+        onResume={onResume}
+        onRetry={onRetry}
+        onDelete={onDelete}
+      />
+    );
+
+    expect(screen.getByText('ubuntu-24.04-desktop-amd64.iso')).toBeInTheDocument();
+    expect(screen.getByText('50%')).toBeInTheDocument();
+    expect(screen.getByText('23.8 MB/s')).toBeInTheDocument();
+    expect(screen.getByText('1m 43s')).toBeInTheDocument();
+  });
+
+  it('triggers onSelect when clicked', () => {
+    const onSelect = vi.fn();
+    render(
+      <DownloadRow
+        item={sampleItem}
+        selected={false}
+        compact={false}
+        onSelect={onSelect}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const row = screen.getByText('ubuntu-24.04-desktop-amd64.iso').closest('div[class*="group"]');
+    if (row) {
+      fireEvent.click(row);
+      expect(onSelect).toHaveBeenCalled();
+    }
+  });
+
+  it('triggers onPause when clicking pause action button', () => {
+    const onPause = vi.fn();
+    render(
+      <DownloadRow
+        item={sampleItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={onPause}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const pauseBtn = screen.getByTitle('Pause');
+    fireEvent.click(pauseBtn);
+    expect(onPause).toHaveBeenCalledWith('dl-test-row-1');
+  });
+});

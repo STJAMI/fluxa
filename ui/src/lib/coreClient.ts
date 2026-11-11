@@ -1,0 +1,846 @@
+import {
+  CoreCommandMap,
+  CoreEvent,
+  DownloadId,
+  DownloadItem,
+  InitialStateSnapshot,
+  ProbeResult,
+  ProgressBatchPayload,
+  AppSettings,
+  Category,
+  QueueConfig,
+  ScheduleConfig,
+  DailyStats,
+  SegmentView,
+} from './types.gen';
+import { APP_NAME } from './brand.gen';
+
+export type DispatchArgs<K extends keyof CoreCommandMap> =
+  CoreCommandMap[K]['payload'] extends undefined | never
+    ? [command: K]
+    : [command: K, payload: CoreCommandMap[K]['payload']];
+
+export interface CoreClient {
+  dispatch<K extends keyof CoreCommandMap>(
+    ...args: DispatchArgs<K>
+  ): Promise<CoreCommandMap[K]['result']>;
+
+  subscribe(handler: (event: CoreEvent) => void): () => void;
+  revealInFolder(path: string): Promise<void>;
+  openFile(path: string): Promise<void>;
+  pickDirectory(): Promise<string | null>;
+}
+
+export function isTauriEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  return '__TAURI_INTERNALS__' in window || '__TAURI__' in window;
+}
+
+// ---------------------------------------------------------------------------
+// Real Tauri Core Client implementation
+// ---------------------------------------------------------------------------
+class TauriCoreClient implements CoreClient {
+  private subscribers = new Set<(event: CoreEvent) => void>();
+
+  constructor() {
+    this.initEventListener();
+  }
+
+  private async initEventListener() {
+    try {
+      const { listen } = await import('@tauri-apps/api/event');
+      await listen<{ payload: CoreEvent } | CoreEvent>('fluxa://core-event', (event) => {
+        const coreEvent = (event.payload as { payload?: CoreEvent }).payload ?? (event.payload as CoreEvent);
+        for (const handler of this.subscribers) {
+          handler(coreEvent);
+        }
+      });
+    } catch (err) {
+      console.warn('[TauriCoreClient] Failed to bind core event listener:', err);
+    }
+  }
+
+  async dispatch<K extends keyof CoreCommandMap>(
+    ...args: DispatchArgs<K>
+  ): Promise<CoreCommandMap[K]['result']> {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const command = args[0];
+    const payload = args[1];
+    const wireCommand = payload !== undefined ? { command, payload } : { command };
+    return invoke('fluxa_dispatch', { command: wireCommand });
+  }
+
+  subscribe(handler: (event: CoreEvent) => void): () => void {
+    this.subscribers.add(handler);
+    return () => {
+      this.subscribers.delete(handler);
+    };
+  }
+
+  async revealInFolder(path: string): Promise<void> {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('reveal_path', { path });
+    } catch {
+      console.log(`[Tauri] revealInFolder: ${path}`);
+    }
+  }
+
+  async openFile(path: string): Promise<void> {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_path', { path });
+    } catch {
+      console.log(`[Tauri] openFile: ${path}`);
+    }
+  }
+
+  async pickDirectory(): Promise<string | null> {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const selected = await invoke<string | null>('plugin:dialog|open', {
+        directory: true,
+        multiple: false,
+      });
+      return typeof selected === 'string' ? selected : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Realistic Mock Core Client for Offline Browser Dev & Playwright E2E Tests
+// ---------------------------------------------------------------------------
+class MockCoreClient implements CoreClient {
+  private subscribers = new Set<(event: CoreEvent) => void>();
+  private snapshot: InitialStateSnapshot;
+
+  constructor() {
+    this.snapshot = this.createInitialSnapshot();
+    this.startProgressSimulation();
+  }
+
+  private createInitialSnapshot(): InitialStateSnapshot {
+    const defaultCategories: Category[] = [
+      { id: 'cat-compressed', name: 'Compressed', extensions: ['zip', 'rar', '7z', 'tar', 'gz', 'xz', 'bz2'], default_dir: 'C:\\Users\\Mock\\Downloads\\Compressed', color: '#F59E0B', domain_rules: [] },
+      { id: 'cat-documents', name: 'Documents', extensions: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'epub'], default_dir: 'C:\\Users\\Mock\\Downloads\\Documents', color: '#3B82F6', domain_rules: [] },
+      { id: 'cat-music', name: 'Music', extensions: ['mp3', 'flac', 'wav', 'aac', 'ogg', 'm4a', 'opus'], default_dir: 'C:\\Users\\Mock\\Downloads\\Music', color: '#EC4899', domain_rules: [] },
+      { id: 'cat-video', name: 'Video', extensions: ['mp4', 'mkv', 'webm', 'avi', 'mov', 'flv', 'ts'], default_dir: 'C:\\Users\\Mock\\Downloads\\Video', color: '#8B5CF6', domain_rules: [] },
+      { id: 'cat-programs', name: 'Programs', extensions: ['exe', 'msi', 'iso', 'dmg', 'apk', 'deb', 'rpm'], default_dir: 'C:\\Users\\Mock\\Downloads\\Programs', color: '#10B981', domain_rules: [] },
+      { id: 'cat-torrents', name: 'Torrents', extensions: ['torrent'], default_dir: 'C:\\Users\\Mock\\Downloads\\Torrents', color: '#06B6D4', domain_rules: [] },
+      { id: 'cat-other', name: 'Other', extensions: [], default_dir: 'C:\\Users\\Mock\\Downloads', color: '#6B7280', domain_rules: [] },
+    ];
+
+    const defaultQueues: QueueConfig[] = [
+      { id: 'queue-main', name: 'Main Queue', max_parallel: 2, speed_limit_bps: null },
+      { id: 'queue-night', name: 'Night Queue', max_parallel: 4, speed_limit_bps: 10_000_000 },
+    ];
+
+    const defaultSchedules: ScheduleConfig[] = [
+      {
+        id: 'sched-night',
+        name: 'Overnight Download Window',
+        start_time: '02:00',
+        stop_time: '07:00',
+        days_of_week: [1, 2, 3, 4, 5, 6, 7],
+        repeat: true,
+        action_on_finish: { type: 'sleep' },
+        speed_limit_during_bps: null,
+        enabled: false,
+      },
+    ];
+
+    const defaultSettings: AppSettings = {
+      default_download_dir: 'C:\\Users\\Mock\\Downloads',
+      default_connections: 8,
+      max_global_connections: 32,
+      global_speed_limit_bps: null,
+      speed_limiter_enabled: false,
+      time_of_day_speed_rule: null,
+      theme: 'dark',
+      compact_density: false,
+      reduce_motion: false,
+      close_to_tray: true,
+      start_minimized: false,
+      clipboard_monitor: true,
+      show_mini_widget: false,
+      prevent_sleep_while_downloading: true,
+      write_mark_of_the_web: true,
+      antivirus_enabled: true,
+      antivirus_command: 'MpCmdRun.exe -Scan -ScanType 3 -File',
+      sound_on_complete: true,
+      toast_on_complete: true,
+      weekly_update_check: true,
+      conflict_policy: 'rename',
+      proxy: { kind: 'system' },
+      language: 'en',
+      onboarding_completed: true,
+      torrent_seeding_ratio_limit: 1.5,
+      torrent_seeding_minutes_limit: 60,
+    };
+
+    const mockDownloads: DownloadItem[] = [
+      {
+        id: 'dl-ubuntu-2404',
+        url: 'https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso',
+        final_url: 'https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso',
+        mirrors: ['https://mirror.ox.ac.uk/ubuntu-releases/24.04/ubuntu-24.04-desktop-amd64.iso'],
+        file_name: 'ubuntu-24.04-desktop-amd64.iso',
+        dir: 'C:\\Users\\Mock\\Downloads\\Programs',
+        size: 5_153_960_960,
+        downloaded: 2_320_000_000,
+        status: 'downloading',
+        kind: 'https',
+        mode: 'segmented',
+        category_id: 'cat-programs',
+        queue_id: 'queue-main',
+        max_connections: 8,
+        speed_limit_bps: null,
+        speed_bps: 28_450_000,
+        eta_secs: 100,
+        created_at: Date.now() - 120_000,
+        headers: { 'Accept': '*/*', 'User-Agent': `${APP_NAME}/1.0` },
+        etag: '"193b2e-616da2ef3c880"',
+        last_modified: 'Thu, 25 Apr 2024 14:00:00 GMT',
+        checksum_algo: 'sha256',
+        expected_checksum: '81ae68e9e4a81d0dfa0d2449fc10ee1eb270a4a8',
+        segments: this.createMockSegments(5_153_960_960, 2_320_000_000, 8),
+        post_action: { type: 'none' },
+        tags: ['iso', 'linux', 'ubuntu'],
+        rating: 5,
+        notes: 'Ubuntu 24.04 Noble Numbat Desktop Image',
+      },
+      {
+        id: 'dl-blender-430',
+        url: 'https://download.blender.org/release/Blender4.3/blender-4.3.0-windows-x64.msi',
+        final_url: 'https://download.blender.org/release/Blender4.3/blender-4.3.0-windows-x64.msi',
+        mirrors: [],
+        file_name: 'blender-4.3.0-windows-x64.msi',
+        dir: 'C:\\Users\\Mock\\Downloads\\Programs',
+        size: 367_000_000,
+        downloaded: 256_000_000,
+        status: 'downloading',
+        kind: 'https',
+        mode: 'segmented',
+        category_id: 'cat-programs',
+        queue_id: 'queue-main',
+        max_connections: 4,
+        speed_limit_bps: null,
+        speed_bps: 12_800_000,
+        eta_secs: 9,
+        created_at: Date.now() - 45_000,
+        headers: {},
+        etag: '"3b80-60a4f5d"',
+        segments: this.createMockSegments(367_000_000, 256_000_000, 4),
+        post_action: { type: 'open_folder' },
+        tags: ['3d', 'modeling'],
+        rating: 4,
+        notes: 'Blender 3D open-source creation suite',
+      },
+      {
+        id: 'dl-nodejs-22',
+        url: 'https://nodejs.org/dist/v22.11.0/node-v22.11.0-x64.msi',
+        final_url: 'https://nodejs.org/dist/v22.11.0/node-v22.11.0-x64.msi',
+        mirrors: [],
+        file_name: 'node-v22.11.0-x64.msi',
+        dir: 'C:\\Users\\Mock\\Downloads\\Programs',
+        size: 32_800_000,
+        downloaded: 0,
+        status: 'queued',
+        kind: 'https',
+        mode: 'segmented',
+        category_id: 'cat-programs',
+        queue_id: 'queue-main',
+        max_connections: 4,
+        speed_limit_bps: null,
+        speed_bps: 0,
+        created_at: Date.now() - 30_000,
+        headers: {},
+        segments: [],
+        post_action: { type: 'none' },
+        tags: ['runtime', 'javascript'],
+        rating: 0,
+        notes: '',
+      },
+      {
+        id: 'dl-linux-kernel',
+        url: 'https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz',
+        final_url: 'https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz',
+        mirrors: [],
+        file_name: 'linux-6.12.tar.xz',
+        dir: 'C:\\Users\\Mock\\Downloads\\Compressed',
+        size: 148_000_000,
+        downloaded: 95_000_000,
+        status: 'paused',
+        kind: 'https',
+        mode: 'segmented',
+        category_id: 'cat-compressed',
+        queue_id: null,
+        max_connections: 8,
+        speed_limit_bps: null,
+        speed_bps: 0,
+        created_at: Date.now() - 300_000,
+        headers: {},
+        segments: this.createMockSegments(148_000_000, 95_000_000, 8),
+        post_action: { type: 'extract_archive' },
+        tags: ['linux', 'kernel'],
+        rating: 3,
+        notes: 'Kernel archive paused for testing',
+      },
+      {
+        id: 'dl-wallpaper-aurora',
+        url: 'https://images.unsplash.com/photo-1531366936337-7c912a4589a7',
+        final_url: 'https://images.unsplash.com/photo-1531366936337-7c912a4589a7?fm=png',
+        mirrors: [],
+        file_name: 'aurora_borealis_4k.png',
+        dir: 'C:\\Users\\Mock\\Downloads\\Video',
+        size: 18_420_000,
+        downloaded: 18_420_000,
+        status: 'completed',
+        kind: 'https',
+        mode: 'single',
+        category_id: 'cat-video',
+        queue_id: null,
+        max_connections: 1,
+        speed_limit_bps: null,
+        speed_bps: 0,
+        created_at: Date.now() - 600_000,
+        completed_at: Date.now() - 580_000,
+        headers: {},
+        segments: [{ idx: 0, start: 0, end: 18_420_000 - 1, downloaded: 18_420_000, active: false, speed_bps: 0 }],
+        post_action: { type: 'open_file' },
+        tags: ['wallpaper', 'image'],
+        rating: 5,
+        notes: 'Downloaded high resolution wallpaper',
+      },
+      {
+        id: 'dl-financial-report',
+        url: 'https://example.com/reports/Q3_Annual_Report_2026.pdf',
+        final_url: 'https://example.com/reports/Q3_Annual_Report_2026.pdf',
+        mirrors: [],
+        file_name: 'Q3_Annual_Report_2026.pdf',
+        dir: 'C:\\Users\\Mock\\Downloads\\Documents',
+        size: 4_350_000,
+        downloaded: 4_350_000,
+        status: 'completed',
+        kind: 'https',
+        mode: 'segmented',
+        category_id: 'cat-documents',
+        queue_id: null,
+        max_connections: 2,
+        speed_limit_bps: null,
+        speed_bps: 0,
+        created_at: Date.now() - 900_000,
+        completed_at: Date.now() - 890_000,
+        headers: {},
+        segments: this.createMockSegments(4_350_000, 4_350_000, 2),
+        post_action: { type: 'none' },
+        tags: ['work', 'report'],
+        rating: 0,
+        notes: '',
+      },
+      {
+        id: 'dl-broken-test',
+        url: 'https://example.com/nonexistent-archive-404.zip',
+        final_url: 'https://example.com/nonexistent-archive-404.zip',
+        mirrors: [],
+        file_name: 'nonexistent-archive-404.zip',
+        dir: 'C:\\Users\\Mock\\Downloads\\Compressed',
+        size: null,
+        downloaded: 0,
+        status: 'failed',
+        kind: 'https',
+        mode: 'single',
+        category_id: 'cat-compressed',
+        queue_id: null,
+        max_connections: 1,
+        speed_limit_bps: null,
+        speed_bps: 0,
+        error: 'HTTP 404: The requested resource does not exist on the remote server.',
+        created_at: Date.now() - 1_200_000,
+        headers: {},
+        segments: [],
+        post_action: { type: 'none' },
+        tags: ['broken'],
+        rating: 1,
+        notes: 'Simulated 404 failure',
+      },
+    ];
+
+    const mockStats: DailyStats[] = [
+      { date: '2026-11-09', bytes_down: 12_400_000_000, bytes_up: 500_000_000, downloads_count: 14 },
+      { date: '2026-11-10', bytes_down: 8_200_000_000, bytes_up: 200_000_000, downloads_count: 8 },
+      { date: '2026-11-11', bytes_down: 15_600_000_000, bytes_up: 800_000_000, downloads_count: 19 },
+    ];
+
+    return {
+      downloads: mockDownloads,
+      categories: defaultCategories,
+      queues: defaultQueues,
+      schedules: defaultSchedules,
+      site_rules: [],
+      stats_daily: mockStats,
+      settings: defaultSettings,
+      sniffed_media: [],
+      portable_mode: false,
+      data_dir: 'C:\\Users\\Mock\\AppData\\Roaming\\Fluxa',
+    };
+  }
+
+  private createMockSegments(totalSize: number, totalDownloaded: number, count: number): SegmentView[] {
+    const segments: SegmentView[] = [];
+    const chunkSize = Math.floor(totalSize / count);
+    let remainingToDistribute = totalDownloaded;
+
+    for (let i = 0; i < count; i++) {
+      const start = i * chunkSize;
+      const end = i === count - 1 ? totalSize - 1 : (i + 1) * chunkSize - 1;
+      const segLen = end - start + 1;
+      const segDownloaded = Math.min(segLen, Math.max(0, remainingToDistribute));
+      remainingToDistribute -= segDownloaded;
+
+      const active = segDownloaded < segLen && totalDownloaded < totalSize;
+      segments.push({
+        idx: i,
+        start,
+        end,
+        downloaded: segDownloaded,
+        active,
+        speed_bps: active ? Math.floor((30_000_000 / count) * (0.8 + Math.random() * 0.4)) : 0,
+      });
+    }
+
+    return segments;
+  }
+
+  private startProgressSimulation() {
+    if (typeof window === 'undefined') return;
+
+    window.setInterval(() => {
+      const downloadingItems = this.snapshot.downloads.filter((d) => d.status === 'downloading');
+      if (downloadingItems.length === 0) return;
+
+      const diffs = [];
+      let globalSpeed = 0;
+
+      for (const item of downloadingItems) {
+        if (!item.size) continue;
+
+        const deltaBytes = Math.floor(item.speed_bps * 0.2);
+        item.downloaded = Math.min(item.size, item.downloaded + deltaBytes);
+        globalSpeed += item.speed_bps;
+
+        const remainingBytes = item.size - item.downloaded;
+        item.eta_secs = item.speed_bps > 0 ? Math.ceil(remainingBytes / item.speed_bps) : null;
+
+        if (item.segments.length > 0) {
+          let segDelta = deltaBytes;
+          for (const seg of item.segments) {
+            const segCap = seg.end - seg.start + 1;
+            if (seg.downloaded < segCap) {
+              const segInc = Math.min(segCap - seg.downloaded, segDelta);
+              seg.downloaded += segInc;
+              segDelta -= segInc;
+              seg.active = seg.downloaded < segCap;
+              if (seg.active) {
+                seg.speed_bps = Math.floor((item.speed_bps / item.segments.length) * (0.85 + Math.random() * 0.3));
+              } else {
+                seg.speed_bps = 0;
+              }
+            }
+          }
+        }
+
+        if (item.downloaded >= item.size) {
+          item.status = 'completed';
+          item.speed_bps = 0;
+          item.eta_secs = null;
+          item.completed_at = Date.now();
+          item.segments.forEach((s) => {
+            s.active = false;
+            s.downloaded = s.end - s.start + 1;
+            s.speed_bps = 0;
+          });
+
+          this.emit({
+            event: 'download_completed_toast',
+            payload: {
+              id: item.id,
+              file_name: item.file_name,
+              dir: item.dir,
+              size: item.size,
+              is_image: /\.(png|jpe?g|webp|gif)$/i.test(item.file_name),
+            },
+          });
+        }
+
+        diffs.push({
+          id: item.id,
+          downloaded: item.downloaded,
+          size: item.size,
+          speed_bps: item.speed_bps,
+          eta_secs: item.eta_secs,
+          status: item.status,
+          error: item.error,
+          segments: item.segments,
+        });
+      }
+
+      const batchPayload: ProgressBatchPayload = {
+        timestamp_ms: Date.now(),
+        global_speed_bps: globalSpeed,
+        active_count: downloadingItems.filter((d) => d.status === 'downloading').length,
+        diffs,
+      };
+
+      this.emit({ event: 'progress_batch', payload: batchPayload });
+    }, 200);
+  }
+
+  private emit(event: CoreEvent) {
+    for (const sub of this.subscribers) {
+      sub(event);
+    }
+  }
+
+  subscribe(handler: (event: CoreEvent) => void): () => void {
+    this.subscribers.add(handler);
+    return () => {
+      this.subscribers.delete(handler);
+    };
+  }
+
+  async dispatch<K extends keyof CoreCommandMap>(
+    ...args: DispatchArgs<K>
+  ): Promise<CoreCommandMap[K]['result']> {
+    const command = args[0];
+    const payload = args[1] as unknown;
+
+    switch (command) {
+      case 'get_initial_state':
+        return JSON.parse(JSON.stringify(this.snapshot)) as CoreCommandMap[K]['result'];
+
+      case 'probe_url': {
+        const { url } = payload as { url: string };
+        const parsed = this.mockProbeUrl(url);
+        return parsed as CoreCommandMap[K]['result'];
+      }
+
+      case 'add_download': {
+        const req = payload as import('./types.gen').AddDownloadRequest;
+        const newDl: DownloadItem = {
+          id: `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          url: req.url,
+          final_url: req.url,
+          mirrors: req.mirrors ?? [],
+          file_name: req.file_name || this.extractFilename(req.url),
+          dir: req.dir || this.snapshot.settings.default_download_dir,
+          size: req.known_size || 150_000_000,
+          downloaded: 0,
+          status: req.start_mode === 'save_for_later' ? 'paused' : req.start_mode === 'add_to_queue' ? 'queued' : 'downloading',
+          kind: 'https',
+          mode: 'segmented',
+          category_id: req.category_id || 'cat-other',
+          queue_id: req.queue_id || null,
+          max_connections: req.max_connections || 8,
+          speed_limit_bps: req.speed_limit_bps || null,
+          speed_bps: req.start_mode === 'save_for_later' || req.start_mode === 'add_to_queue' ? 0 : 25_000_000,
+          created_at: Date.now(),
+          headers: req.headers || {},
+          segments: this.createMockSegments(req.known_size || 150_000_000, 0, req.max_connections || 8),
+          post_action: req.post_action || { type: 'none' },
+          tags: req.tags || [],
+          rating: 0,
+          notes: req.notes || '',
+        };
+        this.snapshot.downloads.unshift(newDl);
+        this.emit({ event: 'download_upserted', payload: newDl });
+        return newDl as CoreCommandMap[K]['result'];
+      }
+
+      case 'add_batch': {
+        const { requests } = payload as { requests: import('./types.gen').AddDownloadRequest[] };
+        const results: DownloadItem[] = [];
+        for (const req of requests) {
+          const item = await this.dispatch('add_download', req);
+          results.push(item);
+        }
+        return results as CoreCommandMap[K]['result'];
+      }
+
+      case 'pause_download': {
+        const { id } = payload as { id: DownloadId };
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        if (item) {
+          item.status = 'paused';
+          item.speed_bps = 0;
+          item.segments.forEach((s) => {
+            s.active = false;
+            s.speed_bps = 0;
+          });
+          this.emit({ event: 'download_upserted', payload: item });
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'resume_download': {
+        const { id } = payload as { id: DownloadId };
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        if (item && item.status !== 'completed') {
+          item.status = 'downloading';
+          item.speed_bps = 22_000_000;
+          item.segments.forEach((s) => {
+            if (s.downloaded < s.end - s.start + 1) {
+              s.active = true;
+              s.speed_bps = Math.floor(22_000_000 / item.segments.length);
+            }
+          });
+          this.emit({ event: 'download_upserted', payload: item });
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'pause_all': {
+        for (const item of this.snapshot.downloads) {
+          if (item.status === 'downloading') {
+            item.status = 'paused';
+            item.speed_bps = 0;
+            item.segments.forEach((s) => { s.active = false; s.speed_bps = 0; });
+            this.emit({ event: 'download_upserted', payload: item });
+          }
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'resume_all': {
+        for (const item of this.snapshot.downloads) {
+          if (item.status === 'paused') {
+            item.status = 'downloading';
+            item.speed_bps = 18_000_000;
+            item.segments.forEach((s) => {
+              if (s.downloaded < s.end - s.start + 1) {
+                s.active = true;
+                s.speed_bps = 2_000_000;
+              }
+            });
+            this.emit({ event: 'download_upserted', payload: item });
+          }
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'cancel_download':
+      case 'delete_download': {
+        const { id } = payload as { id: DownloadId };
+        this.snapshot.downloads = this.snapshot.downloads.filter((d) => d.id !== id);
+        this.emit({ event: 'download_removed', payload: { id } });
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'retry_download': {
+        const { id } = payload as { id: DownloadId };
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        if (item) {
+          item.status = 'downloading';
+          item.error = null;
+          item.downloaded = 0;
+          item.speed_bps = 20_000_000;
+          item.segments = this.createMockSegments(item.size || 100_000_000, 0, item.max_connections);
+          this.emit({ event: 'download_upserted', payload: item });
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'set_global_speed_limit': {
+        const { limit_bps, enabled } = payload as { limit_bps: number | null; enabled: boolean };
+        this.snapshot.settings.speed_limiter_enabled = enabled;
+        this.snapshot.settings.global_speed_limit_bps = limit_bps;
+        this.emit({ event: 'settings_updated', payload: this.snapshot.settings });
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'update_settings': {
+        this.snapshot.settings = { ...this.snapshot.settings, ...(payload as AppSettings) };
+        this.emit({ event: 'settings_updated', payload: this.snapshot.settings });
+        return this.snapshot.settings as CoreCommandMap[K]['result'];
+      }
+
+      case 'upsert_category': {
+        const cat = payload as Category;
+        const idx = this.snapshot.categories.findIndex((c) => c.id === cat.id);
+        if (idx >= 0) {
+          this.snapshot.categories[idx] = cat;
+        } else {
+          this.snapshot.categories.push(cat);
+        }
+        return this.snapshot.categories as CoreCommandMap[K]['result'];
+      }
+
+      case 'delete_category': {
+        const { id } = payload as { id: string };
+        this.snapshot.categories = this.snapshot.categories.filter((c) => c.id !== id);
+        return this.snapshot.categories as CoreCommandMap[K]['result'];
+      }
+
+      case 'upsert_queue': {
+        const q = payload as QueueConfig;
+        const idx = this.snapshot.queues.findIndex((item) => item.id === q.id);
+        if (idx >= 0) {
+          this.snapshot.queues[idx] = q;
+        } else {
+          this.snapshot.queues.push(q);
+        }
+        return this.snapshot.queues as CoreCommandMap[K]['result'];
+      }
+
+      case 'delete_queue': {
+        const { id } = payload as { id: string };
+        this.snapshot.queues = this.snapshot.queues.filter((item) => item.id !== id);
+        return this.snapshot.queues as CoreCommandMap[K]['result'];
+      }
+
+      case 'upsert_schedule': {
+        const s = payload as ScheduleConfig;
+        const idx = this.snapshot.schedules.findIndex((item) => item.id === s.id);
+        if (idx >= 0) {
+          this.snapshot.schedules[idx] = s;
+        } else {
+          this.snapshot.schedules.push(s);
+        }
+        return this.snapshot.schedules as CoreCommandMap[K]['result'];
+      }
+
+      case 'delete_schedule': {
+        const { id } = payload as { id: string };
+        this.snapshot.schedules = this.snapshot.schedules.filter((item) => item.id !== id);
+        return this.snapshot.schedules as CoreCommandMap[K]['result'];
+      }
+
+      case 'expand_batch_pattern': {
+        const { pattern } = payload as { pattern: string };
+        const results = this.expandPattern(pattern);
+        return results as CoreCommandMap[K]['result'];
+      }
+
+      case 'search_downloads': {
+        const { query } = payload as { query: string };
+        const q = query.toLowerCase();
+        const results = this.snapshot.downloads.filter(
+          (d) =>
+            d.file_name.toLowerCase().includes(q) ||
+            d.url.toLowerCase().includes(q) ||
+            d.tags.some((t) => t.toLowerCase().includes(q)) ||
+            d.notes.toLowerCase().includes(q)
+        );
+        return results as CoreCommandMap[K]['result'];
+      }
+
+      case 'compute_file_checksum': {
+        const { algo } = payload as { id: DownloadId; algo: import('./types.gen').ChecksumAlgo };
+        return {
+          algo,
+          checksum: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        } as CoreCommandMap[K]['result'];
+      }
+
+      case 'check_weekly_release': {
+        return {
+          update_available: false,
+          latest_version: '1.0.0',
+        } as CoreCommandMap[K]['result'];
+      }
+
+      default:
+        return { ok: true } as CoreCommandMap[K]['result'];
+    }
+  }
+
+  private mockProbeUrl(url: string): ProbeResult {
+    const filename = this.extractFilename(url);
+    const ext = filename.split('.').pop()?.toLowerCase() || '';
+    let category = 'cat-other';
+    if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) category = 'cat-compressed';
+    else if (['pdf', 'docx', 'xlsx', 'txt'].includes(ext)) category = 'cat-documents';
+    else if (['mp3', 'flac', 'wav', 'aac'].includes(ext)) category = 'cat-music';
+    else if (['mp4', 'mkv', 'webm', 'mov'].includes(ext)) category = 'cat-video';
+    else if (['exe', 'msi', 'iso', 'apk'].includes(ext)) category = 'cat-programs';
+
+    return {
+      url,
+      final_url: url,
+      file_name: filename,
+      content_type: 'application/octet-stream',
+      size: 420_000_000,
+      accept_ranges: true,
+      etag: '"probe-mock-etag-12345"',
+      last_modified: new Date().toUTCString(),
+      mode: 'segmented',
+      kind: url.startsWith('magnet:') ? 'magnet' : url.endsWith('.torrent') ? 'torrent' : 'https',
+      suggested_category_id: category,
+      suggested_dir: this.snapshot.settings.default_download_dir,
+      media_formats: [],
+      torrent_files: [],
+    };
+  }
+
+  private extractFilename(url: string): string {
+    try {
+      const u = new URL(url);
+      const pathname = u.pathname;
+      const base = pathname.split('/').filter(Boolean).pop();
+      return base ? decodeURIComponent(base) : 'download.bin';
+    } catch {
+      return 'download.bin';
+    }
+  }
+
+  private expandPattern(pattern: string): string[] {
+    const match = pattern.match(/\[(\d+)-(\d+)\]/);
+    if (match) {
+      const startStr = match[1];
+      const endStr = match[2];
+      const start = parseInt(startStr, 10);
+      const end = parseInt(endStr, 10);
+      const pad = startStr.length;
+      const results: string[] = [];
+      const step = start <= end ? 1 : -1;
+      for (let i = start; start <= end ? i <= end : i >= end; i += step) {
+        const numStr = String(i).padStart(pad, '0');
+        results.push(pattern.replace(match[0], numStr));
+      }
+      return results;
+    }
+    return [pattern];
+  }
+
+  async revealInFolder(path: string): Promise<void> {
+    console.log(`[MockCoreClient] revealInFolder: ${path}`);
+  }
+
+  async openFile(path: string): Promise<void> {
+    console.log(`[MockCoreClient] openFile: ${path}`);
+  }
+
+  async pickDirectory(): Promise<string | null> {
+    return 'C:\\Users\\Mock\\Downloads';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Singleton core client accessor
+// ---------------------------------------------------------------------------
+let instance: CoreClient | null = null;
+
+export function getCoreClient(): CoreClient {
+  if (!instance) {
+    if (isTauriEnvironment()) {
+      instance = new TauriCoreClient();
+    } else {
+      instance = new MockCoreClient();
+    }
+  }
+  return instance;
+}
+
+export const coreClient: CoreClient = getCoreClient();

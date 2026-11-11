@@ -1,0 +1,567 @@
+import React, { useState, useEffect } from 'react';
+import {
+  X,
+  Search,
+  FolderOpen,
+  CheckCircle2,
+  AlertCircle,
+  Layers,
+  Sparkles,
+  Link as LinkIcon,
+  ListPlus,
+} from 'lucide-react';
+import { useFluxaStore } from '../../store/useFluxaStore';
+import { coreClient } from '../../lib/coreClient';
+import { ProbeResult, AddDownloadRequest, StartMode, ChecksumAlgo, PostDownloadAction } from '../../lib/types.gen';
+import { formatBytes } from '../../lib/formatters';
+
+export const AddDownloadDialog: React.FC = () => {
+  const {
+    addDialogOpen,
+    setAddDialogOpen,
+    categories,
+    queues,
+    settings,
+  } = useFluxaStore();
+
+  const [tab, setTab] = useState<'single' | 'batch'>('single');
+
+  // Single URL state
+  const [url, setUrl] = useState('');
+  const [fileName, setFileName] = useState('');
+  const [destinationDir, setDestinationDir] = useState(settings.default_download_dir);
+  const [categoryId, setCategoryId] = useState('cat-other');
+  const [queueId, setQueueId] = useState<string | null>(null);
+  const [connections, setConnections] = useState(settings.default_connections || 8);
+  const [startMode, setStartMode] = useState<StartMode>('start_now');
+  const [checksumAlgo, setChecksumAlgo] = useState<ChecksumAlgo>('sha256');
+  const [expectedChecksum, setExpectedChecksum] = useState('');
+  const [postActionType, setPostActionType] = useState<'none' | 'open_file' | 'open_folder' | 'extract_archive'>('none');
+
+  // Probing state
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+
+  // Batch pattern state
+  const [batchPattern, setBatchPattern] = useState('');
+  const [expandedUrls, setExpandedUrls] = useState<string[]>([]);
+  const [expanding, setExpanding] = useState(false);
+
+  // Submitting
+  const [submitting, setSubmitting] = useState(false);
+
+  // Auto-fill from clipboard on open
+  useEffect(() => {
+    if (!addDialogOpen) return;
+
+    setDestinationDir(settings.default_download_dir);
+    setConnections(settings.default_connections || 8);
+
+    const tryReadClipboard = async () => {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text && (text.startsWith('http://') || text.startsWith('https://') || text.startsWith('magnet:'))) {
+          setUrl(text.trim());
+          handleProbe(text.trim());
+        }
+      } catch {
+        // Clipboard read permission might be denied
+      }
+    };
+
+    tryReadClipboard();
+  }, [addDialogOpen, settings.default_download_dir, settings.default_connections]);
+
+  const handleProbe = async (targetUrl?: string) => {
+    const probeTarget = targetUrl || url;
+    if (!probeTarget.trim()) return;
+
+    setProbing(true);
+    setProbeError(null);
+
+    try {
+      const res = await coreClient.dispatch('probe_url', {
+        url: probeTarget.trim(),
+        headers: {},
+      });
+      setProbeResult(res);
+      setFileName(res.file_name);
+      if (res.suggested_category_id) {
+        setCategoryId(res.suggested_category_id);
+      }
+    } catch (err) {
+      setProbeError('Failed to inspect remote URL. Server may be unreachable.');
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handlePickDirectory = async () => {
+    const dir = await coreClient.pickDirectory();
+    if (dir) {
+      setDestinationDir(dir);
+    }
+  };
+
+  const handleExpandPattern = async () => {
+    if (!batchPattern.trim()) return;
+    setExpanding(true);
+    try {
+      const res = await coreClient.dispatch('expand_batch_pattern', {
+        pattern: batchPattern.trim(),
+      });
+      setExpandedUrls(res);
+    } catch {
+      setExpandedUrls([batchPattern]);
+    } finally {
+      setExpanding(false);
+    }
+  };
+
+  const handleSubmitSingle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!url.trim()) return;
+
+    setSubmitting(true);
+    try {
+      const postAction: PostDownloadAction =
+        postActionType === 'open_file'
+          ? { type: 'open_file' }
+          : postActionType === 'open_folder'
+          ? { type: 'open_folder' }
+          : postActionType === 'extract_archive'
+          ? { type: 'extract_archive' }
+          : { type: 'none' };
+
+      const req: AddDownloadRequest = {
+        url: url.trim(),
+        file_name: fileName.trim() || undefined,
+        dir: destinationDir || undefined,
+        category_id: categoryId || undefined,
+        queue_id: queueId || undefined,
+        max_connections: connections,
+        start_mode: startMode,
+        checksum_algo: expectedChecksum.trim() ? checksumAlgo : undefined,
+        expected_checksum: expectedChecksum.trim() || undefined,
+        post_action: postAction,
+        known_size: probeResult?.size ?? undefined,
+      };
+
+      await coreClient.dispatch('add_download', req);
+      handleClose();
+    } catch (err) {
+      console.error('[AddDownloadDialog] Submission error:', err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (expandedUrls.length === 0) return;
+
+    setSubmitting(true);
+    try {
+      const requests: AddDownloadRequest[] = expandedUrls.map((u) => ({
+        url: u,
+        dir: destinationDir || undefined,
+        category_id: categoryId || undefined,
+        max_connections: connections,
+        start_mode: startMode,
+      }));
+
+      await coreClient.dispatch('add_batch', { requests });
+      handleClose();
+    } catch (err) {
+      console.error('[AddDownloadDialog] Batch error:', err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleClose = () => {
+    setAddDialogOpen(false);
+    setUrl('');
+    setFileName('');
+    setProbeResult(null);
+    setProbeError(null);
+    setBatchPattern('');
+    setExpandedUrls([]);
+    setExpectedChecksum('');
+  };
+
+  if (!addDialogOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-base/60 backdrop-blur-sm animate-in fade-in duration-150">
+      <div className="glass-panel w-full max-w-xl rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+        {/* Dialog Header */}
+        <div className="h-12 border-b border-border bg-surface px-4 flex items-center justify-between select-none">
+          <div className="flex items-center gap-2">
+            <div className="p-1 rounded-control bg-accent-primary/10 text-accent-primary">
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <h2 className="text-sm font-semibold text-content-primary">
+              Add New Download
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* Tab switch */}
+            <div className="flex items-center bg-surface-active rounded-control p-0.5 border border-border text-xs">
+              <button
+                type="button"
+                onClick={() => setTab('single')}
+                className={`px-2.5 py-1 rounded-control font-medium transition-colors ${
+                  tab === 'single' ? 'bg-surface text-accent-primary shadow-sm' : 'text-content-muted hover:text-content-primary'
+                }`}
+              >
+                <div className="flex items-center gap-1.5">
+                  <LinkIcon className="w-3.5 h-3.5" />
+                  <span>Single URL</span>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('batch')}
+                className={`px-2.5 py-1 rounded-control font-medium transition-colors ${
+                  tab === 'batch' ? 'bg-surface text-accent-primary shadow-sm' : 'text-content-muted hover:text-content-primary'
+                }`}
+              >
+                <div className="flex items-center gap-1.5">
+                  <ListPlus className="w-3.5 h-3.5" />
+                  <span>Batch Pattern</span>
+                </div>
+              </button>
+            </div>
+
+            <button
+              onClick={handleClose}
+              className="text-content-muted hover:text-content-primary p-1 rounded-control transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Tab 1: Single URL */}
+        {tab === 'single' ? (
+          <form onSubmit={handleSubmitSingle} className="p-5 flex flex-col gap-4 overflow-y-auto max-h-[80vh]">
+            {/* URL Input */}
+            <div>
+              <label className="block text-xs font-medium text-content-secondary mb-1">
+                Download URL / Magnet Link
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://example.com/file.iso or magnet:?xt=urn:btih:..."
+                  className="flex-1 glass-input text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleProbe()}
+                  disabled={probing || !url.trim()}
+                  className="glass-btn h-9 px-3 text-xs text-content-primary font-medium shrink-0 disabled:opacity-50"
+                  title="Query remote server headers and size"
+                >
+                  <Search className="w-3.5 h-3.5 mr-1" />
+                  <span>{probing ? 'Inspecting...' : 'Inspect'}</span>
+                </button>
+              </div>
+              {probeError && (
+                <div className="text-[11px] text-status-error flex items-center gap-1 mt-1">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{probeError}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Probe info banner */}
+            {probeResult && (
+              <div className="glass-card p-3 bg-surface/70 border border-accent-primary/20 text-xs flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-content-primary">{probeResult.file_name}</span>
+                  <span className="font-mono text-accent-secondary font-medium">
+                    {formatBytes(probeResult.size)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 text-[11px] text-content-muted">
+                  <span className="flex items-center gap-1 text-status-success">
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>{probeResult.accept_ranges ? 'Accelerated Segmentation' : 'Single Stream'}</span>
+                  </span>
+                  <span>|</span>
+                  <span>{probeResult.content_type || 'octet-stream'}</span>
+                </div>
+              </div>
+            )}
+
+            {/* File Name & Destination */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-content-secondary mb-1">
+                  File Name
+                </label>
+                <input
+                  type="text"
+                  value={fileName}
+                  onChange={(e) => setFileName(e.target.value)}
+                  placeholder="filename.ext"
+                  className="w-full glass-input text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-content-secondary mb-1">
+                  Save To Folder
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={destinationDir}
+                    onChange={(e) => setDestinationDir(e.target.value)}
+                    className="flex-1 glass-input text-xs truncate"
+                  />
+                  <button
+                    type="button"
+                    onClick={handlePickDirectory}
+                    className="glass-btn h-9 w-9 p-0 shrink-0 text-content-secondary hover:text-content-primary"
+                    title="Browse Folder"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Category & Connections */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-content-secondary mb-1">
+                  Category
+                </label>
+                <select
+                  value={categoryId}
+                  onChange={(e) => setCategoryId(e.target.value)}
+                  className="w-full glass-input text-xs bg-surface text-content-primary"
+                >
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id} className="bg-base text-content-primary">
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-content-secondary mb-1">
+                  Queue
+                </label>
+                <select
+                  value={queueId || ''}
+                  onChange={(e) => setQueueId(e.target.value || null)}
+                  className="w-full glass-input text-xs bg-surface text-content-primary"
+                >
+                  <option value="" className="bg-base text-content-primary">None (Immediate)</option>
+                  {queues.map((q) => (
+                    <option key={q.id} value={q.id} className="bg-base text-content-primary">
+                      {q.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-content-secondary mb-1">
+                  Connections: <span className="font-mono text-accent-primary font-bold">{connections}</span>
+                </label>
+                <input
+                  type="range"
+                  min="1"
+                  max="32"
+                  value={connections}
+                  onChange={(e) => setConnections(parseInt(e.target.value, 10))}
+                  className="w-full accent-accent-primary mt-2"
+                />
+              </div>
+            </div>
+
+            {/* Start Mode Options */}
+            <div>
+              <label className="block text-xs font-medium text-content-secondary mb-1.5">
+                Download Action
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStartMode('start_now')}
+                  className={`px-3 py-2 rounded-control text-xs font-medium border text-center transition-all ${
+                    startMode === 'start_now'
+                      ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                      : 'border-border text-content-muted hover:text-content-primary hover:bg-surface-hover'
+                  }`}
+                >
+                  Start Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStartMode('add_to_queue')}
+                  className={`px-3 py-2 rounded-control text-xs font-medium border text-center transition-all ${
+                    startMode === 'add_to_queue'
+                      ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                      : 'border-border text-content-muted hover:text-content-primary hover:bg-surface-hover'
+                  }`}
+                >
+                  Add to Queue
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStartMode('save_for_later')}
+                  className={`px-3 py-2 rounded-control text-xs font-medium border text-center transition-all ${
+                    startMode === 'save_for_later'
+                      ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                      : 'border-border text-content-muted hover:text-content-primary hover:bg-surface-hover'
+                  }`}
+                >
+                  Save (Paused)
+                </button>
+              </div>
+            </div>
+
+            {/* Checksum & Post Action */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-border">
+              <div>
+                <label className="block text-xs font-medium text-content-secondary mb-1">
+                  Expected Checksum (Optional)
+                </label>
+                <div className="flex gap-1.5">
+                  <select
+                    value={checksumAlgo}
+                    onChange={(e) => setChecksumAlgo(e.target.value as ChecksumAlgo)}
+                    className="glass-input text-xs w-24 bg-surface text-content-primary"
+                  >
+                    <option value="sha256" className="bg-base text-content-primary">SHA-256</option>
+                    <option value="sha1" className="bg-base text-content-primary">SHA-1</option>
+                    <option value="md5" className="bg-base text-content-primary">MD5</option>
+                    <option value="sha512" className="bg-base text-content-primary">SHA-512</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={expectedChecksum}
+                    onChange={(e) => setExpectedChecksum(e.target.value)}
+                    placeholder="Paste hash to auto-verify"
+                    className="flex-1 glass-input text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-content-secondary mb-1">
+                  On Completion
+                </label>
+                <select
+                  value={postActionType}
+                  onChange={(e) => setPostActionType(e.target.value as typeof postActionType)}
+                  className="w-full glass-input text-xs bg-surface text-content-primary"
+                >
+                  <option value="none" className="bg-base text-content-primary">Notify only</option>
+                  <option value="open_file" className="bg-base text-content-primary">Open downloaded file</option>
+                  <option value="open_folder" className="bg-base text-content-primary">Open destination folder</option>
+                  <option value="extract_archive" className="bg-base text-content-primary">Auto-extract archive</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Submit & Cancel Buttons */}
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-border mt-1">
+              <button
+                type="button"
+                onClick={handleClose}
+                className="glass-btn h-9 px-4 text-xs font-medium text-content-secondary hover:text-content-primary"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting || !url.trim()}
+                className="gradient-btn h-9 px-5 text-xs font-semibold rounded-control disabled:opacity-50"
+              >
+                <span>{submitting ? 'Adding...' : 'Download Now'}</span>
+              </button>
+            </div>
+          </form>
+        ) : (
+          /* Tab 2: Batch Pattern */
+          <form onSubmit={handleSubmitBatch} className="p-5 flex flex-col gap-4">
+            <div>
+              <label className="block text-xs font-medium text-content-secondary mb-1">
+                Batch Pattern Expression
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  value={batchPattern}
+                  onChange={(e) => setBatchPattern(e.target.value)}
+                  placeholder="https://example.com/gallery/img[001-050].jpg"
+                  className="flex-1 glass-input text-xs font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleExpandPattern}
+                  disabled={expanding || !batchPattern.trim()}
+                  className="glass-btn h-9 px-3 text-xs text-content-primary font-medium shrink-0 disabled:opacity-50"
+                >
+                  <Layers className="w-3.5 h-3.5 mr-1" />
+                  <span>{expanding ? 'Expanding...' : 'Expand'}</span>
+                </button>
+              </div>
+              <p className="text-[11px] text-content-muted mt-1">
+                Supports numeric ranges e.g. <code className="text-accent-secondary">[01-20]</code> and letter ranges e.g. <code className="text-accent-secondary">[a-z]</code>
+              </p>
+            </div>
+
+            {expandedUrls.length > 0 && (
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="font-medium text-content-primary">
+                    Generated URLs ({expandedUrls.length} items)
+                  </span>
+                </div>
+                <div className="glass-panel rounded-control p-2 max-h-48 overflow-y-auto text-xs font-mono text-content-muted space-y-1">
+                  {expandedUrls.map((u, i) => (
+                    <div key={i} className="truncate hover:text-content-primary">
+                      {i + 1}. {u}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-border">
+              <button
+                type="button"
+                onClick={handleClose}
+                className="glass-btn h-9 px-4 text-xs font-medium text-content-secondary hover:text-content-primary"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting || expandedUrls.length === 0}
+                className="gradient-btn h-9 px-5 text-xs font-semibold rounded-control disabled:opacity-50"
+              >
+                <span>{submitting ? 'Adding...' : `Download ${expandedUrls.length} Files`}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+};

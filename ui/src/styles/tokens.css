@@ -1,0 +1,78 @@
+/* Fluxa Design Tokens — Direct from Blueprint §7.2 */
+
+:root,
+:root[data-theme="dark"] {
+  /* Dark Theme Tokens */
+  --bg-base: #0B0D14;
+  --glass-surface: rgba(24, 28, 42, 0.55);
+  --glass-surface-hover: rgba(35, 41, 62, 0.65);
+  --glass-surface-active: rgba(45, 53, 80, 0.75);
+  --glass-surface-elevated: rgba(30, 36, 56, 0.70);
+
+  --glass-border: rgba(255, 255, 255, 0.10);
+  --glass-border-hover: rgba(255, 255, 255, 0.18);
+  --glass-border-focus: rgba(124, 92, 255, 0.50);
+
+  --text-primary: #EEF1FA;
+  --text-secondary: #9AA3B8;
+  --text-muted: #64748B;
+
+  --accent-primary: #7C5CFF;
+  --accent-hover: #6A4BFF;
+  --accent-secondary: #22D3EE;
+
+  --success: #34D399;
+  --warning: #FBBF24;
+  --error: #F87171;
+
+  --status-downloading: #7C5CFF;
+  --status-completed: #34D399;
+  --status-paused: #FBBF24;
+  --status-failed: #F87171;
+  --status-queued: #9AA3B8;
+
+  --gradient-accent: linear-gradient(135deg, #7C5CFF 0%, #22D3EE 100%);
+  --gradient-accent-hover: linear-gradient(135deg, #8B6EFE 0%, #38BDF8 100%);
+  --gradient-progress: linear-gradient(90deg, #7C5CFF 0%, #22D3EE 100%);
+  --gradient-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.0) 100%);
+
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  /* Light Theme Tokens */
+  --bg-base: #F4F6FB;
+  --glass-surface: rgba(255, 255, 255, 0.65);
+  --glass-surface-hover: rgba(255, 255, 255, 0.85);
+  --glass-surface-active: rgba(240, 243, 250, 0.95);
+  --glass-surface-elevated: rgba(255, 255, 255, 0.80);
+
+  --glass-border: rgba(15, 23, 42, 0.08);
+  --glass-border-hover: rgba(15, 23, 42, 0.16);
+  --glass-border-focus: rgba(106, 75, 255, 0.50);
+
+  --text-primary: #0F172A;
+  --text-secondary: #526077;
+  --text-muted: #94A3B8;
+
+  --accent-primary: #6A4BFF;
+  --accent-hover: #5835EB;
+  --accent-secondary: #0EA5C6;
+
+  --success: #10B981;
+  --warning: #D97706;
+  --error: #DC2626;
+
+  --status-downloading: #6A4BFF;
+  --status-completed: #10B981;
+  --status-paused: #D97706;
+  --status-failed: #DC2626;
+  --status-queued: #526077;
+
+  --gradient-accent: linear-gradient(135deg, #6A4BFF 0%, #0EA5C6 100%);
+  --gradient-accent-hover: linear-gradient(135deg, #7B5EFF 0%, #0284C7 100%);
+  --gradient-progress: linear-gradient(90deg, #6A4BFF 0%, #0EA5C6 100%);
+  --gradient-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.2) 100%);
+
+  color-scheme: light;
+}

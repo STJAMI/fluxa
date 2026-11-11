@@ -1,0 +1,173 @@
+import React, { useRef } from 'react';
+import {
+  Plus,
+  Play,
+  Pause,
+  Search,
+  X,
+  Gauge,
+  Sun,
+  Moon,
+  Rows,
+  Settings as SettingsIcon,
+  ArrowDown,
+} from 'lucide-react';
+import { useFluxaStore } from '../../store/useFluxaStore';
+import { formatSpeed } from '../../lib/formatters';
+
+export const TopBar: React.FC = () => {
+  const {
+    globalSpeedBps,
+    activeCount,
+    settings,
+    searchQuery,
+    setSearchQuery,
+    setAddDialogOpen,
+    setSettingsOpen,
+    pauseAll,
+    resumeAll,
+    toggleSpeedLimiter,
+    theme,
+    setTheme,
+    compactDensity,
+    setCompactDensity,
+  } = useFluxaStore();
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const toggleTheme = () => {
+    setTheme(theme === 'dark' ? 'light' : 'dark');
+  };
+
+  return (
+    <header className="h-14 border-b border-border bg-surface backdrop-blur-glass flex items-center justify-between px-4 select-none shrink-0 z-20">
+      {/* Left: Quick Actions */}
+      <div className="flex items-center gap-2">
+        <button
+          onClick={() => setAddDialogOpen(true)}
+          className="gradient-btn h-9 px-4 text-xs font-semibold rounded-control flex items-center gap-1.5"
+          title="Add new download URL (Ctrl+N)"
+        >
+          <Plus className="w-4 h-4 stroke-[2.5]" />
+          <span>Add URL</span>
+        </button>
+
+        <div className="h-5 w-px bg-border mx-1" />
+
+        <button
+          onClick={() => resumeAll()}
+          className="glass-btn h-9 w-9 p-0 rounded-control text-content-secondary hover:text-content-primary hover:bg-surface-hover"
+          title="Resume all downloads"
+        >
+          <Play className="w-4 h-4 fill-current opacity-80" />
+        </button>
+
+        <button
+          onClick={() => pauseAll()}
+          className="glass-btn h-9 w-9 p-0 rounded-control text-content-secondary hover:text-content-primary hover:bg-surface-hover"
+          title="Pause all downloads"
+        >
+          <Pause className="w-4 h-4 fill-current opacity-80" />
+        </button>
+      </div>
+
+      {/* Center: Search Bar */}
+      <div className="flex-1 max-w-md mx-4">
+        <div className="relative flex items-center">
+          <Search className="w-4 h-4 absolute left-3 text-content-muted pointer-events-none" />
+          <input
+            ref={searchInputRef}
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search downloads by name, tag, site... (Ctrl+F)"
+            className="w-full h-9 pl-9 pr-8 text-xs glass-input bg-surface border-border text-content-primary placeholder:text-content-muted rounded-control focus:border-accent-primary"
+          />
+          {searchQuery && (
+            <button
+              onClick={() => {
+                setSearchQuery('');
+                searchInputRef.current?.focus();
+              }}
+              className="absolute right-2.5 text-content-muted hover:text-content-primary"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Right: Global Speed, Limiter, Controls */}
+      <div className="flex items-center gap-2.5">
+        {/* Global speed readout */}
+        <div
+          className={`flex items-center gap-2 px-3 py-1 rounded-control border border-border bg-surface ${
+            activeCount > 0 ? 'text-accent-primary' : 'text-content-muted'
+          }`}
+          title={`${activeCount} active downloads`}
+        >
+          <ArrowDown
+            className={`w-3.5 h-3.5 ${activeCount > 0 ? 'animate-bounce text-accent-secondary' : 'opacity-50'}`}
+          />
+          <div className="flex flex-col items-start leading-none">
+            <span className="text-[10px] text-content-muted font-sans uppercase tracking-wider">Speed</span>
+            <span className="font-mono text-xs font-semibold tabular-nums text-content-primary">
+              {formatSpeed(globalSpeedBps)}
+            </span>
+          </div>
+        </div>
+
+        {/* Speed limiter toggle */}
+        <button
+          onClick={() => toggleSpeedLimiter()}
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-control border transition-all ${
+            settings.speed_limiter_enabled
+              ? 'border-status-warning bg-status-warning/10 text-status-warning'
+              : 'border-border text-content-secondary hover:text-content-primary hover:bg-surface-hover'
+          }`}
+          title={
+            settings.speed_limiter_enabled
+              ? `Speed Limiter Active (${formatSpeed(settings.global_speed_limit_bps)})`
+              : 'Speed Limiter Disabled (Click to enable)'
+          }
+        >
+          <Gauge className="w-3.5 h-3.5" />
+          <span className="text-[11px] font-medium hidden sm:inline">
+            {settings.speed_limiter_enabled ? 'Limited' : 'Unlimited'}
+          </span>
+        </button>
+
+        <div className="h-5 w-px bg-border mx-0.5" />
+
+        {/* Density toggle */}
+        <button
+          onClick={() => setCompactDensity(!compactDensity)}
+          className={`glass-btn h-9 w-9 p-0 rounded-control ${
+            compactDensity ? 'text-accent-primary border-accent-primary/40 bg-accent-primary/10' : 'text-content-secondary'
+          }`}
+          title={compactDensity ? 'Switch to comfortable view' : 'Switch to compact view (IDM density)'}
+        >
+          <Rows className="w-4 h-4" />
+        </button>
+
+        {/* Theme toggle */}
+        <button
+          onClick={toggleTheme}
+          className="glass-btn h-9 w-9 p-0 rounded-control text-content-secondary hover:text-content-primary"
+          title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+        >
+          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+        </button>
+
+        {/* Settings button */}
+        <button
+          onClick={() => setSettingsOpen(true)}
+          className="glass-btn h-9 w-9 p-0 rounded-control text-content-secondary hover:text-content-primary"
+          title="Settings (Ctrl+,)"
+        >
+          <SettingsIcon className="w-4 h-4" />
+        </button>
+      </div>
+    </header>
+  );
+};
