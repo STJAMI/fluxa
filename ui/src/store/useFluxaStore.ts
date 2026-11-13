@@ -240,6 +240,12 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         for (const diff of payload.diffs) {
           const current = updatedDownloads[diff.id];
           if (current) {
+            // Guard: if the item was paused, completed, or failed by an explicit action,
+            // an in-flight progress batch created before the transition must not clobber it.
+            if (current.status !== 'downloading' && diff.status === 'downloading') {
+              continue;
+            }
+
             if (diff.status !== current.status) {
               statusChanged = true;
             }
@@ -291,6 +297,12 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
           case 'download_upserted': {
             const item = event.payload as DownloadItem;
+            if (pendingDiffs) {
+              pendingDiffs = {
+                ...pendingDiffs,
+                diffs: pendingDiffs.diffs.filter((d) => d.id !== item.id),
+              };
+            }
             const updatedDownloads = { ...state.downloads, [item.id]: item };
             const updatedIds = state.downloadIds.includes(item.id)
               ? state.downloadIds
@@ -306,6 +318,12 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
           case 'download_removed': {
             const { id } = event.payload as { id: DownloadId };
+            if (pendingDiffs) {
+              pendingDiffs = {
+                ...pendingDiffs,
+                diffs: pendingDiffs.diffs.filter((d) => d.id !== id),
+              };
+            }
             const updatedDownloads = { ...state.downloads };
             delete updatedDownloads[id];
             const updatedIds = state.downloadIds.filter((itemId) => itemId !== id);
