@@ -16,13 +16,11 @@ import { ProbeResult, AddDownloadRequest, StartMode, ChecksumAlgo, PostDownloadA
 import { formatBytes } from '../../lib/formatters';
 
 export const AddDownloadDialog: React.FC = () => {
-  const {
-    addDialogOpen,
-    setAddDialogOpen,
-    categories,
-    queues,
-    settings,
-  } = useFluxaStore();
+  const addDialogOpen = useFluxaStore((s) => s.addDialogOpen);
+  const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
+  const categories = useFluxaStore((s) => s.categories);
+  const queues = useFluxaStore((s) => s.queues);
+  const settings = useFluxaStore((s) => s.settings);
 
   const [tab, setTab] = useState<'single' | 'batch'>('single');
 

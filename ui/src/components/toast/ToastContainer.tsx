@@ -5,7 +5,8 @@ import { formatBytes } from '../../lib/formatters';
 import { coreClient } from '../../lib/coreClient';
 
 export const ToastContainer: React.FC = () => {
-  const { toasts, dismissToast } = useFluxaStore();
+  const toasts = useFluxaStore((s) => s.toasts);
+  const dismissToast = useFluxaStore((s) => s.dismissToast);
 
   if (toasts.length === 0) return null;
 

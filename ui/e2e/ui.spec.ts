@@ -152,6 +152,8 @@ test.describe('Fluxa Desktop UI', () => {
   });
 
   test('scrolls 1,000 virtualized downloads with p95 frame time <= 20ms', async ({ page }) => {
+    await page.waitForFunction(() => (window as any).__fluxaStore?.getState()?.initialized === true);
+
     // Populate store with 1,000 items (20 active downloading at 5 Hz)
     await page.evaluate(() => {
       const store = (window as any).__fluxaStore;
@@ -195,60 +197,87 @@ test.describe('Fluxa Desktop UI', () => {
         downloads,
         downloadIds,
         activeCount: 20,
+        sidebarCounts: {
+          all: 1000,
+          downloading: 20,
+          queued: 0,
+          completed: 980,
+          failed: 0,
+          categoryCounts: { 'cat-compressed': 1000 },
+        },
       });
     });
 
-    // Wait for virtual list to mount items
+    // Wait for virtual list to mount items and layout to settle
     await expect(page.locator('[data-testid="download-row-dl-perf-0"]')).toBeVisible();
+    await page.waitForTimeout(600);
 
-    // Continuously scroll virtual container for 3 seconds while measuring frame delta
-    const metrics = await page.evaluate(async () => {
-      const container = document.querySelector('.overflow-y-auto') as HTMLElement;
+    // Drive scrolling from inside the rAF loop so the frame budget includes
+    // the actual scroll→virtualizer→React→paint work.
+    const metrics = await page.evaluate(() => new Promise<{
+      avgMs: number; p95Ms: number; fps: number; samples: number; droppedFrames: number;
+    }>((resolve) => {
+      const container = (document.querySelector('[data-testid="virtual-download-list"]') ||
+        document.querySelector('main .overflow-y-auto')) as HTMLElement;
       if (!container) throw new Error('Virtualized scroll container not found');
 
-      const frameDeltas: number[] = [];
-      let lastTime = performance.now();
-      let running = true;
+      let scrollEventCount = 0;
+      container.addEventListener('scroll', () => {
+        scrollEventCount++;
+      });
 
-      const recordFrame = (now: number) => {
+      const frameDeltas: number[] = [];
+      const durationMs = 3000;
+      const maxScroll = Math.max(1000, container.scrollHeight - container.clientHeight);
+      let pos = 0;
+      let lastTime = 0;
+      let startTime = 0;
+      let maxJsTime = 0;
+      let totalJsTime = 0;
+      let jsSamples = 0;
+
+      const frame = (now: number) => {
+        if (lastTime === 0) {
+          lastTime = now;
+          startTime = now;
+          requestAnimationFrame(frame);
+          return;
+        }
+
         const delta = now - lastTime;
         lastTime = now;
         frameDeltas.push(delta);
-        if (running) {
-          requestAnimationFrame(recordFrame);
+
+        const jsStart = performance.now();
+        if (now - startTime < durationMs) {
+          pos = (pos + 80) % maxScroll;
+          container.scrollTop = pos;
+          const jsElapsed = performance.now() - jsStart;
+          if (jsElapsed > maxJsTime) maxJsTime = jsElapsed;
+          totalJsTime += jsElapsed;
+          jsSamples++;
+          requestAnimationFrame(frame);
+        } else {
+          // Discard warmup frames
+          const samples = frameDeltas.slice(5).sort((a, b) => a - b);
+          const sum = samples.reduce((acc, t) => acc + t, 0);
+          const avg = samples.length > 0 ? sum / samples.length : 16.6;
+          const p95 = samples.length > 0 ? samples[Math.floor(samples.length * 0.95)] : 16.6;
+          const droppedFrames = samples.filter((t) => t > 20).length;
+          const fps = avg > 0 ? 1000 / avg : 60;
+
+          resolve({
+            avgMs: Number(avg.toFixed(2)),
+            p95Ms: Number(p95.toFixed(2)),
+            fps: Number(fps.toFixed(1)),
+            samples: samples.length,
+            droppedFrames,
+          });
         }
       };
-      requestAnimationFrame(recordFrame);
 
-      const startTime = performance.now();
-      const durationMs = 3000;
-      let pos = 0;
-      const maxScroll = Math.max(1000, container.scrollHeight - container.clientHeight);
-
-      while (performance.now() - startTime < durationMs) {
-        pos = (pos + 80) % maxScroll;
-        container.scrollTop = pos;
-        await new Promise((resolve) => setTimeout(resolve, 16));
-      }
-
-      running = false;
-
-      // Discard initial warmup frames
-      const samples = frameDeltas.slice(5).sort((a, b) => a - b);
-      const sum = samples.reduce((acc, t) => acc + t, 0);
-      const avg = samples.length > 0 ? sum / samples.length : 16.6;
-      const p95 = samples.length > 0 ? samples[Math.floor(samples.length * 0.95)] : 16.6;
-      const droppedFrames = samples.filter((t) => t > 20).length;
-      const fps = avg > 0 ? 1000 / avg : 60;
-
-      return {
-        avgMs: Number(avg.toFixed(2)),
-        p95Ms: Number(p95.toFixed(2)),
-        fps: Number(fps.toFixed(1)),
-        samples: samples.length,
-        droppedFrames,
-      };
-    });
+      requestAnimationFrame(frame);
+    }));
 
     console.log(
       `[1000-Row Scroll Test] Avg: ${metrics.avgMs} ms | p95: ${metrics.p95Ms} ms | FPS: ${metrics.fps} | Dropped (>20ms): ${metrics.droppedFrames}/${metrics.samples}`
@@ -262,23 +291,31 @@ test.describe('Fluxa Desktop UI', () => {
 
   test('visual regression: captures pixel-perfect screenshots across dark and light themes', async ({ page }) => {
     // 1. Dark theme main window
-    await expect(page).toHaveScreenshot('main-window-dark.png', { maxDiffPixelRatio: 0.05 });
+    await expect(page).toHaveScreenshot('main-window-dark.png', { maxDiffPixelRatio: 0.01 });
+
+    // Element-level screenshots: list row & progress bar + segment lanes (dark)
+    const row = page.locator('[data-testid="download-row-dl-ubuntu-2404"]');
+    await expect(row).toBeVisible();
+    await expect(row).toHaveScreenshot('download-row-dark.png', { maxDiffPixelRatio: 0.01 });
+    const progressSegments = row.locator('[data-testid="download-progress-segments"]');
+    await expect(progressSegments).toHaveScreenshot('progress-segments-dark.png', { maxDiffPixelRatio: 0.01 });
 
     // 2. Dark theme Add dialog
     await page.keyboard.press('Control+n');
     const dialog = page.locator('[data-testid="add-download-dialog"]');
     await expect(dialog).toBeVisible();
-    await expect(page).toHaveScreenshot('add-dialog-dark.png', { maxDiffPixelRatio: 0.05 });
+    await expect(page).toHaveScreenshot('add-dialog-dark.png', { maxDiffPixelRatio: 0.01 });
     await page.keyboard.press('Escape');
     await expect(dialog).not.toBeVisible();
 
     // 3. Dark theme Detail drawer
-    const row = page.locator('[data-testid="download-row-dl-ubuntu-2404"]');
     await row.hover();
     await row.locator('[data-testid="details-button"]').click();
     const drawer = page.locator('[data-testid="detail-drawer"]');
     await expect(drawer).toBeVisible();
-    await expect(page).toHaveScreenshot('detail-drawer-dark.png', { maxDiffPixelRatio: 0.05 });
+    await expect(page).toHaveScreenshot('detail-drawer-dark.png', { maxDiffPixelRatio: 0.01 });
+    // Element-level screenshot: detail drawer
+    await expect(drawer).toHaveScreenshot('detail-drawer-element-dark.png', { maxDiffPixelRatio: 0.01 });
     await page.keyboard.press('Escape');
     await expect(drawer).not.toBeVisible();
 
@@ -288,12 +325,16 @@ test.describe('Fluxa Desktop UI', () => {
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 
     // 4. Light theme main window
-    await expect(page).toHaveScreenshot('main-window-light.png', { maxDiffPixelRatio: 0.05 });
+    await expect(page).toHaveScreenshot('main-window-light.png', { maxDiffPixelRatio: 0.01 });
+
+    // Element-level screenshots: list row & progress bar + segment lanes (light)
+    await expect(row).toHaveScreenshot('download-row-light.png', { maxDiffPixelRatio: 0.01 });
+    await expect(progressSegments).toHaveScreenshot('progress-segments-light.png', { maxDiffPixelRatio: 0.01 });
 
     // 5. Light theme Add dialog
     await page.keyboard.press('Control+n');
     await expect(dialog).toBeVisible();
-    await expect(page).toHaveScreenshot('add-dialog-light.png', { maxDiffPixelRatio: 0.05 });
+    await expect(page).toHaveScreenshot('add-dialog-light.png', { maxDiffPixelRatio: 0.01 });
     await page.keyboard.press('Escape');
     await expect(dialog).not.toBeVisible();
 
@@ -301,7 +342,9 @@ test.describe('Fluxa Desktop UI', () => {
     await row.hover();
     await row.locator('[data-testid="details-button"]').click();
     await expect(drawer).toBeVisible();
-    await expect(page).toHaveScreenshot('detail-drawer-light.png', { maxDiffPixelRatio: 0.05 });
+    await expect(page).toHaveScreenshot('detail-drawer-light.png', { maxDiffPixelRatio: 0.01 });
+    // Element-level screenshot: detail drawer
+    await expect(drawer).toHaveScreenshot('detail-drawer-element-light.png', { maxDiffPixelRatio: 0.01 });
     await page.keyboard.press('Escape');
     await expect(drawer).not.toBeVisible();
   });

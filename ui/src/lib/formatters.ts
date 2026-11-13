@@ -1,16 +1,14 @@
 export function formatBytes(bytes?: number | null, decimals = 1): string {
-  if (bytes === undefined || bytes === null || isNaN(bytes) || bytes < 0) {
+  if (bytes === undefined || bytes === null || isNaN(bytes) || bytes <= 0) {
     return '0 B';
   }
-  if (bytes === 0) return '0 B';
-
-  const k = 1024;
   const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-
-  if (i >= sizes.length) return `${(bytes / Math.pow(k, sizes.length - 1)).toFixed(dm)} ${sizes[sizes.length - 1]}`;
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${parseFloat((bytes / 1024).toFixed(dm))} KB`;
+  if (bytes < 1073741824) return `${parseFloat((bytes / 1048576).toFixed(dm))} MB`;
+  if (bytes < 1099511627776) return `${parseFloat((bytes / 1073741824).toFixed(dm))} GB`;
+  if (bytes < 1125899906842624) return `${parseFloat((bytes / 1099511627776).toFixed(dm))} TB`;
+  return `${parseFloat((bytes / 1125899906842624).toFixed(dm))} PB`;
 }
 
 export function formatSpeed(bps?: number | null): string {

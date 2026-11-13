@@ -18,7 +18,11 @@ import { AppSettings, ConflictPolicy, ThemeMode } from '../../lib/types.gen';
 import { APP_NAME, APP_VERSION } from '../../lib/brand.gen';
 
 export const SettingsModal: React.FC = () => {
-  const { settings, settingsOpen, setSettingsOpen, setTheme, setCompactDensity } = useFluxaStore();
+  const settings = useFluxaStore((s) => s.settings);
+  const settingsOpen = useFluxaStore((s) => s.settingsOpen);
+  const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
+  const setTheme = useFluxaStore((s) => s.setTheme);
+  const setCompactDensity = useFluxaStore((s) => s.setCompactDensity);
 
   const [activeSection, setActiveSection] = useState<'general' | 'connection' | 'appearance' | 'notifications' | 'advanced' | 'about'>('general');
   const [searchQuery, setSearchQuery] = useState('');

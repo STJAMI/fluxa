@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import {
   Inbox,
   ArrowDownCircle,
@@ -17,32 +17,24 @@ import {
   ListOrdered,
   Calendar,
 } from 'lucide-react';
-import { useFluxaStore, FilterKind } from '../../store/useFluxaStore';
+import { useFluxaStore, FilterKind, DEFAULT_SIDEBAR_COUNTS } from '../../store/useFluxaStore';
 import { APP_NAME } from '../../lib/brand.gen';
 
-export const Sidebar: React.FC = () => {
-  const {
-    downloads,
-    categories,
-    queues,
-    activeFilter,
-    setActiveFilter,
-    sidebarCollapsed,
-    toggleSidebar,
-    activeCount,
-  } = useFluxaStore();
+export const Sidebar: React.FC = React.memo(() => {
+  const categories = useFluxaStore((s) => s.categories);
+  const queues = useFluxaStore((s) => s.queues);
+  const activeFilter = useFluxaStore((s) => s.activeFilter);
+  const setActiveFilter = useFluxaStore((s) => s.setActiveFilter);
+  const sidebarCollapsed = useFluxaStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useFluxaStore((s) => s.toggleSidebar);
+  const activeCount = useFluxaStore((s) => s.activeCount);
+  const sidebarCounts = useFluxaStore((s) => s.sidebarCounts);
 
-  const allItems = Object.values(downloads);
-  const counts = {
-    all: allItems.length,
-    downloading: allItems.filter((d) => d.status === 'downloading').length,
-    queued: allItems.filter((d) => d.status === 'queued').length,
-    completed: allItems.filter((d) => d.status === 'completed').length,
-    failed: allItems.filter((d) => d.status === 'failed' || d.status === 'needs_decision' || d.status === 'link_expired').length,
-  };
-
-  const getCategoryCount = (catId: string) =>
-    allItems.filter((d) => d.category_id === catId).length;
+  const counts = sidebarCounts || DEFAULT_SIDEBAR_COUNTS;
+  const getCategoryCount = useCallback(
+    (catId: string) => counts.categoryCounts?.[catId] || 0,
+    [counts]
+  );
 
   const isFilterActive = (filter: FilterKind) => {
     if (filter.type !== activeFilter.type) return false;
@@ -135,7 +127,7 @@ export const Sidebar: React.FC = () => {
             title="Downloading"
           >
             <div className="flex items-center gap-2.5 truncate">
-              <ArrowDownCircle className={`w-4 h-4 shrink-0 ${activeCount > 0 ? 'text-accent-secondary animate-pulse' : ''}`} />
+              <ArrowDownCircle className={`w-4 h-4 shrink-0 ${activeCount > 0 ? 'text-accent-secondary' : ''}`} />
               {!sidebarCollapsed && <span>Downloading</span>}
             </div>
             {!sidebarCollapsed && (
@@ -293,4 +285,4 @@ export const Sidebar: React.FC = () => {
       )}
     </aside>
   );
-};
+});

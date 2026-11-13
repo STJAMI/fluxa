@@ -59,13 +59,13 @@
 
 /* Ambient glass depth & animations */
 @keyframes blobDrift {
-  0%, 100% { transform: translate(0, 0) scale(1); }
-  50% { transform: translate(25px, 20px) scale(1.08); }
+  0%, 100% { transform: translate(0, 0); }
+  50% { transform: translate(25px, 20px); }
 }
 
 @keyframes blobDriftReverse {
-  0%, 100% { transform: translate(0, 0) scale(1); }
-  50% { transform: translate(-20px, -25px) scale(0.92); }
+  0%, 100% { transform: translate(0, 0); }
+  50% { transform: translate(-20px, -25px); }
 }
 
 @keyframes shimmer {
@@ -74,15 +74,16 @@
 }
 
 .animate-blob-drift {
-  animation: blobDrift 16s ease-in-out infinite;
+  animation: none;
 }
 
 .animate-blob-drift-reverse {
-  animation: blobDriftReverse 20s ease-in-out infinite;
+  animation: none;
 }
 
 .animate-shimmer {
   animation: shimmer 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  will-change: transform;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -144,6 +145,21 @@
     border: 1px solid var(--glass-border);
     color: var(--text-primary);
     transition: all 150ms ease-out;
+  }
+
+  .glass-btn-sm {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    background: var(--glass-surface);
+    border: 1px solid var(--glass-border);
+    color: var(--text-primary);
+  }
+
+  .glass-btn-sm:hover {
+    background: var(--glass-surface-hover);
+    border-color: var(--glass-border-hover);
   }
 
   .glass-btn:hover {

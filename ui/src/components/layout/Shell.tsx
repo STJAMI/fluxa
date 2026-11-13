@@ -9,18 +9,16 @@ interface ShellProps {
   children: React.ReactNode;
 }
 
-export const Shell: React.FC<ShellProps> = ({ children }) => {
-  const {
-    init,
-    initialized,
-    selectAll,
-    clearSelection,
-    closeDrawer,
-    setAddDialogOpen,
-    setSettingsOpen,
-    selectedIds,
-    deleteDownload,
-  } = useFluxaStore();
+export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
+  const init = useFluxaStore((s) => s.init);
+  const initialized = useFluxaStore((s) => s.initialized);
+  const selectAll = useFluxaStore((s) => s.selectAll);
+  const clearSelection = useFluxaStore((s) => s.clearSelection);
+  const closeDrawer = useFluxaStore((s) => s.closeDrawer);
+  const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
+  const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
+  const selectedIds = useFluxaStore((s) => s.selectedIds);
+  const deleteDownload = useFluxaStore((s) => s.deleteDownload);
 
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
@@ -118,7 +116,7 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
       {/* Main Content Area */}
       <div className="flex-1 flex overflow-hidden relative z-10">
         <Sidebar />
-        <main className="flex-1 flex flex-col overflow-hidden relative bg-surface backdrop-blur-glass">
+        <main className="flex-1 flex flex-col overflow-hidden relative bg-surface isolate">
           {/* Visually hidden H1 inside main landmark for accessibility */}
           <h1 className="sr-only">Fluxa Download Manager</h1>
           {children}
@@ -140,4 +138,4 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
       )}
     </div>
   );
-};
+});

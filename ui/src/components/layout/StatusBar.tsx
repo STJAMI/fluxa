@@ -3,9 +3,23 @@ import { FolderOpen, ShieldCheck, Globe } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
 
-export const StatusBar: React.FC = () => {
-  const { downloads, selectedIds, settings, activeCount } = useFluxaStore();
-  const totalCount = Object.keys(downloads).length;
+const ActiveCountIndicator = React.memo(() => {
+  const activeCount = useFluxaStore((s) => s.activeCount);
+  const totalCount = useFluxaStore((s) => s.downloadIds.length);
+  return (
+    <div className="flex items-center gap-1.5 whitespace-nowrap">
+      <span className={`w-1.5 h-1.5 rounded-full ${activeCount > 0 ? 'bg-status-success' : 'bg-content-muted'}`} />
+      <span className="text-content-secondary font-medium">
+        {activeCount} active
+      </span>
+      <span className="text-content-muted">/ {totalCount} total</span>
+    </div>
+  );
+});
+
+export const StatusBar: React.FC = React.memo(() => {
+  const selectedIds = useFluxaStore((s) => s.selectedIds);
+  const settings = useFluxaStore((s) => s.settings);
 
   const handleOpenDefaultDir = async () => {
     if (settings.default_download_dir) {
@@ -27,13 +41,7 @@ export const StatusBar: React.FC = () => {
     <footer className="h-7 border-t border-border bg-surface/90 backdrop-blur-glass flex items-center justify-between px-3 text-[11px] text-content-muted select-none shrink-0 z-10">
       {/* Left: Counts and Selection status */}
       <div className="flex items-center gap-3">
-        <div className="flex items-center gap-1.5 whitespace-nowrap">
-          <span className={`w-1.5 h-1.5 rounded-full ${activeCount > 0 ? 'bg-status-success animate-pulse' : 'bg-content-muted'}`} />
-          <span className="text-content-secondary font-medium">
-            {activeCount} active
-          </span>
-          <span className="text-content-muted">/ {totalCount} total</span>
-        </div>
+        <ActiveCountIndicator />
 
         {selectedIds.length > 0 && (
           <>
@@ -70,4 +78,4 @@ export const StatusBar: React.FC = () => {
       </div>
     </footer>
   );
-};
+});

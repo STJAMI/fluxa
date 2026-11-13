@@ -30,10 +30,59 @@ export interface ToastItem {
   createdAt: number;
 }
 
+export interface SidebarCounts {
+  all: number;
+  downloading: number;
+  queued: number;
+  completed: number;
+  failed: number;
+  categoryCounts: Record<string, number>;
+}
+
+export const DEFAULT_SIDEBAR_COUNTS: SidebarCounts = {
+  all: 0,
+  downloading: 0,
+  queued: 0,
+  completed: 0,
+  failed: 0,
+  categoryCounts: {},
+};
+
+export function computeSidebarCounts(downloads: Record<DownloadId, DownloadItem>): SidebarCounts {
+  const all = Object.values(downloads);
+  let downloading = 0;
+  let queued = 0;
+  let completed = 0;
+  let failed = 0;
+  const categoryCounts: Record<string, number> = {};
+
+  for (let i = 0; i < all.length; i++) {
+    const item = all[i];
+    if (item.status === 'downloading') downloading++;
+    else if (item.status === 'queued') queued++;
+    else if (item.status === 'completed') completed++;
+    else if (item.status === 'failed' || item.status === 'needs_decision' || item.status === 'link_expired') failed++;
+
+    if (item.category_id) {
+      categoryCounts[item.category_id] = (categoryCounts[item.category_id] || 0) + 1;
+    }
+  }
+
+  return {
+    all: all.length,
+    downloading,
+    queued,
+    completed,
+    failed,
+    categoryCounts,
+  };
+}
+
 interface FluxaState {
   // Data
   downloads: Record<DownloadId, DownloadItem>;
   downloadIds: DownloadId[];
+  sidebarCounts: SidebarCounts;
   categories: Category[];
   queues: QueueConfig[];
   schedules: ScheduleConfig[];
@@ -89,6 +138,7 @@ let isStoreInitializing = false;
 export const useFluxaStore = create<FluxaState>((set, get) => ({
   downloads: {},
   downloadIds: [],
+  sidebarCounts: DEFAULT_SIDEBAR_COUNTS,
   categories: [],
   queues: [],
   schedules: [],
@@ -156,6 +206,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
       set({
         downloads: downloadsMap,
         downloadIds: ids,
+        sidebarCounts: computeSidebarCounts(downloadsMap),
         categories: snapshot.categories,
         queues: snapshot.queues,
         schedules: snapshot.schedules,
@@ -184,10 +235,14 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         // instances will re-render.
         let updatedDownloads = state.downloads;
         let changed = false;
+        let statusChanged = false;
 
         for (const diff of payload.diffs) {
           const current = updatedDownloads[diff.id];
           if (current) {
+            if (diff.status !== current.status) {
+              statusChanged = true;
+            }
             if (!changed) {
               // Copy on first mutation so we don't mutate the existing reference.
               updatedDownloads = { ...updatedDownloads };
@@ -206,9 +261,15 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
           }
         }
 
-        if (changed || state.globalSpeedBps !== payload.global_speed_bps) {
+        if (changed) {
           set({
             downloads: updatedDownloads,
+            globalSpeedBps: payload.global_speed_bps,
+            activeCount: payload.active_count,
+            ...(statusChanged ? { sidebarCounts: computeSidebarCounts(updatedDownloads) } : {}),
+          });
+        } else if (state.globalSpeedBps !== payload.global_speed_bps || state.activeCount !== payload.active_count) {
+          set({
             globalSpeedBps: payload.global_speed_bps,
             activeCount: payload.active_count,
           });
@@ -238,6 +299,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
             set({
               downloads: updatedDownloads,
               downloadIds: updatedIds,
+              sidebarCounts: computeSidebarCounts(updatedDownloads),
             });
             break;
           }
@@ -255,6 +317,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               downloadIds: updatedIds,
               selectedIds: updatedSelected,
               activeDrawerId: updatedDrawer,
+              sidebarCounts: computeSidebarCounts(updatedDownloads),
             });
             break;
           }

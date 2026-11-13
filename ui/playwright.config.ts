@@ -1,5 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
+const isPreview = process.env.VITE_PREVIEW === 'true';
+const port = isPreview ? 4173 : 5173;
+
 export default defineConfig({
   testDir: './e2e',
   fullyParallel: true,
@@ -8,7 +11,7 @@ export default defineConfig({
   workers: 1,
   reporter: 'list',
   use: {
-    baseURL: 'http://localhost:5173',
+    baseURL: `http://localhost:${port}`,
     trace: 'on-first-retry',
   },
   projects: [
@@ -18,8 +21,8 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: 'npm run dev',
-    url: 'http://localhost:5173',
+    command: isPreview ? 'npm run preview -- --port 4173' : 'npm run dev',
+    url: `http://localhost:${port}`,
     reuseExistingServer: !process.env.CI,
     timeout: 30000,
   },

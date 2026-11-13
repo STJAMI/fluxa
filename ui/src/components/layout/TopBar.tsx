@@ -15,23 +15,42 @@ import {
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { formatSpeed } from '../../lib/formatters';
 
-export const TopBar: React.FC = () => {
-  const {
-    globalSpeedBps,
-    activeCount,
-    settings,
-    searchQuery,
-    setSearchQuery,
-    setAddDialogOpen,
-    setSettingsOpen,
-    pauseAll,
-    resumeAll,
-    toggleSpeedLimiter,
-    theme,
-    setTheme,
-    compactDensity,
-    setCompactDensity,
-  } = useFluxaStore();
+const GlobalSpeedIndicator = React.memo(() => {
+  const globalSpeedBps = useFluxaStore((s) => s.globalSpeedBps);
+  const activeCount = useFluxaStore((s) => s.activeCount);
+  return (
+    <div
+      className={`flex items-center gap-2 px-3 py-1 rounded-control border border-border bg-surface ${
+        activeCount > 0 ? 'text-accent-primary' : 'text-content-muted'
+      }`}
+      title={`${activeCount} active downloads`}
+    >
+      <ArrowDown
+        className={`w-3.5 h-3.5 ${activeCount > 0 ? 'text-accent-secondary' : 'opacity-50'}`}
+      />
+      <div className="flex flex-col items-start leading-none">
+        <span className="text-[10px] text-content-muted font-sans uppercase tracking-wider">Speed</span>
+        <span className="font-mono text-xs font-semibold tabular-nums text-content-primary">
+          {formatSpeed(globalSpeedBps)}
+        </span>
+      </div>
+    </div>
+  );
+});
+
+export const TopBar: React.FC = React.memo(() => {
+  const settings = useFluxaStore((s) => s.settings);
+  const searchQuery = useFluxaStore((s) => s.searchQuery);
+  const setSearchQuery = useFluxaStore((s) => s.setSearchQuery);
+  const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
+  const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
+  const pauseAll = useFluxaStore((s) => s.pauseAll);
+  const resumeAll = useFluxaStore((s) => s.resumeAll);
+  const toggleSpeedLimiter = useFluxaStore((s) => s.toggleSpeedLimiter);
+  const theme = useFluxaStore((s) => s.theme);
+  const setTheme = useFluxaStore((s) => s.setTheme);
+  const compactDensity = useFluxaStore((s) => s.compactDensity);
+  const setCompactDensity = useFluxaStore((s) => s.setCompactDensity);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -100,22 +119,7 @@ export const TopBar: React.FC = () => {
       {/* Right: Global Speed, Limiter, Controls */}
       <div className="flex items-center gap-2.5">
         {/* Global speed readout */}
-        <div
-          className={`flex items-center gap-2 px-3 py-1 rounded-control border border-border bg-surface ${
-            activeCount > 0 ? 'text-accent-primary' : 'text-content-muted'
-          }`}
-          title={`${activeCount} active downloads`}
-        >
-          <ArrowDown
-            className={`w-3.5 h-3.5 ${activeCount > 0 ? 'animate-bounce text-accent-secondary' : 'opacity-50'}`}
-          />
-          <div className="flex flex-col items-start leading-none">
-            <span className="text-[10px] text-content-muted font-sans uppercase tracking-wider">Speed</span>
-            <span className="font-mono text-xs font-semibold tabular-nums text-content-primary">
-              {formatSpeed(globalSpeedBps)}
-            </span>
-          </div>
-        </div>
+        <GlobalSpeedIndicator />
 
         {/* Speed limiter toggle */}
         <button
@@ -171,4 +175,4 @@ export const TopBar: React.FC = () => {
       </div>
     </header>
   );
-};
+});

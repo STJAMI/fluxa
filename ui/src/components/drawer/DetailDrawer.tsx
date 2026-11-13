@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   Activity,
@@ -18,8 +18,10 @@ import { formatBytes, formatSpeed, formatEta, formatPercent, formatDate } from '
 import { ChecksumAlgo } from '../../lib/types.gen';
 
 export const DetailDrawer: React.FC = () => {
-  const { activeDrawerId, closeDrawer, downloads } = useFluxaStore();
-  const item = activeDrawerId ? downloads[activeDrawerId] : null;
+  const closeDrawer = useFluxaStore((s) => s.closeDrawer);
+  const item = useFluxaStore(
+    useCallback((s) => (s.activeDrawerId ? s.downloads[s.activeDrawerId] : null), [])
+  );
 
   const [activeTab, setActiveTab] = useState<'overview' | 'segments' | 'headers' | 'checksum' | 'meta'>('overview');
 
