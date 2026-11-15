@@ -47,6 +47,8 @@ pub struct CoreManager {
     clock: Arc<parking_lot::RwLock<Arc<dyn crate::scheduler::Clock>>>,
     revisions: Arc<Mutex<BTreeMap<DownloadId, u64>>>,
     emitter_started: AtomicBool,
+    pub max_network_retries_override: Arc<parking_lot::RwLock<Option<u8>>>,
+    pub retry_backoff_base_ms: Arc<parking_lot::RwLock<Option<u64>>>,
 }
 
 impl CoreManager {
@@ -75,6 +77,8 @@ impl CoreManager {
             ))),
             revisions: Arc::new(Mutex::new(BTreeMap::new())),
             emitter_started: AtomicBool::new(false),
+            max_network_retries_override: Arc::new(parking_lot::RwLock::new(None)),
+            retry_backoff_base_ms: Arc::new(parking_lot::RwLock::new(None)),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -134,6 +138,14 @@ impl CoreManager {
         self.event_tx.subscribe()
     }
 
+    pub fn set_max_network_retries(&self, n: u8) {
+        *self.max_network_retries_override.write() = Some(n);
+    }
+
+    pub fn set_retry_backoff_base_ms(&self, ms: u64) {
+        *self.retry_backoff_base_ms.write() = Some(ms);
+    }
+
     /// Reconciles interrupted downloads on startup:
     /// Sets any download left in `Downloading`, `Probing`, `Merging`, or `Verifying` state to `Paused`,
     /// preserves downloaded bytes from segments, logs one line per row, and emits `DownloadUpserted`.
@@ -150,6 +162,7 @@ impl CoreManager {
                     | DownloadStatus::Probing
                     | DownloadStatus::Merging
                     | DownloadStatus::Verifying
+                    | DownloadStatus::Retrying
             ) {
                 let _old_status = item.status;
                 let segs = self.db.load_segments(&item.id).unwrap_or_default();
@@ -407,165 +420,248 @@ impl CoreManager {
     }
 
     async fn execute_download_task(self: &Arc<Self>, id: DownloadId) -> FluxaResult<()> {
-        let mut item = self
-            .db
-            .list_downloads()?
-            .into_iter()
-            .find(|d| d.id == id)
-            .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
-
         let settings = self.db.load_settings()?;
         if settings.prevent_sleep_while_downloading {
             self.power_controller.set_prevent_sleep(true);
         }
 
-        item.status = DownloadStatus::Downloading;
-        item.error = None;
-        self.db.upsert_download(&item, None)?;
-        self.emit_upserted(item.clone());
+        let max_attempts = self
+            .max_network_retries_override
+            .read()
+            .unwrap_or(settings.max_network_retries)
+            .max(1);
 
-        let resolved_save_path = PathBuf::from(&item.dir).join(&item.file_name);
-        crate::log_info!(
-            "Download starting: id={}, name={}, url={}, resolved_path={}",
-            item.id,
-            item.file_name,
-            item.url,
-            resolved_save_path.display()
-        );
+        let mut attempt = 0u8;
 
-        let ctrl = JobControlHandle::new();
-        self.active_controls.lock().insert(id.clone(), ctrl.clone());
+        loop {
+            attempt += 1;
 
-        let limiter =
-            HierarchicalLimiter::new(self.global_limiter.clone(), item.speed_limit_bps);
+            let mut item = self
+                .db
+                .list_downloads()?
+                .into_iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
 
-        if item.kind == DownloadKind::Hls {
-            let out_path = PathBuf::from(&item.dir).join(&item.file_name);
-            let batcher = self.batcher.clone();
-            let id_for_prog = id.clone();
-            let mgr_hls = Arc::clone(self);
-            let res = download_hls_stream(
-                &item.url,
-                None,
-                &item.headers,
-                Some(&settings.proxy),
-                &out_path,
-                &limiter,
-                move |bytes, done_segs, total_segs| {
-                    batcher.record_diff(ProgressDiff {
-                        id: id_for_prog.clone(),
-                        revision: mgr_hls.next_revision(&id_for_prog),
-                        downloaded: bytes,
-                        size: None,
-                        speed_bps: 0,
-                        eta_secs: None,
-                        status: DownloadStatus::Downloading,
-                        error: None,
-                        segments: vec![fluxa_common::SegmentView {
-                            idx: 0,
-                            start: 0,
-                            end: total_segs as u64,
-                            downloaded: done_segs as u64,
-                            active: true,
+            item.status = DownloadStatus::Downloading;
+            item.error = None;
+            self.db.upsert_download(&item, None)?;
+            self.emit_upserted(item.clone());
+
+            let resolved_save_path = PathBuf::from(&item.dir).join(&item.file_name);
+            crate::log_info!(
+                "Download starting (attempt {}/{}): id={}, name={}, url={}, resolved_path={}",
+                attempt,
+                max_attempts,
+                item.id,
+                item.file_name,
+                item.url,
+                resolved_save_path.display()
+            );
+
+            let ctrl = JobControlHandle::new();
+            self.active_controls.lock().insert(id.clone(), ctrl.clone());
+
+            let limiter =
+                HierarchicalLimiter::new(self.global_limiter.clone(), item.speed_limit_bps);
+
+            let outcome_res = if item.kind == DownloadKind::Hls {
+                let out_path = PathBuf::from(&item.dir).join(&item.file_name);
+                let batcher = self.batcher.clone();
+                let id_for_prog = id.clone();
+                let mgr_hls = Arc::clone(self);
+                let res = download_hls_stream(
+                    &item.url,
+                    None,
+                    &item.headers,
+                    Some(&settings.proxy),
+                    &out_path,
+                    &limiter,
+                    move |bytes, done_segs, total_segs| {
+                        batcher.record_diff(ProgressDiff {
+                            id: id_for_prog.clone(),
+                            revision: mgr_hls.next_revision(&id_for_prog),
+                            downloaded: bytes,
+                            size: None,
                             speed_bps: 0,
-                        }],
-                    });
-                },
-            )
-            .await;
+                            eta_secs: None,
+                            status: DownloadStatus::Downloading,
+                            error: None,
+                            segments: vec![fluxa_common::SegmentView {
+                                idx: 0,
+                                start: 0,
+                                end: total_segs as u64,
+                                downloaded: done_segs as u64,
+                                active: true,
+                                speed_bps: 0,
+                            }],
+                        });
+                    },
+                )
+                .await;
+                res.map(|b| (b, None))
+            } else {
+                let existing_segs = self.db.load_segments(&id).ok().filter(|s| !s.is_empty());
+                let cookies = self.db.load_decrypted_cookies(&id);
+
+                let cfg = EngineJobConfig {
+                    id: id.clone(),
+                    url: item.final_url.clone().unwrap_or_else(|| item.url.clone()),
+                    mirrors: item.mirrors.clone(),
+                    output_dir: PathBuf::from(&item.dir),
+                    file_name: item.file_name.clone(),
+                    total_size: item.size,
+                    mode: item.mode,
+                    max_connections: item.max_connections,
+                    headers: item.headers.clone(),
+                    cookies,
+                    referer: item.referer.clone(),
+                    user_agent: item.user_agent.clone(),
+                    auth: None,
+                    proxy: Some(settings.proxy.clone()),
+                    ignore_tls_errors: false,
+                    etag: item.etag.clone(),
+                    last_modified: item.last_modified.clone(),
+                    checksum_algo: item.checksum_algo,
+                    expected_checksum: item.expected_checksum.clone(),
+                    write_motw: settings.write_mark_of_the_web,
+                    max_segment_retries: 5,
+                };
+
+                let batcher = self.batcher.clone();
+                let id_prog = id.clone();
+                let total_size_opt = item.size;
+                let db_persist = Arc::clone(&self.db);
+                let id_persist = id.clone();
+                let mgr_http = Arc::clone(self);
+
+                let res = run_http_download_job(
+                    cfg,
+                    existing_segs,
+                    limiter,
+                    ctrl.clone(),
+                    move |downloaded, speed_bps, segments| {
+                        let eta_secs = match (total_size_opt, speed_bps) {
+                            (Some(total), spd) if spd > 0 && total > downloaded => {
+                                Some((total - downloaded) / spd)
+                            }
+                            _ => None,
+                        };
+                        batcher.record_diff(ProgressDiff {
+                            id: id_prog.clone(),
+                            revision: mgr_http.next_revision(&id_prog),
+                            downloaded,
+                            size: total_size_opt,
+                            speed_bps,
+                            eta_secs,
+                            status: DownloadStatus::Downloading,
+                            error: None,
+                            segments,
+                        });
+                    },
+                    move |segs| {
+                        let _ = db_persist.save_segments(&id_persist, segs);
+                    },
+                )
+                .await;
+
+                res.map(|o| (o.total_bytes, o.verified_checksum))
+            };
 
             self.active_controls.lock().remove(&id);
-            return self.finalize_item_after_run(item, res.map(|b| (b, None))).await;
-        }
 
-        let existing_segs = self.db.load_segments(&id).ok().filter(|s| !s.is_empty());
-        let cookies = self.db.load_decrypted_cookies(&id);
-
-        let cfg = EngineJobConfig {
-            id: id.clone(),
-            url: item.final_url.clone().unwrap_or_else(|| item.url.clone()),
-            mirrors: item.mirrors.clone(),
-            output_dir: PathBuf::from(&item.dir),
-            file_name: item.file_name.clone(),
-            total_size: item.size,
-            mode: item.mode,
-            max_connections: item.max_connections,
-            headers: item.headers.clone(),
-            cookies,
-            referer: item.referer.clone(),
-            user_agent: item.user_agent.clone(),
-            auth: None,
-            proxy: Some(settings.proxy.clone()),
-            ignore_tls_errors: false,
-            etag: item.etag.clone(),
-            last_modified: item.last_modified.clone(),
-            checksum_algo: item.checksum_algo,
-            expected_checksum: item.expected_checksum.clone(),
-            write_motw: settings.write_mark_of_the_web,
-            max_segment_retries: 5,
-        };
-
-        let batcher = self.batcher.clone();
-        let id_prog = id.clone();
-        let total_size_opt = item.size;
-        let db_persist = Arc::clone(&self.db);
-        let id_persist = id.clone();
-        let mgr_http = Arc::clone(self);
-
-        let outcome_res = run_http_download_job(
-            cfg,
-            existing_segs,
-            limiter,
-            ctrl.clone(),
-            move |downloaded, speed_bps, segments| {
-                let eta_secs = match (total_size_opt, speed_bps) {
-                    (Some(total), spd) if spd > 0 && total > downloaded => {
-                        Some((total - downloaded) / spd)
-                    }
-                    _ => None,
-                };
-                batcher.record_diff(ProgressDiff {
-                    id: id_prog.clone(),
-                    revision: mgr_http.next_revision(&id_prog),
-                    downloaded,
-                    size: total_size_opt,
-                    speed_bps,
-                    eta_secs,
-                    status: DownloadStatus::Downloading,
-                    error: None,
-                    segments,
-                });
-            },
-            move |segs| {
-                let _ = db_persist.save_segments(&id_persist, segs);
-            },
-        )
-        .await;
-
-        self.active_controls.lock().remove(&id);
-
-        if ctrl.is_cancelled() || matches!(outcome_res, Err(FluxaError::Cancelled)) {
-            if let Some(ref qid) = item.queue_id {
-                self.pump_queue(qid);
+            if ctrl.is_cancelled() || matches!(outcome_res, Err(FluxaError::Cancelled)) {
+                if let Some(ref qid) = item.queue_id {
+                    self.pump_queue(qid);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
 
-        if ctrl.is_paused() {
-            let segs = self.db.load_segments(&id).unwrap_or_default();
-            item.downloaded = segs.iter().map(|s| s.downloaded).sum();
-            item.status = DownloadStatus::Paused;
-            item.speed_bps = 0;
-            self.db.upsert_download(&item, None)?;
-            self.emit_upserted(item);
-            return Ok(());
-        }
+            if ctrl.is_paused() {
+                let segs = self.db.load_segments(&id).unwrap_or_default();
+                item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0;
+                self.db.upsert_download(&item, None)?;
+                self.emit_upserted(item);
+                return Ok(());
+            }
 
-        self.finalize_item_after_run(
-            item,
-            outcome_res.map(|o| (o.total_bytes, o.verified_checksum)),
-        )
-        .await
+            match outcome_res {
+                Ok(data) => {
+                    return self.finalize_item_after_run(item, Ok(data)).await;
+                }
+                Err(ref err) if err.is_transient_network_error() && attempt < max_attempts => {
+                    crate::log_warn!(
+                        "Transient network error on download id={} (attempt {}/{}): {}. Auto-retrying...",
+                        item.id,
+                        attempt,
+                        max_attempts,
+                        err
+                    );
+
+                    let segs = self.db.load_segments(&id).unwrap_or_default();
+                    if !segs.is_empty() {
+                        item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                    }
+                    item.status = DownloadStatus::Retrying;
+                    item.error = Some(format!("Retrying ({}/{}): {}", attempt, max_attempts, err));
+                    item.speed_bps = 0;
+                    self.db.upsert_download(&item, None)?;
+                    self.emit_upserted(item.clone());
+
+                    // Exponential backoff: 1s, 2s, 4s, 8s... capped at 30s
+                    let base_ms = self.retry_backoff_base_ms.read().unwrap_or(1000);
+                    let backoff_ms = base_ms.saturating_mul(1u64 << (attempt - 1).min(5)).min(30_000);
+
+                    crate::log_info!(
+                        "Download id={} waiting {}ms before retry attempt {}/{}",
+                        item.id,
+                        backoff_ms,
+                        attempt + 1,
+                        max_attempts
+                    );
+
+                    let retry_ctrl = JobControlHandle::new();
+                    self.active_controls.lock().insert(id.clone(), retry_ctrl.clone());
+
+                    let sleep_fut = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                    tokio::pin!(sleep_fut);
+
+                    let aborted = loop {
+                        tokio::select! {
+                            _ = &mut sleep_fut => break false,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                                if retry_ctrl.is_paused() || retry_ctrl.is_cancelled() {
+                                    break true;
+                                }
+                            }
+                        }
+                    };
+
+                    self.active_controls.lock().remove(&id);
+
+                    if aborted {
+                        if retry_ctrl.is_cancelled() {
+                            return Ok(());
+                        }
+                        if retry_ctrl.is_paused() {
+                            let segs = self.db.load_segments(&id).unwrap_or_default();
+                            item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                            item.status = DownloadStatus::Paused;
+                            item.speed_bps = 0;
+                            self.db.upsert_download(&item, None)?;
+                            self.emit_upserted(item);
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(err) => {
+                    // Non-retryable error (403, 410, cert error, etc.) OR attempts exhausted!
+                    return self.finalize_item_after_run(item, Err(err)).await;
+                }
+            }
+        }
     }
 
     async fn finalize_item_after_run(

@@ -109,7 +109,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
       <div className="h-px bg-border my-1" />
 
-      {item.status === 'downloading' ? (
+      {item.status === 'downloading' || item.status === 'retrying' ? (
         <button
           onClick={() => {
             onPause(item.id);

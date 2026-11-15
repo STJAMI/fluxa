@@ -582,10 +582,7 @@ async fn worker_loop(
                     state.lock().active_by_idx.remove(&seg_idx);
                     return;
                 }
-                Err(
-                    err @ FluxaError::LinkExpired { .. }
-                    | err @ FluxaError::RemoteFileChanged { .. },
-                ) => {
+                Err(err) if err.is_non_retryable() => {
                     let mut guard = state.lock();
                     guard.active_by_idx.remove(&seg_idx);
                     if guard.fatal_error.is_none() {

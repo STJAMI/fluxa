@@ -12,7 +12,8 @@ export type DownloadStatus =
   | 'completed'
   | 'failed'
   | 'needs_decision'
-  | 'link_expired';
+  | 'link_expired'
+  | 'retrying';
 
 export type DownloadKind =
   | 'http'

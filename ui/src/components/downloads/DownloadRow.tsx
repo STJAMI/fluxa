@@ -86,6 +86,7 @@ const STATUS_DONE = (
 const STATUS_PAUSED = <span className="text-status-warning font-medium">Paused</span>;
 const STATUS_FAILED = <span className="text-status-error font-medium">Failed</span>;
 const STATUS_QUEUED = <span className="text-content-muted">Queued</span>;
+const STATUS_RETRYING = <span className="text-status-warning font-medium animate-pulse">Retrying</span>;
 
 export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
   ({
@@ -117,7 +118,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
       if (item.status === 'completed') {
         const fullPath = `${item.dir}\\${item.file_name}`;
         await coreClient.openFile(fullPath);
-      } else if (item.status === 'downloading') {
+      } else if (item.status === 'downloading' || item.status === 'retrying') {
         onPause(item.id);
       } else if (item.status === 'paused' || item.status === 'queued') {
         onResume(item.id);
@@ -214,13 +215,13 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                     ? 'bg-status-success'
                     : item.status === 'failed'
                     ? 'bg-status-error'
-                    : item.status === 'paused'
+                    : item.status === 'paused' || item.status === 'retrying'
                     ? 'bg-status-warning'
                     : 'bg-gradient-progress'
                 }`}
                 style={{ width: `${percent}%`, minWidth: percent > 0 ? '4px' : '0%' }}
               >
-                {item.status === 'downloading' && (
+                {(item.status === 'downloading' || item.status === 'retrying') && (
                   <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent animate-shimmer" />
                 )}
               </div>
@@ -257,6 +258,8 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               STATUS_PAUSED
             ) : item.status === 'failed' ? (
               STATUS_FAILED
+            ) : item.status === 'retrying' ? (
+              STATUS_RETRYING
             ) : (
               STATUS_QUEUED
             )}
@@ -264,7 +267,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
           {/* Hover Actions */}
           <div className="flex items-center gap-1 invisible group-hover:visible shrink-0 pointer-events-none group-hover:pointer-events-auto">
-            {item.status === 'downloading' ? (
+            {item.status === 'downloading' || item.status === 'retrying' ? (
               <button
                 data-testid="pause-button"
                 onClick={(e) => {

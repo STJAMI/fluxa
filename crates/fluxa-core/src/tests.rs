@@ -980,3 +980,154 @@ fn test_17_core_manager_constructs_outside_tokio_runtime_without_panic() {
     let items = mgr.db.list_downloads().unwrap();
     assert!(items.is_empty());
 }
+
+// 18. Transient network errors auto-retry with status Retrying and exponential backoff, succeeding on recovery
+#[tokio::test]
+async fn test_18_transient_error_retries_with_retrying_status_and_recovers() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // Speed up backoff for test and configure retries
+    mgr.set_retry_backoff_base_ms(30);
+    mgr.set_max_network_retries(4);
+
+    // Inject 3 transient 503 errors:
+    // - probe_url sends HEAD (consumes 1, 3->2, fails)
+    // - probe_url sends GET fallback (consumes 1, 2->1, fails)
+    // - attempt 1 sends GET (consumes 1, 1->0, fails -> transitions to Retrying)
+    // - attempt 2 sends GET (200 OK -> completes)
+    server.control.transient_503_count.store(3, Ordering::SeqCst);
+
+    let total_size = 16384u64;
+    let url = server.url(&format!("/range/{total_size}"));
+    let req = sample_request(&url, "transient_recover.bin", &tmp);
+
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_retrying = false;
+    let mut finished = false;
+
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id {
+                        if boxed.status == DownloadStatus::Retrying {
+                            saw_retrying = true;
+                        } else if boxed.status == DownloadStatus::Completed {
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    if d.status == DownloadStatus::Retrying {
+                        saw_retrying = true;
+                    } else if d.status == DownloadStatus::Completed {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(saw_retrying, "must observe DownloadStatus::Retrying during transient error backoff");
+    assert!(finished, "download must complete after transient 503 errors recover");
+}
+
+// 19. Transient network errors exhaust all N attempts and only then mark Failed
+#[tokio::test]
+async fn test_19_transient_error_exhausted_attempts_marks_failed() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    mgr.set_retry_backoff_base_ms(20);
+    mgr.set_max_network_retries(2);
+
+    // Persistent 503 errors exceeding 2 attempts
+    server.control.transient_503_count.store(10, Ordering::SeqCst);
+
+    let url = server.url("/range/16384");
+    let req = sample_request(&url, "transient_exhaust.bin", &tmp);
+
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_retrying = false;
+    let mut failed = false;
+
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+            if d.status == DownloadStatus::Retrying {
+                saw_retrying = true;
+            } else if d.status == DownloadStatus::Failed {
+                failed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert!(saw_retrying, "must observe DownloadStatus::Retrying before exhausting attempts");
+    assert!(failed, "must transition to Failed once attempts are exhausted");
+}
+
+// 20. 403/410 link expired and certificate errors must NOT retry
+#[tokio::test]
+async fn test_20_expired_403_and_cert_errors_do_not_retry() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    mgr.set_retry_backoff_base_ms(20);
+    mgr.set_max_network_retries(4);
+
+    // 1. Expired 403 test: link is already expired
+    server.control.link_expired.store(true, Ordering::SeqCst);
+    let url = server.url("/expiring/16384");
+    let req = sample_request(&url, "expired_no_retry.bin", &tmp);
+
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut terminal_reached = false;
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id {
+                        assert_ne!(boxed.status, DownloadStatus::Retrying, "403 must never transition to Retrying");
+                        if boxed.status == DownloadStatus::LinkExpired || boxed.status == DownloadStatus::Failed {
+                            terminal_reached = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    assert_ne!(d.status, DownloadStatus::Retrying, "403 must never transition to Retrying");
+                    if d.status == DownloadStatus::LinkExpired || d.status == DownloadStatus::Failed {
+                        terminal_reached = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(terminal_reached, "403 link expired must reach terminal status immediately without retry");
+
+    // 2. Certificate error test: verify FluxaError::Network with cert error is recognized as non-retryable
+    let cert_err = fluxa_common::FluxaError::Network("client error (Connect): invalid peer certificate: UnknownIssuer".into());
+    assert!(cert_err.is_certificate_error());
+    assert!(cert_err.is_non_retryable());
+    assert!(!cert_err.is_transient_network_error());
+}

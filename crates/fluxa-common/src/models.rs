@@ -22,6 +22,8 @@ pub enum DownloadStatus {
     NeedsDecision,
     /// Server returned 403/410 mid-download; user can refresh link from browser.
     LinkExpired,
+    /// Transient network error encountered; auto-retrying with exponential backoff.
+    Retrying,
 }
 
 impl DownloadStatus {
@@ -37,6 +39,7 @@ impl DownloadStatus {
             Self::Failed => "failed",
             Self::NeedsDecision => "needs_decision",
             Self::LinkExpired => "link_expired",
+            Self::Retrying => "retrying",
         }
     }
 
@@ -52,6 +55,7 @@ impl DownloadStatus {
             "failed" => Self::Failed,
             "needs_decision" => Self::NeedsDecision,
             "link_expired" => Self::LinkExpired,
+            "retrying" => Self::Retrying,
             _ => Self::Paused,
         }
     }
@@ -473,6 +477,10 @@ pub struct TimeOfDaySpeedRule {
     pub limit_bps: u64,
 }
 
+fn default_max_network_retries() -> u8 {
+    5
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub default_download_dir: String,
@@ -501,6 +509,8 @@ pub struct AppSettings {
     pub onboarding_completed: bool,
     pub torrent_seeding_ratio_limit: Option<u32>,
     pub torrent_seeding_minutes_limit: Option<u32>,
+    #[serde(default = "default_max_network_retries")]
+    pub max_network_retries: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

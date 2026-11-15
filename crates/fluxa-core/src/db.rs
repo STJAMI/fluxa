@@ -561,6 +561,7 @@ impl StorageDb {
             onboarding_completed: false,
             torrent_seeding_ratio_limit: Some(100),
             torrent_seeding_minutes_limit: Some(60),
+            max_network_retries: 5,
         }
     }
 

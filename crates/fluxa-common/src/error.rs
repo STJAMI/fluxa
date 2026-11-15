@@ -64,3 +64,57 @@ impl From<std::io::Error> for Box<FluxaError> {
 }
 
 pub type FluxaResult<T> = Result<T, FluxaError>;
+
+impl FluxaError {
+    pub fn is_certificate_error(&self) -> bool {
+        match self {
+            Self::Network(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("certificate")
+                    || lower.contains("cert")
+                    || lower.contains("unknownissuer")
+                    || lower.contains("ssl")
+                    || lower.contains("tls")
+                    || lower.contains("pkix")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_non_retryable(&self) -> bool {
+        match self {
+            Self::LinkExpired { status, .. } if *status == 403 || *status == 410 => true,
+            Self::HttpStatus { status, .. } if *status == 403 || *status == 410 => true,
+            Self::RemoteFileChanged { .. } => true,
+            Self::Cancelled => true,
+            Self::InsufficientDiskSpace { .. } => true,
+            Self::FileConflict { .. } => true,
+            Self::SecurityViolation { .. } => true,
+            other if other.is_certificate_error() => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_transient_network_error(&self) -> bool {
+        if self.is_non_retryable() {
+            return false;
+        }
+        match self {
+            Self::Network(_) => true,
+            Self::HttpStatus { status, .. } => matches!(*status, 429 | 500 | 502 | 503 | 504),
+            Self::Io(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("reset")
+                    || lower.contains("refused")
+                    || lower.contains("timeout")
+                    || lower.contains("timed out")
+                    || lower.contains("pipe")
+                    || lower.contains("abort")
+                    || lower.contains("closed")
+                    || lower.contains("eof")
+                    || lower.contains("host")
+            }
+            _ => false,
+        }
+    }
+}
