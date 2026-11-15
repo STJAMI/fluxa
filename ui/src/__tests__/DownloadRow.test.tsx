@@ -127,4 +127,61 @@ describe('DownloadRow', () => {
     const errorBadge = screen.getByTitle('client error (Connect): invalid peer certificate: UnknownIssuer');
     expect(errorBadge).toBeInTheDocument();
   });
+
+  it('renders progress bar fill matching 4.7% with bg-gradient-progress in dark and light themes', () => {
+    const lowProgressItem: DownloadItem = {
+      ...sampleItem,
+      size: 1_000_000_000,
+      downloaded: 47_000_000, // 4.7%
+      status: 'downloading',
+    };
+
+    // Test in default (dark) theme
+    const { unmount } = render(
+      <DownloadRow
+        item={lowProgressItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('4.7%')).toBeInTheDocument();
+    const fill = screen.getByTestId('download-progressbar-fill');
+    expect(fill).toBeInTheDocument();
+    expect(fill).toHaveClass('bg-gradient-progress');
+    expect(fill).toHaveStyle({ width: '4.7%', minWidth: '4px' });
+
+    unmount();
+
+    // Test in light theme
+    document.documentElement.setAttribute('data-theme', 'light');
+    render(
+      <DownloadRow
+        item={lowProgressItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('4.7%')).toBeInTheDocument();
+    const fillLight = screen.getByTestId('download-progressbar-fill');
+    expect(fillLight).toBeInTheDocument();
+    expect(fillLight).toHaveClass('bg-gradient-progress');
+    expect(fillLight).toHaveStyle({ width: '4.7%', minWidth: '4px' });
+
+    // Clean up
+    document.documentElement.removeAttribute('data-theme');
+  });
 });

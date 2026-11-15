@@ -203,9 +203,13 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             </div>
 
             {/* Gradient Progress Bar */}
-            <div className="relative w-full h-2 bg-surface rounded-full overflow-hidden border border-border/40">
+            <div
+              data-testid="download-progressbar"
+              className="relative w-full h-2 bg-surface rounded-full overflow-hidden border border-border/40"
+            >
               <div
-                className={`h-full rounded-full relative overflow-hidden ${
+                data-testid="download-progressbar-fill"
+                className={`h-full rounded-full relative overflow-hidden transition-[width] duration-150 ${
                   item.status === 'completed'
                     ? 'bg-status-success'
                     : item.status === 'failed'
@@ -214,7 +218,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                     ? 'bg-status-warning'
                     : 'bg-gradient-progress'
                 }`}
-                style={{ width: `${percent}%` }}
+                style={{ width: `${percent}%`, minWidth: percent > 0 ? '4px' : '0%' }}
               >
                 {item.status === 'downloading' && (
                   <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent animate-shimmer" />

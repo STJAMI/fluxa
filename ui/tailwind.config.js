@@ -7,6 +7,12 @@ export default {
   darkMode: ['selector', '[data-theme="dark"]'],
   theme: {
     extend: {
+      backgroundImage: {
+        'gradient-progress': 'var(--gradient-progress)',
+        'gradient-accent': 'var(--gradient-accent)',
+        'gradient-accent-hover': 'var(--gradient-accent-hover)',
+        'gradient-glass': 'var(--gradient-glass)',
+      },
       colors: {
         base: 'var(--bg-base)',
         surface: {
