@@ -84,6 +84,15 @@ export function formatErrorMessage(rawError?: string | null): string {
     return 'Server address could not be found';
   }
 
+  // TCP connect error / ConnectionRefused (Windows 10061)
+  if (
+    lower.includes('tcp connect error') ||
+    lower.includes('connectionrefused') ||
+    lower.includes('10061')
+  ) {
+    return 'Could not connect to server';
+  }
+
   // Connection timeout
   if (
     lower.includes('timed out') ||

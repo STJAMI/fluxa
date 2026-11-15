@@ -74,6 +74,9 @@ describe('formatters', () => {
       expect(
         formatErrorMessage('getaddrinfo ENOTFOUND api.fluxa.dev')
       ).toBe('Server address could not be found');
+      expect(
+        formatErrorMessage('dns error / No such host')
+      ).toBe('Server address could not be found');
     });
 
     it('formats timeouts and connection resets', () => {
@@ -81,6 +84,9 @@ describe('formatters', () => {
       expect(formatErrorMessage('connection refused by peer: ECONNREFUSED 127.0.0.1:8080')).toBe(
         'Connection refused by server'
       );
+      expect(
+        formatErrorMessage('tcp connect error: No connection could be made because the target machine actively refused it. ConnectionRefused (os error 10061)')
+      ).toBe('Could not connect to server');
     });
 
     it('formats HTTP status errors (403, 410, 404, etc.)', () => {
