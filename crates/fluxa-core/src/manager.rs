@@ -71,6 +71,9 @@ impl CoreManager {
             ))),
         });
 
+        // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
+        mgr.reconcile_startup_downloads();
+
         // Spawn 6.7 Hz (150 ms) progress batch emitter loop
         let mgr_weak = Arc::downgrade(&mgr);
         tokio::spawn(async move {
@@ -104,6 +107,62 @@ impl CoreManager {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CoreEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Reconciles interrupted downloads on startup:
+    /// Sets any download left in `Downloading`, `Probing`, `Merging`, or `Verifying` state to `Paused`,
+    /// preserves downloaded bytes from segments, logs one line per row, and emits `DownloadUpserted`.
+    /// Does NOT auto-start them.
+    pub fn reconcile_startup_downloads(&self) {
+        let Ok(items) = self.db.list_downloads() else {
+            return;
+        };
+
+        for mut item in items {
+            if matches!(
+                item.status,
+                DownloadStatus::Downloading
+                    | DownloadStatus::Probing
+                    | DownloadStatus::Merging
+                    | DownloadStatus::Verifying
+            ) {
+                let old_status = item.status;
+                let segs = self.db.load_segments(&item.id).unwrap_or_default();
+                if !segs.is_empty() {
+                    item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                    item.segments = segs
+                        .into_iter()
+                        .map(|s| fluxa_common::SegmentView {
+                            idx: s.idx,
+                            start: s.start,
+                            end: s.end,
+                            downloaded: s.downloaded,
+                            active: false,
+                            speed_bps: 0,
+                        })
+                        .collect();
+                }
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0;
+                item.eta_secs = None;
+
+                if let Err(e) = self.db.upsert_download(&item, None) {
+                    crate::log_error!(
+                        "Startup reconciliation: failed to persist paused status for id={}: {e}",
+                        item.id
+                    );
+                } else {
+                    crate::log_info!(
+                        "Startup reconciliation: reset interrupted download id={} ({}) from status={:?} to paused (downloaded={} bytes)",
+                        item.id,
+                        item.file_name,
+                        old_status,
+                        item.downloaded
+                    );
+                    self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                }
+            }
+        }
     }
 
     pub fn emit(&self, event: CoreEvent) {

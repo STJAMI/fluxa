@@ -719,3 +719,124 @@ async fn test_11_filename_conflict_rename_policy() {
         "original file must not be modified"
     );
 }
+
+// 12. Startup reconciliation — reset orphaned downloading rows to paused and single resume starts the job
+#[tokio::test]
+async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_resumes() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+
+    // 1. Manually open storage and insert a download row with status "downloading" (as if crashed/killed)
+    let db = Arc::new(StorageDb::open(&db_path).unwrap());
+    let mut settings = db.load_settings().unwrap();
+    settings.proxy = ProxyConfig::none();
+    settings.prevent_sleep_while_downloading = false;
+    settings.toast_on_complete = false;
+    settings.default_download_dir = tmp.path().to_string_lossy().to_string();
+    db.save_settings(&settings).unwrap();
+
+    let download_id = "dl-orphaned-reconcile".to_string();
+    let url = server.url("/range/65536");
+    let item = DownloadItem {
+        id: download_id.clone(),
+        url: url.clone(),
+        final_url: Some(url.clone()),
+        mirrors: vec![],
+        file_name: "orphaned.bin".to_string(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(65536),
+        downloaded: 16384,
+        status: DownloadStatus::Downloading,
+        kind: fluxa_common::DownloadKind::Https,
+        mode: fluxa_common::StreamMode::Segmented,
+        category_id: "cat-other".to_string(),
+        queue_id: None,
+        max_connections: 2,
+        speed_limit_bps: None,
+        speed_bps: 1_000_000,
+        eta_secs: Some(40),
+        created_at: 1000,
+        completed_at: None,
+        headers: BTreeMap::new(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+    };
+    db.upsert_download(&item, None).unwrap();
+    db.save_segments(
+        &download_id,
+        &[
+            SegmentRecord {
+                idx: 0,
+                start: 0,
+                end: 32767,
+                downloaded: 16384,
+            },
+            SegmentRecord {
+                idx: 1,
+                start: 32768,
+                end: 65535,
+                downloaded: 0,
+            },
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    // 2. Open CoreManager afresh — simulates app launch after kill
+    let db2 = Arc::new(StorageDb::open(&db_path).unwrap());
+    let mgr = CoreManager::new(db2, tmp.path().to_path_buf(), false);
+
+    // 3. Assert status was reconciled to Paused and downloaded bytes kept from segments
+    let items = mgr.db.list_downloads().unwrap();
+    let reconciled = items.into_iter().find(|d| d.id == download_id).unwrap();
+    assert_eq!(
+        reconciled.status,
+        DownloadStatus::Paused,
+        "interrupted downloading item must be reconciled to paused"
+    );
+    assert_eq!(
+        reconciled.downloaded, 16384,
+        "downloaded bytes from segment table must be preserved"
+    );
+    assert_eq!(reconciled.speed_bps, 0);
+
+    // 4. Assert that a single resume_download starts the job
+    let mut rx = mgr.subscribe_events();
+    mgr.resume_download(&download_id)
+        .expect("single resume must start the job");
+
+    // Wait for the download to complete
+    let mut completed = false;
+    let timeout = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < timeout {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(CoreEvent::DownloadUpserted(boxed))) => {
+                if boxed.id == download_id && boxed.status == DownloadStatus::Completed {
+                    completed = true;
+                    break;
+                }
+            }
+            _ => {
+                let cur = mgr.db.list_downloads().unwrap();
+                if let Some(d) = cur.into_iter().find(|d| d.id == download_id) {
+                    if d.status == DownloadStatus::Completed {
+                        completed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(completed, "download must complete after single resume_download");
+}
