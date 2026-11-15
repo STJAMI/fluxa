@@ -63,6 +63,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 describe('TauriCoreClient Wire Event Listener and Store Integration', () => {
   beforeEach(() => {
     tauriEventListener = null;
+    TauriCoreClient.hasWarnedMismatch = false;
     useFluxaStore.setState({
       downloads: {},
       downloadIds: [],
@@ -214,5 +215,123 @@ describe('TauriCoreClient Wire Event Listener and Store Integration', () => {
     setCoreClient(new TauriCoreClient());
     render(<StatusBar />);
     expect(screen.queryByTestId('mock-core-badge')).not.toBeInTheDocument();
+  });
+
+  it('allows queued item to legitimately transition to downloading via a diff with newer revision and rejects stale diffs', async () => {
+    const client = new TauriCoreClient();
+    setCoreClient(client);
+    await new Promise((r) => setTimeout(r, 20));
+    await useFluxaStore.getState().init();
+
+    // 1. Initial queued item with revision 10
+    const queuedItem: DownloadItem = {
+      id: 'dl-queued-transition',
+      url: 'https://example.com/file.tar',
+      final_url: 'https://example.com/file.tar',
+      mirrors: [],
+      file_name: 'file.tar',
+      dir: 'C:\\Downloads',
+      size: 10_000_000,
+      downloaded: 0,
+      status: 'queued',
+      kind: 'https',
+      mode: 'segmented',
+      category_id: 'cat-compressed',
+      queue_id: 'queue-main',
+      max_connections: 4,
+      speed_limit_bps: null,
+      speed_bps: 0,
+      error: null,
+      created_at: Date.now(),
+      headers: {},
+      segments: [],
+      post_action: { type: 'none' },
+      tags: [],
+      rating: 0,
+      notes: '',
+      revision: 10,
+    };
+
+    tauriEventListener!({
+      event: 'fluxa://core-event',
+      id: 101,
+      payload: {
+        event: 'download_upserted',
+        payload: queuedItem,
+      },
+    });
+
+    expect(useFluxaStore.getState().downloads['dl-queued-transition'].status).toBe('queued');
+    expect(useFluxaStore.getState().downloads['dl-queued-transition'].revision).toBe(10);
+
+    // 2. Engine begins downloading the item, emitting diff with newer revision 11
+    tauriEventListener!({
+      event: 'fluxa://core-event',
+      id: 102,
+      payload: {
+        event: 'progress_batch',
+        payload: {
+          timestamp_ms: Date.now(),
+          global_speed_bps: 5_000_000,
+          active_count: 1,
+          diffs: [
+            {
+              id: 'dl-queued-transition',
+              revision: 11,
+              downloaded: 100_000,
+              size: 10_000_000,
+              speed_bps: 5_000_000,
+              eta_secs: 2,
+              status: 'downloading',
+              error: null,
+              segments: [],
+            },
+          ],
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Under revision ordering (replacing the old guard), queued item legitimately starts!
+    const activeItem = useFluxaStore.getState().downloads['dl-queued-transition'];
+    expect(activeItem.status).toBe('downloading');
+    expect(activeItem.downloaded).toBe(100_000);
+    expect(activeItem.revision).toBe(11);
+
+    // 3. A stale diff from revision 10 (or older) arrives
+    tauriEventListener!({
+      event: 'fluxa://core-event',
+      id: 103,
+      payload: {
+        event: 'progress_batch',
+        payload: {
+          timestamp_ms: Date.now(),
+          global_speed_bps: 0,
+          active_count: 0,
+          diffs: [
+            {
+              id: 'dl-queued-transition',
+              revision: 10,
+              downloaded: 0,
+              size: 10_000_000,
+              speed_bps: 0,
+              eta_secs: null,
+              status: 'queued',
+              error: null,
+              segments: [],
+            },
+          ],
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Stale diff was ignored; download remains at revision 11 downloading
+    const keptItem = useFluxaStore.getState().downloads['dl-queued-transition'];
+    expect(keptItem.status).toBe('downloading');
+    expect(keptItem.downloaded).toBe(100_000);
+    expect(keptItem.revision).toBe(11);
   });
 });

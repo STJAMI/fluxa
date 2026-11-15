@@ -240,9 +240,12 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         for (const diff of payload.diffs) {
           const current = updatedDownloads[diff.id];
           if (current) {
-            // Guard: if the item was paused, completed, or failed by an explicit action,
-            // an in-flight progress batch created before the transition must not clobber it.
-            if (current.status !== 'downloading' && diff.status === 'downloading') {
+            // Revision ordering: ignore diffs not newer than the last applied revision.
+            if (
+              diff.revision !== undefined &&
+              current.revision !== undefined &&
+              diff.revision <= current.revision
+            ) {
               continue;
             }
 
@@ -263,6 +266,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               status: diff.status,
               error: diff.error ?? current.error,
               segments: diff.segments,
+              revision: diff.revision !== undefined ? diff.revision : current.revision,
             };
           }
         }

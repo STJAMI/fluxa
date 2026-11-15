@@ -46,7 +46,7 @@ export function isTauriEnvironment(): boolean {
 export class TauriCoreClient implements CoreClient {
   readonly isMock = false;
   private subscribers = new Set<(event: CoreEvent) => void>();
-  private static hasWarnedMismatch = false;
+  public static hasWarnedMismatch = false;
 
   constructor() {
     this.initEventListener();
@@ -136,10 +136,17 @@ export class MockCoreClient implements CoreClient {
   readonly isMock = true;
   private subscribers = new Set<(event: CoreEvent) => void>();
   private snapshot: InitialStateSnapshot;
+  private downloadRevisions = new Map<string, number>();
 
   constructor() {
     this.snapshot = this.createInitialSnapshot();
     this.startProgressSimulation();
+  }
+
+  private nextRevision(id: string): number {
+    const r = (this.downloadRevisions.get(id) ?? 0) + 1;
+    this.downloadRevisions.set(id, r);
+    return r;
   }
 
   private createInitialSnapshot(): InitialStateSnapshot {
@@ -389,6 +396,11 @@ export class MockCoreClient implements CoreClient {
       },
     ];
 
+    for (const d of mockDownloads) {
+      d.revision = 1;
+      this.downloadRevisions.set(d.id, 1);
+    }
+
     const mockStats: DailyStats[] = [
       { date: '2026-11-09', bytes_down: 12_400_000_000, bytes_up: 500_000_000, downloads_count: 14 },
       { date: '2026-11-10', bytes_down: 8_200_000_000, bytes_up: 200_000_000, downloads_count: 8 },
@@ -570,8 +582,11 @@ export class MockCoreClient implements CoreClient {
         });
       }
 
+      const rev = this.nextRevision(item.id);
+      item.revision = rev;
       diffs.push({
         id: item.id,
+        revision: rev,
         downloaded: item.downloaded,
         size: item.size,
         speed_bps: item.speed_bps,
@@ -660,7 +675,9 @@ export class MockCoreClient implements CoreClient {
           tags: req.tags || [],
           rating: 0,
           notes: req.notes || '',
+          revision: 1,
         };
+        newDl.revision = this.nextRevision(newDl.id);
         this.snapshot.downloads.unshift(newDl);
         this.emit({ event: 'download_upserted', payload: newDl });
         return newDl as CoreCommandMap[K]['result'];
@@ -686,6 +703,7 @@ export class MockCoreClient implements CoreClient {
             s.active = false;
             s.speed_bps = 0;
           });
+          item.revision = this.nextRevision(item.id);
           this.emit({ event: 'download_upserted', payload: item });
         }
         return { ok: true } as CoreCommandMap[K]['result'];
@@ -703,6 +721,7 @@ export class MockCoreClient implements CoreClient {
               s.speed_bps = Math.floor(22_000_000 / item.segments.length);
             }
           });
+          item.revision = this.nextRevision(item.id);
           this.emit({ event: 'download_upserted', payload: item });
         }
         return { ok: true } as CoreCommandMap[K]['result'];
@@ -714,6 +733,7 @@ export class MockCoreClient implements CoreClient {
             item.status = 'paused';
             item.speed_bps = 0;
             item.segments.forEach((s) => { s.active = false; s.speed_bps = 0; });
+            item.revision = this.nextRevision(item.id);
             this.emit({ event: 'download_upserted', payload: item });
           }
         }
@@ -731,6 +751,7 @@ export class MockCoreClient implements CoreClient {
                 s.speed_bps = 2_000_000;
               }
             });
+            item.revision = this.nextRevision(item.id);
             this.emit({ event: 'download_upserted', payload: item });
           }
         }
@@ -754,6 +775,7 @@ export class MockCoreClient implements CoreClient {
           item.downloaded = 0;
           item.speed_bps = 20_000_000;
           item.segments = this.createMockSegments(item.size || 100_000_000, 0, item.max_connections, 20_000_000);
+          item.revision = this.nextRevision(item.id);
           this.emit({ event: 'download_upserted', payload: item });
         }
         return { ok: true } as CoreCommandMap[K]['result'];

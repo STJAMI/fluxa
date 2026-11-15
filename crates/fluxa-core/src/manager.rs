@@ -44,6 +44,7 @@ pub struct CoreManager {
     countdown_handle: Arc<Mutex<Option<FinishCountdownHandle>>>,
     power_controller: Arc<dyn PowerController>,
     clock: Arc<parking_lot::RwLock<Arc<dyn crate::scheduler::Clock>>>,
+    revisions: Arc<Mutex<BTreeMap<DownloadId, u64>>>,
 }
 
 impl CoreManager {
@@ -69,6 +70,7 @@ impl CoreManager {
             clock: Arc::new(parking_lot::RwLock::new(Arc::new(
                 crate::scheduler::SystemClock,
             ))),
+            revisions: Arc::new(Mutex::new(BTreeMap::new())),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -159,7 +161,7 @@ impl CoreManager {
                         old_status,
                         item.downloaded
                     );
-                    self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                    self.emit_upserted(item);
                 }
             }
         }
@@ -178,6 +180,23 @@ impl CoreManager {
         }
     }
 
+    pub fn next_revision(&self, id: &str) -> u64 {
+        let mut map = self.revisions.lock();
+        let entry = map.entry(id.to_string()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn get_revision(&self, id: &str) -> u64 {
+        let mut map = self.revisions.lock();
+        *map.entry(id.to_string()).or_insert(1)
+    }
+
+    pub fn emit_upserted(&self, mut item: DownloadItem) {
+        item.revision = self.next_revision(&item.id);
+        self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+    }
+
     pub fn set_clock(&self, clock: Arc<dyn crate::scheduler::Clock>) {
         *self.clock.write() = clock;
     }
@@ -187,8 +206,12 @@ impl CoreManager {
     }
 
     pub fn get_initial_state(&self) -> FluxaResult<InitialStateSnapshot> {
+        let mut downloads = self.db.list_downloads()?;
+        for d in &mut downloads {
+            d.revision = self.get_revision(&d.id);
+        }
         Ok(InitialStateSnapshot {
-            downloads: self.db.list_downloads()?,
+            downloads,
             categories: self.db.list_categories()?,
             queues: self.db.list_queues()?,
             schedules: self.db.list_schedules()?,
@@ -341,10 +364,11 @@ impl CoreManager {
             rating: 0,
             notes: req.notes.unwrap_or_default(),
             page_url: req.page_url.clone(),
+            revision: 0,
         };
 
         self.db.upsert_download(&item, req.cookies.as_deref())?;
-        self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+        self.emit_upserted(item.clone());
 
         if req.start_mode == StartMode::StartNow {
             self.spawn_download_worker(item.id.clone());
@@ -376,7 +400,7 @@ impl CoreManager {
         item.status = DownloadStatus::Downloading;
         item.error = None;
         self.db.upsert_download(&item, None)?;
-        self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+        self.emit_upserted(item.clone());
 
         let resolved_save_path = PathBuf::from(&item.dir).join(&item.file_name);
         crate::log_info!(
@@ -397,6 +421,7 @@ impl CoreManager {
             let out_path = PathBuf::from(&item.dir).join(&item.file_name);
             let batcher = self.batcher.clone();
             let id_for_prog = id.clone();
+            let mgr_hls = Arc::clone(self);
             let res = download_hls_stream(
                 &item.url,
                 None,
@@ -407,6 +432,7 @@ impl CoreManager {
                 move |bytes, done_segs, total_segs| {
                     batcher.record_diff(ProgressDiff {
                         id: id_for_prog.clone(),
+                        revision: mgr_hls.next_revision(&id_for_prog),
                         downloaded: bytes,
                         size: None,
                         speed_bps: 0,
@@ -462,6 +488,7 @@ impl CoreManager {
         let total_size_opt = item.size;
         let db_persist = Arc::clone(&self.db);
         let id_persist = id.clone();
+        let mgr_http = Arc::clone(self);
 
         let outcome_res = run_http_download_job(
             cfg,
@@ -477,6 +504,7 @@ impl CoreManager {
                 };
                 batcher.record_diff(ProgressDiff {
                     id: id_prog.clone(),
+                    revision: mgr_http.next_revision(&id_prog),
                     downloaded,
                     size: total_size_opt,
                     speed_bps,
@@ -507,7 +535,7 @@ impl CoreManager {
             item.status = DownloadStatus::Paused;
             item.speed_bps = 0;
             self.db.upsert_download(&item, None)?;
-            self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+            self.emit_upserted(item);
             return Ok(());
         }
 
@@ -547,7 +575,7 @@ impl CoreManager {
                         item.status = DownloadStatus::Failed;
                         item.error = Some(av_err.to_string());
                         self.db.upsert_download(&item, None)?;
-                        self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                        self.emit_upserted(item);
                         return Err(av_err);
                     }
                 }
@@ -572,7 +600,7 @@ impl CoreManager {
                 let today = Utc::now().format("%Y-%m-%d").to_string();
                 let _ = self.db.record_daily_stats(&today, total_bytes, 0, 1);
 
-                self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+                self.emit_upserted(item.clone());
                 if settings.toast_on_complete {
                     let ext = item
                         .file_name
@@ -607,7 +635,7 @@ impl CoreManager {
                 ));
                 item.speed_bps = 0;
                 self.db.upsert_download(&item, None)?;
-                self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+                self.emit_upserted(item.clone());
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
                 }
@@ -625,7 +653,7 @@ impl CoreManager {
                 ));
                 item.speed_bps = 0;
                 self.db.upsert_download(&item, None)?;
-                self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+                self.emit_upserted(item.clone());
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
                 }
@@ -652,7 +680,7 @@ impl CoreManager {
                 item.error = Some(err.to_string());
                 item.speed_bps = 0;
                 self.db.upsert_download(&item, None)?;
-                self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
+                self.emit_upserted(item.clone());
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
                 }
@@ -710,7 +738,7 @@ impl CoreManager {
             {
                 d.status = DownloadStatus::Downloading;
                 let _ = self.db.upsert_download(&d, None);
-                self.emit(CoreEvent::DownloadUpserted(Box::new(d.clone())));
+                self.emit_upserted(d.clone());
                 to_spawn.push(d.id);
             }
         }
@@ -733,7 +761,7 @@ impl CoreManager {
             item.status = DownloadStatus::Paused;
             item.speed_bps = 0;
             self.db.upsert_download(&item, None)?;
-            self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+            self.emit_upserted(item);
         }
         Ok(())
     }
@@ -922,7 +950,7 @@ impl CoreManager {
                 {
                     item.speed_limit_bps = limit_bps;
                     self.db.upsert_download(&item, None)?;
-                    self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                    self.emit_upserted(item);
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -934,7 +962,7 @@ impl CoreManager {
                 {
                     item.max_connections = max_connections.clamp(1, 32);
                     self.db.upsert_download(&item, None)?;
-                    self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                    self.emit_upserted(item);
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -950,7 +978,7 @@ impl CoreManager {
                     item.rating = rating.min(5);
                     item.notes = notes;
                     self.db.upsert_download(&item, None)?;
-                    self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                    self.emit_upserted(item);
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }

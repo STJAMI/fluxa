@@ -16,6 +16,8 @@ use crate::models::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressDiff {
     pub id: DownloadId,
+    #[serde(default)]
+    pub revision: u64,
     pub downloaded: u64,
     pub size: Option<u64>,
     pub speed_bps: u64,

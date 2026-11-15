@@ -319,6 +319,8 @@ pub struct DownloadItem {
     pub rating: u8,
     pub notes: String,
     pub page_url: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

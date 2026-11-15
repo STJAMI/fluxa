@@ -561,6 +561,7 @@ fn test_08_sqlite_persistence_across_restart() {
             rating: 4,
             notes: "persisted notes".into(),
             page_url: None,
+            revision: 0,
         };
         db.upsert_download(&item, None).unwrap();
         db.save_segments(&test_id, &[seg1.clone(), seg2.clone()])
@@ -608,6 +609,7 @@ async fn test_09_batched_progress_events_and_coalescing() {
     for i in 1..=100 {
         batcher.record_diff(ProgressDiff {
             id: "dl_stress".into(),
+            revision: i,
             downloaded: i * 1000,
             size: Some(100_000),
             speed_bps: 50_000,
@@ -771,6 +773,7 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
         rating: 0,
         notes: String::new(),
         page_url: None,
+        revision: 0,
     };
     db.upsert_download(&item, None).unwrap();
     db.save_segments(

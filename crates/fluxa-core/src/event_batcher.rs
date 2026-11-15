@@ -63,6 +63,7 @@ mod tests {
         for i in 1..=500u64 {
             batcher.record_diff(ProgressDiff {
                 id: "dl-1".into(),
+                revision: i,
                 downloaded: i * 1024,
                 size: Some(1_048_576),
                 speed_bps: 10_000_000,

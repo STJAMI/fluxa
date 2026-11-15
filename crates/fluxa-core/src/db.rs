@@ -742,6 +742,7 @@ impl StorageDb {
                     rating: r.get::<_, i64>(28)? as u8,
                     notes: r.get(29)?,
                     page_url: r.get(30)?,
+                    revision: 0,
                 })
             })
             .map_err(|e| FluxaError::Database(e.to_string()))?;
@@ -1169,6 +1170,7 @@ mod tests {
             rating: 5,
             notes: "important release".into(),
             page_url: None,
+            revision: 0,
         };
 
         db.upsert_download(&item, Some("auth=tok123")).unwrap();

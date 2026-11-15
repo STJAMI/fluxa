@@ -234,6 +234,7 @@ export interface DownloadItem {
   rating: number;
   notes: string;
   page_url?: string | null;
+  revision?: number;
 }
 
 export interface AddDownloadRequest {
@@ -270,6 +271,7 @@ export interface AddDownloadRequest {
 
 export interface ProgressDiff {
   id: DownloadId;
+  revision?: number;
   downloaded: number;
   size?: number | null;
   speed_bps: number;
