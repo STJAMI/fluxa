@@ -41,6 +41,15 @@ export const StatusBar: React.FC = React.memo(() => {
     <footer className="h-7 border-t border-border bg-surface/90 backdrop-blur-glass flex items-center justify-between px-3 text-[11px] text-content-muted select-none shrink-0 z-10">
       {/* Left: Counts and Selection status */}
       <div className="flex items-center gap-3">
+        {coreClient.isMock && (
+          <span
+            data-testid="mock-core-badge"
+            className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30 select-none"
+            title="Running against offline mock core"
+          >
+            Mock core
+          </span>
+        )}
         <ActiveCountIndicator />
 
         {selectedIds.length > 0 && (

@@ -90,7 +90,14 @@ impl CoreManager {
 
     pub fn open_default() -> FluxaResult<Arc<Self>> {
         let (data_dir, portable) = resolve_data_directory();
+        crate::logging::init_logging(&data_dir);
         let db_path = data_dir.join("fluxa.db");
+        crate::log_info!(
+            "Fluxa startup: data_dir={}, db_path={}, portable={}",
+            data_dir.display(),
+            db_path.display(),
+            portable
+        );
         let db = Arc::new(StorageDb::open(&db_path)?);
         Ok(Self::new(db, data_dir, portable))
     }
@@ -100,7 +107,16 @@ impl CoreManager {
     }
 
     pub fn emit(&self, event: CoreEvent) {
-        let _ = self.event_tx.send(event);
+        if self.event_tx.receiver_count() > 0 {
+            if let Err(e) = self.event_tx.send(event) {
+                crate::log_error!(
+                    "Emitted-event send failure ({} active receivers): {e}",
+                    self.event_tx.receiver_count()
+                );
+            }
+        } else {
+            let _ = self.event_tx.send(event);
+        }
     }
 
     pub fn set_clock(&self, clock: Arc<dyn crate::scheduler::Clock>) {
@@ -303,6 +319,15 @@ impl CoreManager {
         self.db.upsert_download(&item, None)?;
         self.emit(CoreEvent::DownloadUpserted(Box::new(item.clone())));
 
+        let resolved_save_path = PathBuf::from(&item.dir).join(&item.file_name);
+        crate::log_info!(
+            "Download starting: id={}, name={}, url={}, resolved_path={}",
+            item.id,
+            item.file_name,
+            item.url,
+            resolved_save_path.display()
+        );
+
         let ctrl = JobControlHandle::new();
         self.active_controls.lock().insert(id.clone(), ctrl.clone());
 
@@ -443,11 +468,23 @@ impl CoreManager {
 
         match result {
             Ok((total_bytes, verified_hash)) => {
+                crate::log_info!(
+                    "Download completed: id={}, name={}, total_bytes={}, checksum={:?}",
+                    item.id,
+                    item.file_name,
+                    total_bytes,
+                    verified_hash
+                );
                 let final_path = PathBuf::from(&item.dir).join(&item.file_name);
                 if settings.antivirus_enabled {
                     if let Err(av_err) =
                         run_antivirus_scan(&final_path, &settings.antivirus_command).await
                     {
+                        crate::log_error!(
+                            "Antivirus scan failed: id={}, name={}, error={av_err}",
+                            item.id,
+                            item.file_name
+                        );
                         item.status = DownloadStatus::Failed;
                         item.error = Some(av_err.to_string());
                         self.db.upsert_download(&item, None)?;
@@ -500,6 +537,11 @@ impl CoreManager {
                 Ok(())
             }
             Err(FluxaError::LinkExpired { status, .. }) => {
+                crate::log_warn!(
+                    "Download link expired: id={}, name={}, status={status}",
+                    item.id,
+                    item.file_name
+                );
                 item.status = DownloadStatus::LinkExpired;
                 item.error = Some(format!(
                     "HTTP {status}: Link expired. Click Refresh Link to resume."
@@ -513,6 +555,11 @@ impl CoreManager {
                 Ok(())
             }
             Err(FluxaError::RemoteFileChanged { expected, actual }) => {
+                crate::log_warn!(
+                    "Download remote file changed: id={}, name={}, expected={expected}, actual={actual}",
+                    item.id,
+                    item.file_name
+                );
                 item.status = DownloadStatus::NeedsDecision;
                 item.error = Some(format!(
                     "File changed on server (ETag {expected} -> {actual}). Restart or keep?"
@@ -526,12 +573,22 @@ impl CoreManager {
                 Ok(())
             }
             Err(FluxaError::Cancelled) => {
+                crate::log_info!(
+                    "Download cancelled: id={}, name={}",
+                    item.id,
+                    item.file_name
+                );
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
                 }
                 Ok(())
             }
             Err(err) => {
+                crate::log_error!(
+                    "Download job error: id={}, name={}, error={err}",
+                    item.id,
+                    item.file_name
+                );
                 item.status = DownloadStatus::Failed;
                 item.error = Some(err.to_string());
                 item.speed_bps = 0;

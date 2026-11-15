@@ -302,7 +302,9 @@ pub fn run_desktop_app(core: Arc<CoreManager>, start_minimized: bool) {
             let app_handle_ev = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx.recv().await {
-                    let _ = app_handle_ev.emit("fluxa://core-event", &ev);
+                    if let Err(e) = app_handle_ev.emit("fluxa://core-event", &ev) {
+                        fluxa_core::log_error!("Failed to emit core-event to WebView: {e}");
+                    }
                 }
             });
 

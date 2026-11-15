@@ -22,6 +22,7 @@ export type DispatchArgs<K extends keyof CoreCommandMap> =
     : [command: K, payload: CoreCommandMap[K]['payload']];
 
 export interface CoreClient {
+  readonly isMock?: boolean;
   dispatch<K extends keyof CoreCommandMap>(
     ...args: DispatchArgs<K>
   ): Promise<CoreCommandMap[K]['result']>;
@@ -42,8 +43,10 @@ export function isTauriEnvironment(): boolean {
 // ---------------------------------------------------------------------------
 // Real Tauri Core Client implementation
 // ---------------------------------------------------------------------------
-class TauriCoreClient implements CoreClient {
+export class TauriCoreClient implements CoreClient {
+  readonly isMock = false;
   private subscribers = new Set<(event: CoreEvent) => void>();
+  private static hasWarnedMismatch = false;
 
   constructor() {
     this.initEventListener();
@@ -52,10 +55,24 @@ class TauriCoreClient implements CoreClient {
   private async initEventListener() {
     try {
       const { listen } = await import('@tauri-apps/api/event');
-      await listen<{ payload: CoreEvent } | CoreEvent>('fluxa://core-event', (event) => {
-        const coreEvent = (event.payload as { payload?: CoreEvent }).payload ?? (event.payload as CoreEvent);
-        for (const handler of this.subscribers) {
-          handler(coreEvent);
+      await listen<unknown>('fluxa://core-event', (event) => {
+        const raw = event.payload;
+        // Runtime shape guard: wire payload must be an object with string "event" field
+        if (
+          typeof raw === 'object' &&
+          raw !== null &&
+          'event' in raw &&
+          typeof (raw as { event: unknown }).event === 'string'
+        ) {
+          const coreEvent = raw as CoreEvent;
+          for (const handler of this.subscribers) {
+            handler(coreEvent);
+          }
+        } else {
+          if (!TauriCoreClient.hasWarnedMismatch) {
+            TauriCoreClient.hasWarnedMismatch = true;
+            console.warn('[TauriCoreClient] Received unexpected wire event shape:', raw);
+          }
         }
       });
     } catch (err) {
@@ -116,6 +133,7 @@ class TauriCoreClient implements CoreClient {
 // Realistic Mock Core Client for Offline Browser Dev & Playwright E2E Tests
 // ---------------------------------------------------------------------------
 export class MockCoreClient implements CoreClient {
+  readonly isMock = true;
   private subscribers = new Set<(event: CoreEvent) => void>();
   private snapshot: InitialStateSnapshot;
 
@@ -921,6 +939,10 @@ export class MockCoreClient implements CoreClient {
 // ---------------------------------------------------------------------------
 let instance: CoreClient | null = null;
 
+export function setCoreClient(client: CoreClient | null): void {
+  instance = client;
+}
+
 export function getCoreClient(): CoreClient {
   if (!instance) {
     if (isTauriEnvironment()) {
@@ -932,4 +954,29 @@ export function getCoreClient(): CoreClient {
   return instance;
 }
 
-export const coreClient: CoreClient = getCoreClient();
+export const coreClient: CoreClient = {
+  get isMock() {
+    return getCoreClient().isMock;
+  },
+  dispatch(...args: any[]) {
+    return (getCoreClient().dispatch as any)(...args);
+  },
+  subscribe(handler) {
+    return getCoreClient().subscribe(handler);
+  },
+  revealInFolder(path) {
+    return getCoreClient().revealInFolder(path);
+  },
+  openFile(path) {
+    return getCoreClient().openFile(path);
+  },
+  pickDirectory() {
+    return getCoreClient().pickDirectory();
+  },
+  getSnapshot() {
+    return getCoreClient().getSnapshot?.();
+  },
+  simulateTick() {
+    return getCoreClient().simulateTick?.();
+  },
+};
