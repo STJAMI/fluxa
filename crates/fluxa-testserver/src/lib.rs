@@ -24,6 +24,90 @@ fn full_body(bytes: impl Into<Bytes>) -> RespBody {
     Full::new(bytes.into()).boxed()
 }
 
+pub const DEFAULT_TEST_FILE_SIZE: u64 = 52_428_800; // 50 MiB
+
+struct ChannelBody(tokio::sync::mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.0.poll_recv(cx) {
+            std::task::Poll::Ready(Some(bytes)) => std::task::Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+fn make_streaming_body(
+    start: u64,
+    len: usize,
+    throttle_bps: u64,
+) -> RespBody {
+    if throttle_bps == 0 && len <= 1024 * 1024 {
+        return full_body(generate_deterministic_range(start, len));
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    tokio::spawn(async move {
+        let chunk_size = if throttle_bps > 0 {
+            ((throttle_bps / 20) as usize).clamp(1024, 65536)
+        } else {
+            65536
+        };
+        let mut sent = 0usize;
+        while sent < len {
+            let this_chunk = (len - sent).min(chunk_size);
+            let data = generate_deterministic_range(start + sent as u64, this_chunk);
+            if tx.send(Bytes::from(data)).await.is_err() {
+                break;
+            }
+            sent += this_chunk;
+            if throttle_bps > 0 {
+                let delay_micros = (this_chunk as u64 * 1_000_000) / throttle_bps;
+                if delay_micros > 0 {
+                    tokio::time::sleep(Duration::from_micros(delay_micros)).await;
+                }
+            }
+        }
+    });
+    ChannelBody(rx).boxed()
+}
+
+fn make_chunked_body(
+    len: usize,
+    throttle_bps: u64,
+) -> RespBody {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    tokio::spawn(async move {
+        let chunk_size = if throttle_bps > 0 {
+            ((throttle_bps / 20) as usize).clamp(512, 65536)
+        } else {
+            512
+        };
+        let mut sent = 0usize;
+        while sent < len {
+            let this_chunk = (len - sent).min(chunk_size);
+            let data = generate_deterministic_range(sent as u64, this_chunk);
+            if tx.send(Bytes::from(data)).await.is_err() {
+                break;
+            }
+            sent += this_chunk;
+            if throttle_bps > 0 {
+                let delay_micros = (this_chunk as u64 * 1_000_000) / throttle_bps;
+                if delay_micros > 0 {
+                    tokio::time::sleep(Duration::from_micros(delay_micros)).await;
+                }
+            }
+        }
+    });
+    ChannelBody(rx).boxed()
+}
+
 /// Deterministic byte value at offset `offset` so arbitrary-size files (up to multi-GB)
 /// can be synthesized without allocating full buffers in memory.
 #[inline]
@@ -69,6 +153,7 @@ pub struct HarnessControl {
     pub link_expired: AtomicBool,
     pub expire_after_n_ranges: AtomicUsize,
     pub throttle_chunk_delay_ms: AtomicU64,
+    pub throttle_bps: AtomicU64,
 }
 
 pub struct TestServerHandle {
@@ -79,10 +164,15 @@ pub struct TestServerHandle {
 
 impl TestServerHandle {
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        Self::start_on(0).await
+    }
+
+    pub async fn start_on(port: u16) -> Self {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = TcpListener::bind(addr)
             .await
-            .expect("bind local test server");
-        let addr = listener.local_addr().expect("local addr");
+            .unwrap_or_else(|e| panic!("bind local test server to {addr}: {e}"));
+        let actual_addr = listener.local_addr().expect("local addr");
         let control = Arc::new(HarnessControl::default());
         control.etag_version.store(1, Ordering::SeqCst);
 
@@ -99,7 +189,7 @@ impl TestServerHandle {
                         let ctrl = Arc::clone(&ctrl_clone);
                         tokio::spawn(async move {
                             let svc = service_fn(move |req| {
-                                handle_request(req, Arc::clone(&ctrl), addr)
+                                handle_request(req, Arc::clone(&ctrl), actual_addr)
                             });
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .keep_alive(true)
@@ -112,7 +202,7 @@ impl TestServerHandle {
         });
 
         Self {
-            addr,
+            addr: actual_addr,
             control,
             shutdown_tx: Some(shutdown_tx),
         }
@@ -200,52 +290,44 @@ async fn handle_request(
 
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match segments.as_slice() {
+        ["range"] => {
+            serve_range_endpoint(&req, &method, DEFAULT_TEST_FILE_SIZE, &ctrl, false).await
+        }
         ["range", size_s] => {
-            let size: u64 = size_s.parse().unwrap_or(1024);
+            let size: u64 = size_s.parse().unwrap_or(DEFAULT_TEST_FILE_SIZE);
             serve_range_endpoint(&req, &method, size, &ctrl, false).await
         }
+        ["flaky"] => {
+            serve_range_endpoint(&req, &method, DEFAULT_TEST_FILE_SIZE, &ctrl, true).await
+        }
         ["flaky", size_s] => {
-            let size: u64 = size_s.parse().unwrap_or(1024);
+            let size: u64 = size_s.parse().unwrap_or(DEFAULT_TEST_FILE_SIZE);
             serve_range_endpoint(&req, &method, size, &ctrl, true).await
         }
+        ["norange"] => {
+            serve_norange_endpoint(&method, DEFAULT_TEST_FILE_SIZE, &ctrl)
+        }
         ["norange", size_s] => {
-            let size: u64 = size_s.parse().unwrap_or(1024);
-            let body = if method == Method::HEAD {
-                Vec::new()
-            } else {
-                generate_deterministic_range(0, size as usize)
-            };
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Length", size.to_string())
-                .header("Accept-Ranges", "none")
-                .header("Content-Type", "application/octet-stream")
-                .header(
-                    "Content-Disposition",
-                    format!("attachment; filename=\"norange-{size}.bin\""),
-                )
-                .body(full_body(body))
-                .unwrap())
+            let size: u64 = size_s.parse().unwrap_or(DEFAULT_TEST_FILE_SIZE);
+            serve_norange_endpoint(&method, size, &ctrl)
+        }
+        ["chunked"] => {
+            serve_chunked_endpoint(&method, DEFAULT_TEST_FILE_SIZE, &ctrl)
         }
         ["chunked", size_s] => {
-            let size: u64 = size_s.parse().unwrap_or(1024);
-            if method == Method::HEAD {
-                // Streaming endpoints without known size refuse HEAD so prober falls back to GET
-                return Ok(Response::builder()
-                    .status(StatusCode::METHOD_NOT_ALLOWED)
-                    .body(full_body(Bytes::new()))
-                    .unwrap());
-            }
-            let data = generate_deterministic_range(0, size as usize);
-            let chunks: Vec<Bytes> = data
-                .chunks(512)
-                .map(Bytes::copy_from_slice)
-                .collect();
-            let stream_body = ChunkedDataBody(chunks.into_iter()).boxed();
+            let size: u64 = size_s.parse().unwrap_or(DEFAULT_TEST_FILE_SIZE);
+            serve_chunked_endpoint(&method, size, &ctrl)
+        }
+        ["reset"] => {
+            ctrl.drop_first_n_ranges.store(2, Ordering::SeqCst);
+            ctrl.truncate_first_n_ranges.store(2, Ordering::SeqCst);
+            ctrl.expire_after_n_ranges.store(3, Ordering::SeqCst);
+            ctrl.link_expired.store(false, Ordering::SeqCst);
+            ctrl.transient_503_count.store(0, Ordering::SeqCst);
             Ok(Response::builder()
                 .status(StatusCode::OK)
-                .header("Content-Type", "application/octet-stream")
-                .body(stream_body)
+                .header("Content-Type", "text/plain")
+                .body(full_body(&b"Test server harness state reset.\n"[..]))
                 .unwrap())
         }
         ["redirect", hops_s, size_s] => {
@@ -291,8 +373,12 @@ async fn handle_request(
                 .insert("ETag", HeaderValue::from_str(&current_etag).unwrap());
             Ok(resp)
         }
-        ["expiring", size_s] => {
-            let size: u64 = size_s.parse().unwrap_or(1024);
+        ["expiring"] | ["expiring", _] => {
+            let size: u64 = if segments.len() > 1 {
+                segments[1].parse().unwrap_or(DEFAULT_TEST_FILE_SIZE)
+            } else {
+                DEFAULT_TEST_FILE_SIZE
+            };
             let cookie_ok = req
                 .headers()
                 .get("cookie")
@@ -436,18 +522,51 @@ async fn handle_request(
     }
 }
 
-struct ChunkedDataBody(std::vec::IntoIter<Bytes>);
+fn serve_norange_endpoint(
+    method: &Method,
+    size: u64,
+    ctrl: &Arc<HarnessControl>,
+) -> Result<Response<RespBody>, Infallible> {
+    let body = if method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        make_streaming_body(0, size as usize, ctrl.throttle_bps.load(Ordering::SeqCst))
+    };
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Length", size.to_string())
+        .header("Accept-Ranges", "none")
+        .header("Content-Type", "application/octet-stream")
+        .header(
+            "Content-Disposition",
+            format!("attachment; filename=\"norange-{size}.bin\""),
+        )
+        .body(body)
+        .unwrap())
+}
 
-impl hyper::body::Body for ChunkedDataBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        std::task::Poll::Ready(self.0.next().map(|b| Ok(Frame::data(b))))
+fn serve_chunked_endpoint(
+    method: &Method,
+    size: u64,
+    ctrl: &Arc<HarnessControl>,
+) -> Result<Response<RespBody>, Infallible> {
+    if method == Method::HEAD {
+        // Streaming endpoints without known size refuse HEAD so prober falls back to GET
+        return Ok(Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .body(full_body(Bytes::new()))
+            .unwrap());
     }
+    let body = make_chunked_body(size as usize, ctrl.throttle_bps.load(Ordering::SeqCst));
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/octet-stream")
+        .header(
+            "Content-Disposition",
+            format!("attachment; filename=\"chunked-{size}.bin\""),
+        )
+        .body(body)
+        .unwrap())
 }
 
 async fn serve_range_endpoint(
@@ -460,6 +579,7 @@ async fn serve_range_endpoint(
     let etag = format!("\"etag-v1-{total_size}\"");
     let last_mod = "Wed, 11 Nov 2026 12:00:00 GMT";
     let disp = format!("attachment; filename=\"test-{total_size}.bin\"");
+    let throttle_bps = ctrl.throttle_bps.load(Ordering::SeqCst);
 
     if *method == Method::HEAD {
         return Ok(Response::builder()
@@ -521,7 +641,7 @@ async fn serve_range_endpoint(
                         .is_ok()
                     {
                         let half_len = (len / 2).max(1);
-                        let partial = generate_deterministic_range(start, half_len);
+                        let partial = make_streaming_body(start, half_len, throttle_bps);
                         return Ok(Response::builder()
                             .status(StatusCode::PARTIAL_CONTENT)
                             .header("Accept-Ranges", "bytes")
@@ -532,13 +652,13 @@ async fn serve_range_endpoint(
                             .header("ETag", &etag)
                             .header("Last-Modified", last_mod)
                             .header("Content-Type", "application/octet-stream")
-                            .body(full_body(partial))
+                            .body(partial)
                             .unwrap());
                     }
                 }
             }
 
-            let body = generate_deterministic_range(start, len);
+            let body = make_streaming_body(start, len, throttle_bps);
             return Ok(Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header("Content-Length", len.to_string())
@@ -551,7 +671,7 @@ async fn serve_range_endpoint(
                 .header("Last-Modified", last_mod)
                 .header("Content-Type", "application/octet-stream")
                 .header("Content-Disposition", &disp)
-                .body(full_body(body))
+                .body(body)
                 .unwrap());
         } else {
             return Ok(Response::builder()
@@ -562,7 +682,7 @@ async fn serve_range_endpoint(
         }
     }
 
-    let body = generate_deterministic_range(0, total_size as usize);
+    let body = make_streaming_body(0, total_size as usize, throttle_bps);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Length", total_size.to_string())
@@ -571,7 +691,7 @@ async fn serve_range_endpoint(
         .header("Last-Modified", last_mod)
         .header("Content-Type", "application/octet-stream")
         .header("Content-Disposition", &disp)
-        .body(full_body(body))
+        .body(body)
         .unwrap())
 }
 
@@ -588,5 +708,96 @@ mod tests {
         assert_eq!(&full[..512], part_a.as_slice());
         assert_eq!(&full[512..], part_b.as_slice());
         assert!(server.url("/range/1024").starts_with("http://127.0.0.1:"));
+    }
+
+    #[tokio::test]
+    async fn harness_serves_all_required_ui_test_endpoints() {
+        let server = TestServerHandle::start().await;
+        let client = reqwest::Client::new();
+
+        // 1. /range and /range/<bytes>
+        let res = client.head(server.url("/range")).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("content-length")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            DEFAULT_TEST_FILE_SIZE.to_string()
+        );
+
+        let res = client
+            .get(server.url("/range/2048"))
+            .header("range", "bytes=0-1023")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let bytes = res.bytes().await.unwrap();
+        assert_eq!(bytes.len(), 1024);
+        assert_eq!(&bytes[..], &generate_deterministic_range(0, 1024)[..]);
+
+        // 2. /norange
+        let res = client.get(server.url("/norange/512")).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            res.headers().get("accept-ranges").unwrap().to_str().unwrap(),
+            "none"
+        );
+        let bytes = res.bytes().await.unwrap();
+        assert_eq!(bytes.len(), 512);
+
+        // 3. /chunked
+        let res = client.get(server.url("/chunked/512")).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert!(res.headers().get("content-length").is_none());
+        let bytes = res.bytes().await.unwrap();
+        assert_eq!(bytes.len(), 512);
+
+        // 4. /flaky (drops initial range)
+        server.control.drop_first_n_ranges.store(1, Ordering::SeqCst);
+        let res = client
+            .get(server.url("/flaky/1024"))
+            .header("range", "bytes=0-511")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        // Second attempt succeeds
+        let res = client
+            .get(server.url("/flaky/1024"))
+            .header("range", "bytes=0-511")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+
+        // 5. /expiring (expires after N ranges)
+        server.control.expire_after_n_ranges.store(1, Ordering::SeqCst);
+        let res = client
+            .get(server.url("/expiring/1024"))
+            .header("range", "bytes=0-511")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let res = client
+            .get(server.url("/expiring/1024"))
+            .header("range", "bytes=512-1023")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 6. Throttling
+        server.control.throttle_bps.store(100_000, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        let res = client.get(server.url("/range/30000")).send().await.unwrap();
+        let bytes = res.bytes().await.unwrap();
+        assert_eq!(bytes.len(), 30000);
+        let elapsed = t0.elapsed();
+        // 30,000 bytes at 100,000 bytes/s should take at least ~200ms
+        assert!(elapsed >= Duration::from_millis(150), "Elapsed: {:?}", elapsed);
     }
 }
