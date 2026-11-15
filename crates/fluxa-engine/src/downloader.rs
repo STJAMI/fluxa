@@ -296,7 +296,7 @@ pub async fn run_http_download_job<FProgress, FPersist>(
     on_state_persist: FPersist,
 ) -> FluxaResult<JobOutcome>
 where
-    FProgress: FnMut(u64, u64, Vec<SegmentView>) + Send + 'static,
+    FProgress: FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send + 'static,
     FPersist: FnMut(&[SegmentRecord]) + Send + 'static,
 {
     let part_path = cfg.part_path();
@@ -316,7 +316,7 @@ where
         .await;
     }
 
-    let progress_cb: Arc<Mutex<Box<dyn FnMut(u64, u64, Vec<SegmentView>) + Send>>> =
+    let progress_cb: Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>> =
         Arc::new(Mutex::new(Box::new(on_progress)));
 
     let total_size = cfg.total_size.unwrap();
@@ -355,18 +355,38 @@ where
     let progress_for_ticker = Arc::clone(&progress_cb);
 
     let ticker_handle = tokio::spawn(async move {
-        let mut last_tick = Instant::now();
+        let mut history: std::collections::VecDeque<(Instant, u64)> =
+            std::collections::VecDeque::new();
+        let mut window_bytes = 0u64;
+
         while !done_for_ticker.load(Ordering::SeqCst)
             && !ctrl_for_ticker.is_paused()
             && !ctrl_for_ticker.is_cancelled()
         {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let now = Instant::now();
-            let dt = now.duration_since(last_tick).as_secs_f64().max(0.001);
-            last_tick = now;
-
             let delta = bytes_for_ticker.swap(0, Ordering::SeqCst);
-            let speed_bps = ((delta as f64) / dt) as u64;
+
+            history.push_back((now, delta));
+            window_bytes += delta;
+
+            let cutoff = now.checked_sub(Duration::from_millis(2000)).unwrap_or(now);
+            while let Some(&(t, b)) = history.front() {
+                if t < cutoff && history.len() > 1 {
+                    window_bytes = window_bytes.saturating_sub(b);
+                    history.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            let window_duration = if let Some(&(first_t, _)) = history.front() {
+                now.duration_since(first_t).as_secs_f64().max(0.1)
+            } else {
+                0.1
+            };
+
+            let speed_bps = ((window_bytes as f64) / window_duration) as u64;
 
             let (total_downloaded, views, snapshot_for_db) = {
                 let guard = state_for_ticker.lock();
@@ -387,7 +407,7 @@ where
             };
 
             (persist_for_ticker.lock())(&snapshot_for_db);
-            (progress_for_ticker.lock())(total_downloaded, speed_bps, views);
+            (progress_for_ticker.lock())("ticker", total_downloaded, speed_bps, views);
         }
         let final_segs = state_for_ticker.lock().segments.clone();
         (persist_for_ticker.lock())(&final_segs);
@@ -494,7 +514,7 @@ async fn worker_loop(
     urls: Arc<Vec<String>>,
     bytes_counter: Arc<AtomicU64>,
     persist_cb: Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
-    progress_cb: Arc<Mutex<Box<dyn FnMut(u64, u64, Vec<SegmentView>) + Send>>>,
+    progress_cb: Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>>,
 ) {
     let Ok(client) = build_job_http_client(&cfg) else {
         return;
@@ -627,7 +647,7 @@ async fn download_segment_attempt(
     control: &JobControlHandle,
     bytes_counter: &Arc<AtomicU64>,
     persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
-    progress_cb: &Arc<Mutex<Box<dyn FnMut(u64, u64, Vec<SegmentView>) + Send>>>,
+    progress_cb: &Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>>,
 ) -> FluxaResult<()> {
     let mut req = client
         .get(target_url)
@@ -857,12 +877,12 @@ async fn download_segment_attempt(
 fn sync_flushed_progress(
     state: &Arc<Mutex<SharedSegmentState>>,
     persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
-    progress_cb: &Arc<Mutex<Box<dyn FnMut(u64, u64, Vec<SegmentView>) + Send>>>,
+    _progress_cb: &Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>>,
     seg_idx: u32,
     flushed_offset: u64,
     seg_speed: Option<u64>,
 ) -> bool {
-    let (reached_end, snapshot, total_dl, views) = {
+    let (reached_end, snapshot) = {
         let mut guard = state.lock();
         if let Some(spd) = seg_speed {
             guard.active_by_idx.insert(seg_idx, spd);
@@ -874,23 +894,9 @@ fn sync_flushed_progress(
         } else {
             true
         };
-        let total_dl: u64 = guard.segments.iter().map(|s| s.downloaded).sum();
-        let views: Vec<SegmentView> = guard
-            .segments
-            .iter()
-            .map(|s| SegmentView {
-                idx: s.idx,
-                start: s.start,
-                end: s.end,
-                downloaded: s.downloaded,
-                active: guard.active_by_idx.contains_key(&s.idx),
-                speed_bps: guard.active_by_idx.get(&s.idx).copied().unwrap_or(0),
-            })
-            .collect();
-        (done, guard.segments.clone(), total_dl, views)
+        (done, guard.segments.clone())
     };
     (persist_cb.lock())(&snapshot);
-    (progress_cb.lock())(total_dl, seg_speed.unwrap_or(0), views);
     reached_end
 }
 
@@ -902,7 +908,7 @@ async fn run_single_stream_job<FProgress>(
     persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
 ) -> FluxaResult<JobOutcome>
 where
-    FProgress: FnMut(u64, u64, Vec<SegmentView>),
+    FProgress: FnMut(&'static str, u64, u64, Vec<SegmentView>),
 {
     let part_path = cfg.part_path();
     let final_path = cfg.final_path();
@@ -913,6 +919,13 @@ where
         FluxaError::Network(format!("{e} (source: {:?})", std::error::Error::source(&e)))
     })?;
 
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
+        return Err(FluxaError::LinkExpired {
+            status: status.as_u16(),
+            url: cfg.url.clone(),
+        });
+    }
     if !resp.status().is_success() {
         return Err(FluxaError::HttpStatus {
             status: resp.status().as_u16(),
@@ -923,7 +936,11 @@ where
     let mut write_buf = SegmentWriteBuffer::new(writer.clone(), 0, CRASH_SAFE_FLUSH_BYTES);
     let mut stream = resp.bytes_stream();
     let mut offset = 0u64;
-    let start_instant = Instant::now();
+    let mut history: std::collections::VecDeque<(Instant, u64)> =
+        std::collections::VecDeque::new();
+    let mut window_bytes = 0u64;
+    let mut last_emit = Instant::now();
+    let mut last_speed = 0u64;
 
     while let Some(chunk_res) = stream.next().await {
         if control.is_cancelled() {
@@ -935,25 +952,66 @@ where
             break;
         }
         let chunk = chunk_res.map_err(|e| FluxaError::Network(e.to_string()))?;
+        let chunk_len = chunk.len() as u64;
         limiter.acquire(chunk.len()).await;
         write_buf.push(&chunk)?;
         write_buf.flush()?;
-        offset += chunk.len() as u64;
-        let dt = start_instant.elapsed().as_secs_f64().max(0.001);
-        let speed = ((offset as f64) / dt) as u64;
-        on_progress(
-            offset,
-            speed,
-            vec![SegmentView {
-                idx: 0,
-                start: 0,
-                end: cfg.total_size.unwrap_or(offset).saturating_sub(1),
-                downloaded: offset,
-                active: true,
-                speed_bps: speed,
-            }],
-        );
+        offset += chunk_len;
+
+        let now = Instant::now();
+        history.push_back((now, chunk_len));
+        window_bytes += chunk_len;
+
+        let cutoff = now.checked_sub(Duration::from_millis(2000)).unwrap_or(now);
+        while let Some(&(t, b)) = history.front() {
+            if t < cutoff && history.len() > 1 {
+                window_bytes = window_bytes.saturating_sub(b);
+                history.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let window_duration = if let Some(&(first_t, _)) = history.front() {
+            now.duration_since(first_t).as_secs_f64().max(0.1)
+        } else {
+            0.1
+        };
+        let speed = ((window_bytes as f64) / window_duration) as u64;
+        last_speed = speed;
+
+        if now.duration_since(last_emit) >= Duration::from_millis(100) {
+            last_emit = now;
+            on_progress(
+                "single_stream",
+                offset,
+                speed,
+                vec![SegmentView {
+                    idx: 0,
+                    start: 0,
+                    end: cfg.total_size.unwrap_or(offset).saturating_sub(1),
+                    downloaded: offset,
+                    active: true,
+                    speed_bps: speed,
+                }],
+            );
+        }
     }
+
+    write_buf.flush()?;
+    on_progress(
+        "single_stream",
+        offset,
+        last_speed,
+        vec![SegmentView {
+            idx: 0,
+            start: 0,
+            end: cfg.total_size.unwrap_or(offset).saturating_sub(1),
+            downloaded: offset,
+            active: false,
+            speed_bps: last_speed,
+        }],
+    );
 
     write_buf.flush()?;
     let seg_rec = vec![SegmentRecord {
@@ -1060,7 +1118,7 @@ mod tests {
             None,
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             |_| {},
         )
         .await
@@ -1100,7 +1158,7 @@ mod tests {
             None,
             throttled,
             ctrl,
-            move |downloaded, _, _| {
+            move |_, downloaded, _, _| {
                 if downloaded >= 256 * 1024 {
                     ctrl_pause.pause();
                 }
@@ -1121,7 +1179,7 @@ mod tests {
             Some(paused_outcome.segments.clone()),
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             |_| {},
         )
         .await
@@ -1163,7 +1221,7 @@ mod tests {
             None,
             throttled,
             ctrl,
-            move |downloaded, _, _| {
+            move |_, downloaded, _, _| {
                 if downloaded >= 512 * 1024 {
                     ctrl_kill.cancel();
                 }
@@ -1192,7 +1250,7 @@ mod tests {
             Some(saved_segments),
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             |_| {},
         )
         .await
@@ -1232,7 +1290,7 @@ mod tests {
             None,
             throttled,
             ctrl,
-            move |downloaded, _, _| {
+            move |_, downloaded, _, _| {
                 if downloaded >= 256 * 1024 {
                     ctrl_pause.pause();
                 }
@@ -1256,7 +1314,7 @@ mod tests {
             Some(paused_outcome.segments),
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             |_| {},
         )
         .await
@@ -1298,7 +1356,7 @@ mod tests {
             None,
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             move |segs| {
                 *persisted_writer.lock() = segs.to_vec();
             },
@@ -1328,7 +1386,7 @@ mod tests {
             Some(saved_segments),
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             |_| {},
         )
         .await
@@ -1367,7 +1425,7 @@ mod tests {
             None,
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             |_| {},
         )
         .await
@@ -1457,7 +1515,7 @@ mod tests {
             None,
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             |_| {},
         )
         .await
@@ -1528,7 +1586,7 @@ mod tests {
             None,
             HierarchicalLimiter::default(),
             JobControlHandle::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             |_| {},
         )
         .await

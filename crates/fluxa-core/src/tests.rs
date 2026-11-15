@@ -1131,3 +1131,217 @@ async fn test_20_expired_403_and_cert_errors_do_not_retry() {
     assert!(cert_err.is_non_retryable());
     assert!(!cert_err.is_transient_network_error());
 }
+
+// 21. Step 1: 10s throttled download to collect call site statistics in fluxa.log
+#[tokio::test]
+async fn test_21_step1_throttled_download_log_verification() {
+    let server = TestServerHandle::start().await;
+    // 2 MB/s throttle: 2 * 1024 * 1024 B/s
+    server.control.throttle_bps.store(2 * 1024 * 1024, Ordering::SeqCst);
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // 20 MB file at 2 MB/s takes 10s
+    let size = 20 * 1024 * 1024u64;
+    let url = server.url(&format!("/range/{size}"));
+    let mut req = sample_request(&url, "throttled_10s.bin", &tmp);
+    req.known_size = Some(size);
+    req.start_mode = StartMode::StartNow;
+
+    let item = mgr.add_download(req).await.expect("add download");
+
+    // Run for 10 seconds
+    let start = tokio::time::Instant::now();
+    let run_duration = Duration::from_secs(10);
+    while tokio::time::Instant::now() - start < run_duration {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Pause download to stop workers
+    mgr.pause_download(&item.id).expect("pause download");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Read fluxa.log and inspect the recorded progress callback logs
+    let log_path = tmp.path().join("logs").join("fluxa.log");
+    if log_path.exists() {
+        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let mut sync_flushed_zero_lines = 0;
+        let mut sync_flushed_total = 0;
+        let mut ticker_zero_lines = 0;
+        let mut ticker_total = 0;
+        for line in content.lines() {
+            if line.contains("[ProgressCallbackLog]") {
+                if line.contains("site=sync_flushed_progress") {
+                    sync_flushed_total += 1;
+                    if line.contains("speed_bps=0") {
+                        sync_flushed_zero_lines += 1;
+                    }
+                }
+                if line.contains("site=ticker") {
+                    ticker_total += 1;
+                    if line.contains("speed_bps=0") {
+                        ticker_zero_lines += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("=== STEP 1 LOG STATS ===");
+        eprintln!("Logged from ticker: total={}, zero={}", ticker_total, ticker_zero_lines);
+        eprintln!("Logged from sync_flushed_progress: total={}, zero={}", sync_flushed_total, sync_flushed_zero_lines);
+        eprintln!("========================");
+    }
+}
+
+// 22. Regression Test: Segmented download at 2 MB/s has stable speed and no 0 speed diffs
+#[tokio::test]
+async fn test_22_throttled_segmented_speed_stability() {
+    let server = TestServerHandle::start().await;
+    let throttle = 2 * 1024 * 1024u64; // 2 MB/s
+    server.control.throttle_bps.store(throttle, Ordering::SeqCst);
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let size = 20 * 1024 * 1024u64; // 20 MB
+    let url = server.url(&format!("/range/{size}"));
+    let mut req = sample_request(&url, "throttled_segmented.bin", &tmp);
+    req.known_size = Some(size);
+    req.start_mode = StartMode::StartNow;
+
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let start = tokio::time::Instant::now();
+    let test_duration = Duration::from_secs(6);
+    let warmup_duration = Duration::from_secs(3);
+
+    let mut post_warmup_diffs = Vec::new();
+
+    while tokio::time::Instant::now() - start < test_duration {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::ProgressBatch(batch)) = event {
+                    for d in batch.diffs {
+                        if d.id == item.id && d.status == DownloadStatus::Downloading {
+                            if tokio::time::Instant::now() - start >= warmup_duration {
+                                post_warmup_diffs.push(d);
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+
+    assert!(!post_warmup_diffs.is_empty(), "must have received diffs after 3s warmup");
+
+    let zero_count = post_warmup_diffs.iter().filter(|d| d.speed_bps == 0).count();
+    let min_expected = (throttle as f64 * 0.75) as u64; // -25%
+    let max_expected = (throttle as f64 * 1.25) as u64; // +25%
+
+    let in_range_count = post_warmup_diffs
+        .iter()
+        .filter(|d| d.speed_bps >= min_expected && d.speed_bps <= max_expected)
+        .count();
+
+    let in_range_pct = (in_range_count as f64) / (post_warmup_diffs.len() as f64);
+
+    assert_eq!(zero_count, 0, "no diffs should have speed 0 while Downloading after warmup, but got {zero_count}/{}", post_warmup_diffs.len());
+    assert!(in_range_pct >= 0.90, "at least 90% of diffs must be within 25% of throttle (got {:.1}%)", in_range_pct * 100.0);
+}
+
+// 23. Regression Test: Worker-path update cannot replace a nonzero speed with zero
+#[test]
+fn test_23_worker_path_update_cannot_replace_nonzero_speed_with_zero() {
+    let batcher = EventBatcher::new();
+    // 1. Ticker reports nonzero speed
+    batcher.record_diff(ProgressDiff {
+        id: "dl-test".into(),
+        revision: 1,
+        downloaded: 100_000,
+        size: Some(1_000_000),
+        speed_bps: 2_000_000,
+        eta_secs: Some(1),
+        status: DownloadStatus::Downloading,
+        error: None,
+        segments: Vec::new(),
+    });
+
+    // 2. Worker path reports updated bytes with speed 0
+    batcher.record_diff(ProgressDiff {
+        id: "dl-test".into(),
+        revision: 2,
+        downloaded: 132_000,
+        size: Some(1_000_000),
+        speed_bps: 0,
+        eta_secs: None,
+        status: DownloadStatus::Downloading,
+        error: None,
+        segments: Vec::new(),
+    });
+
+    let Some(CoreEvent::ProgressBatch(batch)) = batcher.flush_batch() else {
+        panic!("expected ProgressBatch");
+    };
+    assert_eq!(batch.diffs.len(), 1);
+    let diff = &batch.diffs[0];
+    assert_eq!(diff.downloaded, 132_000);
+    assert_eq!(diff.speed_bps, 2_000_000, "worker path update must NEVER replace nonzero speed with zero");
+}
+
+// 24. Regression Test: Throttled /norange (single stream) download speed stability
+#[tokio::test]
+async fn test_24_throttled_norange_single_stream_speed_stability() {
+    let server = TestServerHandle::start().await;
+    let throttle = 2 * 1024 * 1024u64; // 2 MB/s
+    server.control.throttle_bps.store(throttle, Ordering::SeqCst);
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let size = 20 * 1024 * 1024u64; // 20 MB
+    let url = server.url(&format!("/norange/{size}"));
+    let mut req = sample_request(&url, "throttled_norange.bin", &tmp);
+    req.start_mode = StartMode::StartNow;
+
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let start = tokio::time::Instant::now();
+    let test_duration = Duration::from_secs(6);
+    let warmup_duration = Duration::from_secs(3);
+
+    let mut post_warmup_diffs = Vec::new();
+
+    while tokio::time::Instant::now() - start < test_duration {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::ProgressBatch(batch)) = event {
+                    for d in batch.diffs {
+                        if d.id == item.id && d.status == DownloadStatus::Downloading {
+                            if tokio::time::Instant::now() - start >= warmup_duration {
+                                post_warmup_diffs.push(d);
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+
+    assert!(!post_warmup_diffs.is_empty(), "must have received diffs after 3s warmup");
+
+    let zero_count = post_warmup_diffs.iter().filter(|d| d.speed_bps == 0).count();
+    let min_expected = (throttle as f64 * 0.75) as u64; // -25%
+    let max_expected = (throttle as f64 * 1.25) as u64; // +25%
+
+    let in_range_count = post_warmup_diffs
+        .iter()
+        .filter(|d| d.speed_bps >= min_expected && d.speed_bps <= max_expected)
+        .count();
+
+    let in_range_pct = (in_range_count as f64) / (post_warmup_diffs.len() as f64);
+
+    assert_eq!(zero_count, 0, "no diffs should have speed 0 while Downloading after warmup, but got {zero_count}/{}", post_warmup_diffs.len());
+    assert!(in_range_pct >= 0.90, "at least 90% of diffs must be within 25% of throttle (got {:.1}%)", in_range_pct * 100.0);
+}

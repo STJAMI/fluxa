@@ -19,10 +19,39 @@ impl EventBatcher {
         Self::default()
     }
 
-    /// Records or overwrites the latest progress diff for `diff.id`.
+    /// Records or updates the latest progress diff for `diff.id`.
     /// Never emits directly on chunk boundaries.
+    /// A worker-path update cannot replace a nonzero speed with 0 while Downloading.
     pub fn record_diff(&self, diff: ProgressDiff) {
-        self.pending.lock().insert(diff.id.clone(), diff);
+        let mut guard = self.pending.lock();
+        if let Some(existing) = guard.get_mut(&diff.id) {
+            let preserved_speed = if diff.speed_bps == 0
+                && diff.status == DownloadStatus::Downloading
+                && existing.speed_bps > 0
+            {
+                existing.speed_bps
+            } else {
+                diff.speed_bps
+            };
+            let preserved_eta = if diff.eta_secs.is_none()
+                && diff.status == DownloadStatus::Downloading
+                && preserved_speed > 0
+            {
+                existing.eta_secs
+            } else {
+                diff.eta_secs
+            };
+            existing.revision = diff.revision;
+            existing.downloaded = diff.downloaded;
+            existing.size = diff.size.or(existing.size);
+            existing.speed_bps = preserved_speed;
+            existing.eta_secs = preserved_eta;
+            existing.status = diff.status;
+            existing.error = diff.error;
+            existing.segments = diff.segments;
+        } else {
+            guard.insert(diff.id.clone(), diff);
+        }
     }
 
     /// Flushes all pending diffs into a single `CoreEvent::ProgressBatch` if any diffs exist.

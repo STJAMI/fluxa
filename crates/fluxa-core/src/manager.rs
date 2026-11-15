@@ -11,7 +11,7 @@ use chrono::Utc;
 use fluxa_common::{
     AddDownloadRequest, ConflictPolicy, CoreCommand, CoreEvent, DownloadId, DownloadItem,
     DownloadKind, DownloadStatus, FluxaError, FluxaResult, InitialStateSnapshot, ProgressDiff,
-    SniffedMediaItem, StartMode, StreamMode,
+    SegmentView, SniffedMediaItem, StartMode, StreamMode,
 };
 use fluxa_engine::{
     classify_download_kind, compute_file_checksum, filename_from_url, probe_url,
@@ -540,7 +540,52 @@ impl CoreManager {
                     existing_segs,
                     limiter,
                     ctrl.clone(),
-                    move |downloaded, speed_bps, segments| {
+                    move |call_site, downloaded, speed_bps, segments| {
+                        use std::sync::atomic::{AtomicU64, Ordering};
+                        static TICKER_COUNT: AtomicU64 = AtomicU64::new(0);
+                        static TICKER_ZERO: AtomicU64 = AtomicU64::new(0);
+                        static SYNC_COUNT: AtomicU64 = AtomicU64::new(0);
+                        static SYNC_ZERO: AtomicU64 = AtomicU64::new(0);
+                        static SINGLE_COUNT: AtomicU64 = AtomicU64::new(0);
+                        static SINGLE_ZERO: AtomicU64 = AtomicU64::new(0);
+                        static TOTAL_CALLS: AtomicU64 = AtomicU64::new(0);
+
+                        match call_site {
+                            "ticker" => {
+                                TICKER_COUNT.fetch_add(1, Ordering::Relaxed);
+                                if speed_bps == 0 {
+                                    TICKER_ZERO.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            "sync_flushed_progress" => {
+                                SYNC_COUNT.fetch_add(1, Ordering::Relaxed);
+                                if speed_bps == 0 {
+                                    SYNC_ZERO.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            "single_stream" => {
+                                SINGLE_COUNT.fetch_add(1, Ordering::Relaxed);
+                                if speed_bps == 0 {
+                                    SINGLE_ZERO.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            _ => {}
+                        }
+
+                        let total = TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
+                        if total < 5 || total % 20 == 0 || speed_bps == 0 {
+                            crate::log_info!(
+                                "[ProgressCallbackLog] site={} speed_bps={} dl={} | counts: ticker={}/{} (zero/tot), sync_flushed={}/{} (zero/tot)",
+                                call_site,
+                                speed_bps,
+                                downloaded,
+                                TICKER_ZERO.load(Ordering::Relaxed),
+                                TICKER_COUNT.load(Ordering::Relaxed),
+                                SYNC_ZERO.load(Ordering::Relaxed),
+                                SYNC_COUNT.load(Ordering::Relaxed)
+                            );
+                        }
+
                         let eta_secs = match (total_size_opt, speed_bps) {
                             (Some(total), spd) if spd > 0 && total > downloaded => {
                                 Some((total - downloaded) / spd)
@@ -582,8 +627,31 @@ impl CoreManager {
                 item.downloaded = segs.iter().map(|s| s.downloaded).sum();
                 item.status = DownloadStatus::Paused;
                 item.speed_bps = 0;
+                item.eta_secs = None;
                 self.db.upsert_download(&item, None)?;
-                self.emit_upserted(item);
+                self.emit_upserted(item.clone());
+                    let views: Vec<SegmentView> = segs
+                        .iter()
+                        .map(|s| SegmentView {
+                            idx: s.idx,
+                            start: s.start,
+                            end: s.end,
+                            downloaded: s.downloaded,
+                            active: false,
+                            speed_bps: 0,
+                        })
+                        .collect();
+                    self.batcher.record_diff(ProgressDiff {
+                        id: id.clone(),
+                        revision: self.next_revision(&id),
+                        downloaded: item.downloaded,
+                        size: item.size,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        status: DownloadStatus::Paused,
+                        error: None,
+                        segments: views,
+                    });
                 return Ok(());
             }
 
@@ -609,6 +677,28 @@ impl CoreManager {
                     item.speed_bps = 0;
                     self.db.upsert_download(&item, None)?;
                     self.emit_upserted(item.clone());
+                    let views: Vec<SegmentView> = segs
+                        .iter()
+                        .map(|s| SegmentView {
+                            idx: s.idx,
+                            start: s.start,
+                            end: s.end,
+                            downloaded: s.downloaded,
+                            active: false,
+                            speed_bps: 0,
+                        })
+                        .collect();
+                    self.batcher.record_diff(ProgressDiff {
+                        id: id.clone(),
+                        revision: self.next_revision(&id),
+                        downloaded: item.downloaded,
+                        size: item.size,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        status: DownloadStatus::Retrying,
+                        error: item.error.clone(),
+                        segments: views,
+                    });
 
                     // Exponential backoff: 1s, 2s, 4s, 8s... capped at 30s
                     let base_ms = self.retry_backoff_base_ms.read().unwrap_or(1000);
@@ -719,6 +809,17 @@ impl CoreManager {
                 let _ = self.db.record_daily_stats(&today, total_bytes, 0, 1);
 
                 self.emit_upserted(item.clone());
+                self.batcher.record_diff(ProgressDiff {
+                    id: item.id.clone(),
+                    revision: self.next_revision(&item.id),
+                    downloaded: item.downloaded,
+                    size: item.size,
+                    speed_bps: 0,
+                    eta_secs: Some(0),
+                    status: DownloadStatus::Completed,
+                    error: None,
+                    segments: Vec::new(),
+                });
                 if settings.toast_on_complete {
                     let ext = item
                         .file_name
@@ -752,8 +853,20 @@ impl CoreManager {
                     "HTTP {status}: Link expired. Click Refresh Link to resume."
                 ));
                 item.speed_bps = 0;
+                item.eta_secs = None;
                 self.db.upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
+                self.batcher.record_diff(ProgressDiff {
+                    id: item.id.clone(),
+                    revision: self.next_revision(&item.id),
+                    downloaded: item.downloaded,
+                    size: item.size,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    status: DownloadStatus::LinkExpired,
+                    error: item.error.clone(),
+                    segments: Vec::new(),
+                });
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
                 }
@@ -770,8 +883,20 @@ impl CoreManager {
                     "File changed on server (ETag {expected} -> {actual}). Restart or keep?"
                 ));
                 item.speed_bps = 0;
+                item.eta_secs = None;
                 self.db.upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
+                self.batcher.record_diff(ProgressDiff {
+                    id: item.id.clone(),
+                    revision: self.next_revision(&item.id),
+                    downloaded: item.downloaded,
+                    size: item.size,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    status: DownloadStatus::NeedsDecision,
+                    error: item.error.clone(),
+                    segments: Vec::new(),
+                });
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
                 }
@@ -797,8 +922,20 @@ impl CoreManager {
                 item.status = DownloadStatus::Failed;
                 item.error = Some(err.to_string());
                 item.speed_bps = 0;
+                item.eta_secs = None;
                 self.db.upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
+                self.batcher.record_diff(ProgressDiff {
+                    id: item.id.clone(),
+                    revision: self.next_revision(&item.id),
+                    downloaded: item.downloaded,
+                    size: item.size,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    status: DownloadStatus::Failed,
+                    error: item.error.clone(),
+                    segments: Vec::new(),
+                });
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
                 }
@@ -876,10 +1013,34 @@ impl CoreManager {
             .into_iter()
             .find(|d| &d.id == id)
         {
+            let segs = self.db.load_segments(id).unwrap_or_default();
             item.status = DownloadStatus::Paused;
             item.speed_bps = 0;
+            item.eta_secs = None;
             self.db.upsert_download(&item, None)?;
-            self.emit_upserted(item);
+            self.emit_upserted(item.clone());
+            let views: Vec<SegmentView> = segs
+                .iter()
+                .map(|s| SegmentView {
+                    idx: s.idx,
+                    start: s.start,
+                    end: s.end,
+                    downloaded: s.downloaded,
+                    active: false,
+                    speed_bps: 0,
+                })
+                .collect();
+            self.batcher.record_diff(ProgressDiff {
+                id: id.clone(),
+                revision: self.next_revision(id),
+                downloaded: item.downloaded,
+                size: item.size,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Paused,
+                error: None,
+                segments: views,
+            });
         }
         Ok(())
     }

@@ -47,8 +47,9 @@ impl hyper::body::Body for ChannelBody {
 fn make_streaming_body(
     start: u64,
     len: usize,
-    throttle_bps: u64,
+    ctrl: Arc<HarnessControl>,
 ) -> RespBody {
+    let throttle_bps = ctrl.throttle_bps.load(Ordering::SeqCst);
     if throttle_bps == 0 && len <= 1024 * 1024 {
         return full_body(generate_deterministic_range(start, len));
     }
@@ -67,12 +68,7 @@ fn make_streaming_body(
                 break;
             }
             sent += this_chunk;
-            if throttle_bps > 0 {
-                let delay_micros = (this_chunk as u64 * 1_000_000) / throttle_bps;
-                if delay_micros > 0 {
-                    tokio::time::sleep(Duration::from_micros(delay_micros)).await;
-                }
-            }
+            ctrl.acquire_throttle(this_chunk).await;
         }
     });
     ChannelBody(rx).boxed()
@@ -80,8 +76,9 @@ fn make_streaming_body(
 
 fn make_chunked_body(
     len: usize,
-    throttle_bps: u64,
+    ctrl: Arc<HarnessControl>,
 ) -> RespBody {
+    let throttle_bps = ctrl.throttle_bps.load(Ordering::SeqCst);
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     tokio::spawn(async move {
         let chunk_size = if throttle_bps > 0 {
@@ -97,12 +94,7 @@ fn make_chunked_body(
                 break;
             }
             sent += this_chunk;
-            if throttle_bps > 0 {
-                let delay_micros = (this_chunk as u64 * 1_000_000) / throttle_bps;
-                if delay_micros > 0 {
-                    tokio::time::sleep(Duration::from_micros(delay_micros)).await;
-                }
-            }
+            ctrl.acquire_throttle(this_chunk).await;
         }
     });
     ChannelBody(rx).boxed()
@@ -154,6 +146,33 @@ pub struct HarnessControl {
     pub expire_after_n_ranges: AtomicUsize,
     pub throttle_chunk_delay_ms: AtomicU64,
     pub throttle_bps: AtomicU64,
+    pub throttle_lock: parking_lot::Mutex<Option<(std::time::Instant, f64)>>,
+}
+
+impl HarnessControl {
+    pub async fn acquire_throttle(&self, bytes: usize) {
+        let bps = self.throttle_bps.load(Ordering::SeqCst);
+        if bps == 0 {
+            return;
+        }
+        loop {
+            let sleep_dur = {
+                let mut guard = self.throttle_lock.lock();
+                let now = std::time::Instant::now();
+                let (last_time, tokens) = guard.get_or_insert_with(|| (now, bps as f64 * 0.1));
+                let elapsed = now.duration_since(*last_time).as_secs_f64();
+                *last_time = now;
+                *tokens = (*tokens + elapsed * bps as f64).min(bps as f64 * 0.25);
+                if *tokens >= bytes as f64 {
+                    *tokens -= bytes as f64;
+                    break;
+                }
+                let needed = bytes as f64 - *tokens;
+                Duration::from_secs_f64(needed / bps as f64)
+            };
+            tokio::time::sleep(sleep_dur).await;
+        }
+    }
 }
 
 pub struct TestServerHandle {
@@ -530,7 +549,7 @@ fn serve_norange_endpoint(
     let body = if method == Method::HEAD {
         full_body(Bytes::new())
     } else {
-        make_streaming_body(0, size as usize, ctrl.throttle_bps.load(Ordering::SeqCst))
+        make_streaming_body(0, size as usize, Arc::clone(ctrl))
     };
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -557,7 +576,7 @@ fn serve_chunked_endpoint(
             .body(full_body(Bytes::new()))
             .unwrap());
     }
-    let body = make_chunked_body(size as usize, ctrl.throttle_bps.load(Ordering::SeqCst));
+    let body = make_chunked_body(size as usize, Arc::clone(ctrl));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/octet-stream")
@@ -579,7 +598,6 @@ async fn serve_range_endpoint(
     let etag = format!("\"etag-v1-{total_size}\"");
     let last_mod = "Wed, 11 Nov 2026 12:00:00 GMT";
     let disp = format!("attachment; filename=\"test-{total_size}.bin\"");
-    let throttle_bps = ctrl.throttle_bps.load(Ordering::SeqCst);
 
     if *method == Method::HEAD {
         return Ok(Response::builder()
@@ -641,7 +659,7 @@ async fn serve_range_endpoint(
                         .is_ok()
                     {
                         let half_len = (len / 2).max(1);
-                        let partial = make_streaming_body(start, half_len, throttle_bps);
+                        let partial = make_streaming_body(start, half_len, Arc::clone(ctrl));
                         return Ok(Response::builder()
                             .status(StatusCode::PARTIAL_CONTENT)
                             .header("Accept-Ranges", "bytes")
@@ -658,7 +676,7 @@ async fn serve_range_endpoint(
                 }
             }
 
-            let body = make_streaming_body(start, len, throttle_bps);
+            let body = make_streaming_body(start, len, Arc::clone(ctrl));
             return Ok(Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header("Content-Length", len.to_string())
@@ -682,7 +700,7 @@ async fn serve_range_endpoint(
         }
     }
 
-    let body = make_streaming_body(0, total_size as usize, throttle_bps);
+    let body = make_streaming_body(0, total_size as usize, Arc::clone(ctrl));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Length", total_size.to_string())
