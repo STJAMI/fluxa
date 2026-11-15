@@ -5,6 +5,7 @@ import {
   formatEta,
   formatPercent,
   formatDate,
+  formatErrorMessage,
 } from '../lib/formatters';
 
 describe('formatters', () => {
@@ -46,5 +47,66 @@ describe('formatters', () => {
     expect(formatDate(0)).toBe('--');
     const now = Date.now();
     expect(formatDate(now)).not.toBe('--');
+  });
+
+  describe('formatErrorMessage', () => {
+    it('returns empty string for missing or blank error', () => {
+      expect(formatErrorMessage()).toBe('');
+      expect(formatErrorMessage(null)).toBe('');
+      expect(formatErrorMessage('   ')).toBe('');
+    });
+
+    it('formats TLS and certificate verification errors', () => {
+      expect(
+        formatErrorMessage(
+          'client error (Connect): invalid peer certificate: UnknownIssuer'
+        )
+      ).toBe('Certificate not valid for this host');
+      expect(
+        formatErrorMessage('SSL routines:tls_post_process_server_certificate:certificate verify failed')
+      ).toBe('Certificate not valid for this host');
+    });
+
+    it('formats DNS and name resolution errors', () => {
+      expect(
+        formatErrorMessage('failed to lookup address information: No such host is known.')
+      ).toBe('Server address could not be found');
+      expect(
+        formatErrorMessage('getaddrinfo ENOTFOUND api.fluxa.dev')
+      ).toBe('Server address could not be found');
+    });
+
+    it('formats timeouts and connection resets', () => {
+      expect(formatErrorMessage('operation timed out after 30000ms')).toBe('Connection timed out');
+      expect(formatErrorMessage('connection refused by peer: ECONNREFUSED 127.0.0.1:8080')).toBe(
+        'Connection refused by server'
+      );
+    });
+
+    it('formats HTTP status errors (403, 410, 404, etc.)', () => {
+      expect(formatErrorMessage('HTTP status client error (403 Forbidden)')).toBe(
+        'Access forbidden (403)'
+      );
+      expect(formatErrorMessage('HTTP 410 Gone: file link expired')).toBe(
+        'Download link expired (410)'
+      );
+      expect(formatErrorMessage('HTTP 404 Not Found')).toBe('File not found on server (404)');
+    });
+
+    it('formats disk space and filesystem permission errors', () => {
+      expect(formatErrorMessage('There is not enough space on the disk. (os error 112)')).toBe(
+        'Disk space full'
+      );
+      expect(formatErrorMessage('Permission denied: Access is denied. (os error 5)')).toBe(
+        'Permission denied writing file'
+      );
+    });
+
+    it('truncates clean fallback if unknown error message exceeds threshold', () => {
+      expect(formatErrorMessage('Unexpected internal worker crash')).toBe('Unexpected internal worker crash');
+      const longMsg = 'A'.repeat(80);
+      expect(formatErrorMessage(longMsg).length).toBe(50);
+      expect(formatErrorMessage(longMsg).endsWith('...')).toBe(true);
+    });
   });
 });

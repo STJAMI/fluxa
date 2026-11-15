@@ -42,4 +42,24 @@ describe('DetailDrawer', () => {
     fireEvent.click(closeBtn);
     expect(useFluxaStore.getState().activeDrawerId).toBe(null);
   });
+
+  it('renders short error summary and full raw error diagnostics in overview tab', () => {
+    const rawError =
+      'client error (Connect): invalid peer certificate: UnknownIssuer\n[openssl detail: verify failed]';
+    useFluxaStore.setState((state) => ({
+      ...state,
+      downloads: {
+        ...state.downloads,
+        'dl-ubuntu-2404': {
+          ...state.downloads['dl-ubuntu-2404'],
+          status: 'failed',
+          error: rawError,
+        },
+      },
+    }));
+
+    render(<DetailDrawer />);
+    expect(screen.getByText('Certificate not valid for this host')).toBeInTheDocument();
+    expect(screen.getByTestId('detail-drawer-error-full')).toHaveTextContent(rawError);
+  });
 });

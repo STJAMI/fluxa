@@ -11,10 +11,11 @@ import {
   Check,
   Star,
   RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
-import { formatBytes, formatSpeed, formatEta, formatPercent, formatDate } from '../../lib/formatters';
+import { formatBytes, formatSpeed, formatEta, formatPercent, formatDate, formatErrorMessage } from '../../lib/formatters';
 import { ChecksumAlgo } from '../../lib/types.gen';
 
 export const DetailDrawer: React.FC = () => {
@@ -27,6 +28,7 @@ export const DetailDrawer: React.FC = () => {
 
   // Copy feedback
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedError, setCopiedError] = useState(false);
 
   // Speed history for canvas chart (last 30 samples)
   const [speedHistory, setSpeedHistory] = useState<number[]>([]);
@@ -129,6 +131,13 @@ export const DetailDrawer: React.FC = () => {
     await navigator.clipboard.writeText(item.url);
     setCopiedUrl(true);
     setTimeout(() => setCopiedUrl(false), 1500);
+  };
+
+  const handleCopyError = async () => {
+    if (!item?.error) return;
+    await navigator.clipboard.writeText(item.error);
+    setCopiedError(true);
+    setTimeout(() => setCopiedError(false), 1500);
   };
 
   const handleRevealFolder = async () => {
@@ -282,6 +291,49 @@ export const DetailDrawer: React.FC = () => {
         {/* Tab 1: Overview */}
         {activeTab === 'overview' && (
           <div className="space-y-4">
+            {/* Error Details Card */}
+            {item.error && (
+              <div
+                data-testid="detail-drawer-error"
+                className="glass-card p-3 border-status-error/40 bg-status-error/10 space-y-2 rounded-control"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-status-error font-semibold text-xs">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{formatErrorMessage(item.error)}</span>
+                  </div>
+                  <button
+                    onClick={handleCopyError}
+                    className="glass-btn-sm h-6 px-2 text-[10px] gap-1 flex items-center rounded-control text-content-muted hover:text-content-primary"
+                    title="Copy full error message"
+                  >
+                    {copiedError ? (
+                      <>
+                        <Check className="w-3 h-3 text-status-success" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div>
+                  <span className="text-[10px] text-content-muted uppercase tracking-wider font-semibold block mb-1">
+                    Full Diagnostic Details
+                  </span>
+                  <pre
+                    data-testid="detail-drawer-error-full"
+                    className="font-mono text-[10px] leading-relaxed text-content-primary bg-base/80 p-2.5 rounded-control border border-border whitespace-pre-wrap break-all select-text max-h-48 overflow-y-auto"
+                  >
+                    {item.error}
+                  </pre>
+                </div>
+              </div>
+            )}
+
             {/* Live Speed Graph */}
             <div className="glass-card p-3 flex flex-col gap-2">
               <div className="flex items-center justify-between">

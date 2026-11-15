@@ -16,7 +16,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { DownloadItem } from '../../lib/types.gen';
-import { formatBytes, formatSpeed, formatEta, formatPercent } from '../../lib/formatters';
+import { formatBytes, formatSpeed, formatEta, formatPercent, formatErrorMessage } from '../../lib/formatters';
 import { SegmentMapMini } from './SegmentMapMini';
 import { ContextMenu } from './ContextMenu';
 import { coreClient } from '../../lib/coreClient';
@@ -183,7 +183,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                   {item.error && (
                     <span className="text-status-error flex items-center gap-0.5 truncate" title={item.error}>
                       <AlertCircle className="w-3 h-3 shrink-0" />
-                      <span className="truncate">{item.error}</span>
+                      <span className="truncate">{formatErrorMessage(item.error)}</span>
                     </span>
                   )}
                 </div>

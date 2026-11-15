@@ -54,3 +54,134 @@ export function formatDate(timestampMs: number): string {
     minute: '2-digit',
   });
 }
+
+export function formatErrorMessage(rawError?: string | null): string {
+  if (!rawError || !rawError.trim()) return '';
+  const lower = rawError.toLowerCase();
+
+  // TLS / Certificate errors
+  if (
+    lower.includes('certificate') ||
+    lower.includes('cert') ||
+    lower.includes('unknownissuer') ||
+    lower.includes('ssl routines') ||
+    lower.includes('tls') ||
+    lower.includes('pkix')
+  ) {
+    return 'Certificate not valid for this host';
+  }
+
+  // DNS / Name resolution errors
+  if (
+    lower.includes('dns') ||
+    lower.includes('lookup address') ||
+    lower.includes('getaddrinfo') ||
+    lower.includes('name not resolved') ||
+    lower.includes('enotfound') ||
+    lower.includes('no such host') ||
+    lower.includes('could not resolve')
+  ) {
+    return 'Server address could not be found';
+  }
+
+  // Connection timeout
+  if (
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('deadline has elapsed') ||
+    lower.includes('etimedout')
+  ) {
+    return 'Connection timed out';
+  }
+
+  // Connection refused / reset
+  if (lower.includes('connection refused') || lower.includes('econnrefused')) {
+    return 'Connection refused by server';
+  }
+  if (
+    lower.includes('connection reset') ||
+    lower.includes('econnreset') ||
+    lower.includes('reset by peer')
+  ) {
+    return 'Connection reset by server';
+  }
+
+  // Specific HTTP status codes
+  if (lower.includes('403') || lower.includes('forbidden')) {
+    return 'Access forbidden (403)';
+  }
+  if (lower.includes('410') || lower.includes('gone') || lower.includes('expired')) {
+    return 'Download link expired (410)';
+  }
+  if (lower.includes('404') || lower.includes('not found')) {
+    return 'File not found on server (404)';
+  }
+  if (lower.includes('401') || lower.includes('unauthorized')) {
+    return 'Authentication required (401)';
+  }
+  if (
+    lower.includes('429') ||
+    lower.includes('too many requests') ||
+    lower.includes('rate limit')
+  ) {
+    return 'Too many requests (429)';
+  }
+  if (lower.includes('502') || lower.includes('bad gateway')) {
+    return 'Bad gateway (502)';
+  }
+  if (lower.includes('503') || lower.includes('service unavailable')) {
+    return 'Service unavailable (503)';
+  }
+  if (lower.includes('504') || lower.includes('gateway timeout')) {
+    return 'Gateway timeout (504)';
+  }
+  if (lower.includes('500') || lower.includes('internal server error')) {
+    return 'Server error (500)';
+  }
+
+  // Disk / Storage
+  if (
+    lower.includes('not enough space') ||
+    lower.includes('no space left') ||
+    lower.includes('disk full') ||
+    lower.includes('enospc') ||
+    lower.includes('os error 112')
+  ) {
+    return 'Disk space full';
+  }
+
+  // Permission / Filesystem
+  if (
+    lower.includes('permission denied') ||
+    lower.includes('access is denied') ||
+    lower.includes('eperm') ||
+    lower.includes('eacces') ||
+    lower.includes('os error 5')
+  ) {
+    return 'Permission denied writing file';
+  }
+  if (
+    lower.includes('used by another process') ||
+    lower.includes('sharing violation') ||
+    lower.includes('file locked')
+  ) {
+    return 'File is locked by another process';
+  }
+
+  // Integrity / Checksum
+  if (
+    lower.includes('checksum') ||
+    lower.includes('hash mismatch') ||
+    lower.includes('integrity')
+  ) {
+    return 'Integrity check failed';
+  }
+
+  // Clean fallback
+  const lines = rawError.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const candidate = lines[lines.length - 1] || rawError.trim();
+  if (candidate.length > 50) {
+    return `${candidate.slice(0, 47)}...`;
+  }
+  return candidate;
+}

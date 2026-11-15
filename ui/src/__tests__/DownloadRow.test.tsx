@@ -101,4 +101,30 @@ describe('DownloadRow', () => {
     fireEvent.click(pauseBtn);
     expect(onPause).toHaveBeenCalledWith('dl-test-row-1');
   });
+
+  it('renders short human error message in row with full error in title', () => {
+    const errorItem: DownloadItem = {
+      ...sampleItem,
+      status: 'failed',
+      error: 'client error (Connect): invalid peer certificate: UnknownIssuer',
+    };
+
+    render(
+      <DownloadRow
+        item={errorItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Certificate not valid for this host')).toBeInTheDocument();
+    const errorBadge = screen.getByTitle('client error (Connect): invalid peer certificate: UnknownIssuer');
+    expect(errorBadge).toBeInTheDocument();
+  });
 });
