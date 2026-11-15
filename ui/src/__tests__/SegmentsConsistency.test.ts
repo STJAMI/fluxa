@@ -7,7 +7,7 @@ describe('SegmentsConsistency', () => {
     expect(coreClient.getSnapshot).toBeDefined();
     expect(coreClient.simulateTick).toBeDefined();
 
-    const snapshot = coreClient.getSnapshot!();
+    const snapshot = coreClient.getSnapshot!()!;
     const item = snapshot.downloads.find(
       (d: DownloadItem) => d.status === 'downloading' && d.segments && d.segments.length > 0
     );
@@ -59,3 +59,4 @@ describe('SegmentsConsistency', () => {
     }
   });
 });
+

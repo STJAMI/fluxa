@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import React from 'react';
 import { render, screen } from '@testing-library/react';
-import { TauriCoreClient, MockCoreClient, setCoreClient, coreClient } from '../lib/coreClient';
+import { TauriCoreClient, MockCoreClient, setCoreClient } from '../lib/coreClient';
 import { useFluxaStore } from '../store/useFluxaStore';
 import { StatusBar } from '../components/layout/StatusBar';
 import { DownloadItem } from '../lib/types.gen';
@@ -187,7 +186,7 @@ describe('TauriCoreClient Wire Event Listener and Store Integration', () => {
 
   it('triggers runtime shape guard warning on malformed wire payload', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const client = new TauriCoreClient();
+    new TauriCoreClient();
     await new Promise((r) => setTimeout(r, 20));
 
     // Malformed wire event (not matching { event: string, payload: any })

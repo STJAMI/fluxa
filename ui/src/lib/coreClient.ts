@@ -31,7 +31,7 @@ export interface CoreClient {
   revealInFolder(path: string): Promise<void>;
   openFile(path: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
-  getSnapshot?(): InitialStateSnapshot;
+  getSnapshot?(): InitialStateSnapshot | undefined;
   simulateTick?(): void;
 }
 
@@ -980,3 +980,4 @@ export const coreClient: CoreClient = {
     return getCoreClient().simulateTick?.();
   },
 };
+
