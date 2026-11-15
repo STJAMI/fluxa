@@ -70,12 +70,10 @@ impl FluxaError {
         match self {
             Self::Network(msg) => {
                 let lower = msg.to_ascii_lowercase();
-                lower.contains("certificate")
-                    || lower.contains("cert")
+                lower.contains("invalidcertificate")
                     || lower.contains("unknownissuer")
-                    || lower.contains("ssl")
-                    || lower.contains("tls")
-                    || lower.contains("pkix")
+                    || lower.contains("notvalidforname")
+                    || lower.contains("certificate")
             }
             _ => false,
         }

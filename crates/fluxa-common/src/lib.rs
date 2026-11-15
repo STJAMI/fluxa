@@ -122,4 +122,19 @@ mod tests {
         let parsed_diff: ProgressDiff = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed_diff.revision, 0);
     }
+
+    #[test]
+    fn certificate_error_classification_and_transient_tls_distinction() {
+        // "tls handshake eof" must be treated as transient network error, NOT a certificate error
+        let transient_err = FluxaError::Network("client error (Connect): tls handshake eof".into());
+        assert!(!transient_err.is_certificate_error(), "tls handshake eof must not be classified as certificate error");
+        assert!(!transient_err.is_non_retryable(), "tls handshake eof must be retryable");
+        assert!(transient_err.is_transient_network_error(), "tls handshake eof must be transient");
+
+        // "InvalidCertificate(UnknownIssuer)" must be classified as a certificate error and NOT transient
+        let cert_err = FluxaError::Network("client error (Connect): InvalidCertificate(UnknownIssuer)".into());
+        assert!(cert_err.is_certificate_error(), "InvalidCertificate(UnknownIssuer) must be a certificate error");
+        assert!(cert_err.is_non_retryable(), "InvalidCertificate(UnknownIssuer) must be non-retryable");
+        assert!(!cert_err.is_transient_network_error(), "InvalidCertificate(UnknownIssuer) must not be transient");
+    }
 }
