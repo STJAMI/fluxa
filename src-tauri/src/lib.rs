@@ -333,7 +333,10 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                 }
             });
 
-            let settings = core.db.load_settings().unwrap_or_default();
+            let settings = core.db.load_settings().unwrap_or_else(|err| {
+                fluxa_core::log_warn!("Failed to load settings from DB: {err}; falling back to seeded defaults");
+                fluxa_core::StorageDb::default_settings()
+            });
             let start_minimized = opts.background || settings.start_minimized;
 
             if let Some(window) = app.get_webview_window("main") {

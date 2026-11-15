@@ -526,29 +526,15 @@ impl StorageDb {
         Ok(())
     }
 
-    pub fn load_settings(&self) -> FluxaResult<AppSettings> {
-        let conn = self.conn.lock();
-        let json_opt: Option<String> = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'app_settings'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| FluxaError::Database(e.to_string()))?;
-
-        if let Some(json_str) = json_opt {
-            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&json_str) {
-                return Ok(parsed);
-            }
-        }
-
+    /// Constructs the initial seeded default `AppSettings`.
+    /// Used when the DB has no settings stored or when recovering from errors.
+    pub fn default_settings() -> AppSettings {
         let default_dir = dirs::download_dir()
             .unwrap_or_else(|| PathBuf::from("C:\\Downloads"))
             .to_string_lossy()
             .into_owned();
 
-        Ok(AppSettings {
+        AppSettings {
             default_download_dir: default_dir,
             default_connections: 8,
             max_global_connections: 64,
@@ -575,7 +561,27 @@ impl StorageDb {
             onboarding_completed: false,
             torrent_seeding_ratio_limit: Some(100),
             torrent_seeding_minutes_limit: Some(60),
-        })
+        }
+    }
+
+    pub fn load_settings(&self) -> FluxaResult<AppSettings> {
+        let conn = self.conn.lock();
+        let json_opt: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FluxaError::Database(e.to_string()))?;
+
+        if let Some(json_str) = json_opt {
+            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&json_str) {
+                return Ok(parsed);
+            }
+        }
+
+        Ok(Self::default_settings())
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> FluxaResult<()> {
