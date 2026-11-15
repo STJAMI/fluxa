@@ -87,6 +87,7 @@ const STATUS_PAUSED = <span className="text-status-warning font-medium">Paused</
 const STATUS_FAILED = <span className="text-status-error font-medium">Failed</span>;
 const STATUS_QUEUED = <span className="text-content-muted">Queued</span>;
 const STATUS_RETRYING = <span className="text-status-warning font-medium animate-pulse">Retrying</span>;
+const STATUS_LINK_EXPIRED = <span className="text-status-warning font-medium">Link Expired</span>;
 
 export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
   ({
@@ -215,7 +216,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                     ? 'bg-status-success'
                     : item.status === 'failed'
                     ? 'bg-status-error'
-                    : item.status === 'paused' || item.status === 'retrying'
+                    : item.status === 'paused' || item.status === 'retrying' || item.status === 'link_expired'
                     ? 'bg-status-warning'
                     : 'bg-gradient-progress'
                 }`}
@@ -260,6 +261,8 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               STATUS_FAILED
             ) : item.status === 'retrying' ? (
               STATUS_RETRYING
+            ) : item.status === 'link_expired' ? (
+              STATUS_LINK_EXPIRED
             ) : (
               STATUS_QUEUED
             )}

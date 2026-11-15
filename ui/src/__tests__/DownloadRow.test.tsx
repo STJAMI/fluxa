@@ -184,4 +184,33 @@ describe('DownloadRow', () => {
     // Clean up
     document.documentElement.removeAttribute('data-theme');
   });
+
+  it('renders distinct Link Expired status badge and warning fill for link_expired items', () => {
+    const expiredItem: DownloadItem = {
+      ...sampleItem,
+      status: 'link_expired',
+      error: 'HTTP 403: Link expired. Click Refresh Link to resume.',
+    };
+
+    render(
+      <DownloadRow
+        item={expiredItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const badge = screen.getByTestId('status-badge');
+    expect(badge).toHaveTextContent('Link Expired');
+    expect(badge).not.toHaveTextContent('Queued');
+
+    const fill = screen.getByTestId('download-progressbar-fill');
+    expect(fill).toHaveClass('bg-status-warning');
+  });
 });

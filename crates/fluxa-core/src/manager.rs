@@ -842,7 +842,11 @@ impl CoreManager {
                 }
                 Ok(())
             }
-            Err(FluxaError::LinkExpired { status, .. }) => {
+            Err(FluxaError::LinkExpired { status, .. })
+            | Err(FluxaError::HttpStatus {
+                status: status @ (403 | 410),
+                ..
+            }) => {
                 crate::log_warn!(
                     "Download link expired: id={}, name={}, status={status}",
                     item.id,
