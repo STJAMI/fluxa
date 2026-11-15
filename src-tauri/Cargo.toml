@@ -19,7 +19,8 @@ tauri-build.workspace = true
 fluxa-common.workspace = true
 fluxa-core.workspace = true
 fluxa-engine.workspace = true
-tauri.workspace = true
+tauri = { workspace = true }
+tauri-plugin-single-instance.workspace = true
 window-vibrancy.workspace = true
 tokio.workspace = true
 serde.workspace = true

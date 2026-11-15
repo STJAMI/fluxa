@@ -227,12 +227,83 @@ async fn handle_extension_pipe_line(
     }
 }
 
-pub fn run_desktop_app(core: Arc<CoreManager>, start_minimized: bool) {
+#[derive(Clone, Debug, Default)]
+pub struct DesktopLaunchOptions {
+    pub background: bool,
+    pub direct_url: Option<String>,
+    pub add_args: Option<(String, Option<String>, Option<String>, bool)>,
+}
+
+#[cfg(target_os = "windows")]
+pub fn show_native_error_dialog(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let wide_title: Vec<u16> = OsStr::new(title).encode_wide().chain(std::iter::once(0)).collect();
+    let wide_msg: Vec<u16> = OsStr::new(message).encode_wide().chain(std::iter::once(0)).collect();
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            lpText: *const u16,
+            lpCaption: *const u16,
+            uType: u32,
+        ) -> i32;
+    }
+    const MB_OK: u32 = 0x00000000;
+    const MB_ICONERROR: u32 = 0x00000010;
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide_msg.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_native_error_dialog(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+}
+
+pub fn run_desktop_app(opts: DesktopLaunchOptions) {
     tauri::Builder::default()
-        .manage(AppState {
-            core: Arc::clone(&core),
-        })
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+            if let Some(state) = app.try_state::<AppState>() {
+                let core = Arc::clone(&state.core);
+                for arg in argv.into_iter().skip(1) {
+                    if !arg.starts_with('-') {
+                        if let Ok(req) = fluxa_core::parse_deep_link_or_cli_url(&arg) {
+                            tauri::async_runtime::spawn(async move {
+                                let _ = core.add_download(req).await;
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }))
         .setup(move |app| {
+            let core = match CoreManager::open_default() {
+                Ok(c) => c,
+                Err(e) => {
+                    fluxa_core::log_error!("Fatal startup error initializing Fluxa storage: {e}");
+                    show_native_error_dialog(
+                        "Fluxa Startup Error",
+                        &format!("Failed to initialize Fluxa storage:\n\n{e}\n\nPlease check your configuration or logs."),
+                    );
+                    std::process::exit(1);
+                }
+            };
+
+            app.manage(AppState {
+                core: Arc::clone(&core),
+            });
+
             // Register Firefox Native Messaging Host on startup if `fluxa-host.exe` sits next to `fluxa.exe`
             if let Ok(cur_exe) = std::env::current_exe() {
                 if let Some(dir) = cur_exe.parent() {
@@ -241,6 +312,29 @@ pub fn run_desktop_app(core: Arc<CoreManager>, start_minimized: bool) {
                     let _ = register_firefox_native_host(&host_exe, &manifest_path);
                 }
             }
+
+            // Handle CLI commands if any were provided on first launch
+            let core_cli = Arc::clone(&core);
+            let opts_clone = opts.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some((url, dir, name, queue)) = opts_clone.add_args {
+                    if let Ok(mut req) = fluxa_core::parse_deep_link_or_cli_url(&url) {
+                        req.dir = dir.or(req.dir);
+                        req.file_name = name.or(req.file_name);
+                        if queue {
+                            req.start_mode = fluxa_common::StartMode::AddToQueue;
+                        }
+                        let _ = core_cli.add_download(req).await;
+                    }
+                } else if let Some(raw_url) = opts_clone.direct_url {
+                    if let Ok(req) = fluxa_core::parse_deep_link_or_cli_url(&raw_url) {
+                        let _ = core_cli.add_download(req).await;
+                    }
+                }
+            });
+
+            let settings = core.db.load_settings().unwrap_or_default();
+            let start_minimized = opts.background || settings.start_minimized;
 
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
