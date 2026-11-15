@@ -136,6 +136,7 @@ pub fn dpapi_decrypt_from_hex(hex_str: &str) -> Option<String> {
 
 pub const CURRENT_DB_VERSION: u32 = 1;
 
+#[derive(Debug)]
 pub struct StorageDb {
     conn: Mutex<Connection>,
 }

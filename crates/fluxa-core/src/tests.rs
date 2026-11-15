@@ -760,6 +760,8 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
         eta_secs: Some(40),
         created_at: 1000,
         completed_at: None,
+        referer: None,
+        user_agent: None,
         headers: BTreeMap::new(),
         etag: None,
         last_modified: None,
@@ -780,12 +782,14 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
         &download_id,
         &[
             SegmentRecord {
+                download_id: download_id.clone(),
                 idx: 0,
                 start: 0,
                 end: 32767,
                 downloaded: 16384,
             },
             SegmentRecord {
+                download_id: download_id.clone(),
                 idx: 1,
                 start: 32768,
                 end: 65535,
