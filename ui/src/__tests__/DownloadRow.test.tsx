@@ -213,4 +213,61 @@ describe('DownloadRow', () => {
     const fill = screen.getByTestId('download-progressbar-fill');
     expect(fill).toHaveClass('bg-status-warning');
   });
+
+  it('renders "Size unknown" instead of "0 B of 0 B" on failed items when size is unknown', () => {
+    const failedUnknownSizeItem: DownloadItem = {
+      ...sampleItem,
+      status: 'failed',
+      size: null,
+      downloaded: 0,
+      error: 'HTTP 404 Not Found',
+    };
+
+    render(
+      <DownloadRow
+        item={failedUnknownSizeItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Size unknown')).toBeInTheDocument();
+    expect(screen.queryByText('0 B of 0 B')).not.toBeInTheDocument();
+  });
+
+  it('error label uses available width with flex-1 min-w-0 truncate and provides full error on hover', () => {
+    const fullError = 'error trying to connect: tcp connect error: No connection could be made because the target machine actively refused it. (os error 10061)';
+    const failedItem: DownloadItem = {
+      ...sampleItem,
+      status: 'failed',
+      error: fullError,
+    };
+
+    render(
+      <DownloadRow
+        item={failedItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const errorLabel = screen.getByTestId('download-error-label');
+    expect(errorLabel).toBeInTheDocument();
+    expect(errorLabel).toHaveClass('min-w-0');
+    expect(errorLabel).toHaveClass('flex-1');
+    expect(errorLabel).toHaveClass('truncate');
+    expect(errorLabel).toHaveAttribute('title', fullError);
+  });
 });

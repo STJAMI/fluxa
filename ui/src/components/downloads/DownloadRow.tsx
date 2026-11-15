@@ -105,6 +105,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
   }) => {
     const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
 
+    const isSizeUnknown = item.size === undefined || item.size === null || item.size <= 0;
     const percent = item.status === 'completed' ? 100 : formatPercent(item.downloaded, item.size);
     const sizeStr = formatBytes(item.size);
     const downloadedStr = item.status === 'completed' ? sizeStr : formatBytes(item.downloaded);
@@ -172,7 +173,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               {getFileIcon(item.category_id, compact)}
             </div>
 
-            <div className="flex flex-col truncate leading-tight">
+            <div className="flex flex-col flex-1 min-w-0 truncate leading-tight">
               <span
                 className="font-medium text-content-primary truncate hover:text-accent-primary"
                 title={item.file_name}
@@ -180,10 +181,14 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                 {item.file_name}
               </span>
               {!compact && (
-                <div className="flex items-center gap-2 text-[11px] text-content-muted mt-0.5">
-                  <span className="truncate">{getHostName(item.url)}</span>
+                <div className="flex items-center gap-2 text-[11px] text-content-muted mt-0.5 min-w-0 w-full">
+                  <span className="truncate shrink-0 max-w-[120px]">{getHostName(item.url)}</span>
                   {item.error && (
-                    <span className="text-status-error flex items-center gap-0.5 truncate" title={item.error}>
+                    <span
+                      data-testid="download-error-label"
+                      className="text-status-error flex items-center gap-0.5 min-w-0 flex-1 truncate"
+                      title={item.error}
+                    >
                       <AlertCircle className="w-3 h-3 shrink-0" />
                       <span className="truncate">{formatErrorMessage(item.error)}</span>
                     </span>
@@ -200,7 +205,9 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                 {percent}%
               </span>
               <span className="font-mono tabular-nums text-content-muted text-[10px]">
-                {downloadedStr} of {sizeStr}
+                {item.status === 'failed' && isSizeUnknown
+                  ? 'Size unknown'
+                  : `${downloadedStr} of ${sizeStr}`}
               </span>
             </div>
 
