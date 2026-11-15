@@ -15,6 +15,10 @@ path = "src/lib.rs"
 [build-dependencies]
 tauri-build.workspace = true
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 fluxa-common.workspace = true
 fluxa-core.workspace = true
