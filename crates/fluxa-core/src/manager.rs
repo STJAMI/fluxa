@@ -51,6 +51,7 @@ pub struct CoreManager {
 
 impl CoreManager {
     pub fn new(db: Arc<StorageDb>, data_dir: PathBuf, portable_mode: bool) -> Arc<Self> {
+        crate::logging::init_logging(&data_dir);
         let settings = db.load_settings().unwrap_or_else(|_| unreachable!());
         let initial_limit = if settings.speed_limiter_enabled {
             settings.global_speed_limit_bps
@@ -150,7 +151,7 @@ impl CoreManager {
                     | DownloadStatus::Merging
                     | DownloadStatus::Verifying
             ) {
-                let old_status = item.status;
+                let _old_status = item.status;
                 let segs = self.db.load_segments(&item.id).unwrap_or_default();
                 if !segs.is_empty() {
                     item.downloaded = segs.iter().map(|s| s.downloaded).sum();
@@ -177,10 +178,9 @@ impl CoreManager {
                     );
                 } else {
                     crate::log_info!(
-                        "Startup reconciliation: reset interrupted download id={} ({}) from status={:?} to paused (downloaded={} bytes)",
+                        "Startup reconciliation: id={}, name=\"{}\", bytes kept={}",
                         item.id,
                         item.file_name,
-                        old_status,
                         item.downloaded
                     );
                     self.emit_upserted(item);

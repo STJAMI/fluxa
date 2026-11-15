@@ -818,6 +818,16 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
     );
     assert_eq!(reconciled.speed_bps, 0);
 
+    // Assert line was written to fluxa.log with id, name, and bytes kept
+    let log_file = tmp.path().join("logs").join("fluxa.log");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(log_file.exists(), "fluxa.log must exist at {}", log_file.display());
+    let log_contents = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_contents.contains("Startup reconciliation: id=dl-orphaned-reconcile, name=\"orphaned.bin\", bytes kept=16384"),
+        "fluxa.log must log one line per reconciled row (id, name, bytes kept). Contents:\n{log_contents}"
+    );
+
     // 4. Assert that a single resume_download starts the job
     let mut rx = mgr.subscribe_events();
     mgr.resume_download(&download_id)

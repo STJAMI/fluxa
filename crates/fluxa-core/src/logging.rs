@@ -10,31 +10,25 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::OnceLock;
 use std::thread;
 
 use chrono::{Datelike, Local, Utc};
+use parking_lot::RwLock;
 
-static LOG_TX: OnceLock<Sender<String>> = OnceLock::new();
-static IS_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static LOG_TX: RwLock<Option<Sender<String>>> = RwLock::new(None);
 
 pub const MAX_LOG_SIZE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
 pub const MAX_ROTATIONS: usize = 5;
 
 /// Initializes the background logger thread writing to `<data_dir>/logs/fluxa.log`.
-/// Safe to call multiple times; only the first call initializes the writer thread.
+/// Safe to call multiple times; if called with a new directory, updates destination.
 pub fn init_logging(data_dir: &Path) {
-    if IS_INITIALIZED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-
     let logs_dir = data_dir.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
 
     let (tx, rx) = channel::<String>();
-    let _ = LOG_TX.set(tx);
+    *LOG_TX.write() = Some(tx);
 
     let log_file_path = logs_dir.join("fluxa.log");
 
@@ -141,7 +135,7 @@ pub fn log_entry(level: &str, target: &str, message: &str) {
     // Also mirror to stderr so terminal output is immediately visible
     eprintln!("{line}");
 
-    if let Some(tx) = LOG_TX.get() {
+    if let Some(tx) = LOG_TX.read().as_ref() {
         let _ = tx.send(line);
     }
 }
