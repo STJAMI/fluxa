@@ -33,10 +33,51 @@ enum CliSubcommand {
     },
 }
 
+#[cfg(target_os = "windows")]
+fn show_native_error_dialog(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let wide_title: Vec<u16> = OsStr::new(title).encode_wide().chain(std::iter::once(0)).collect();
+    let wide_msg: Vec<u16> = OsStr::new(message).encode_wide().chain(std::iter::once(0)).collect();
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            lpText: *const u16,
+            lpCaption: *const u16,
+            uType: u32,
+        ) -> i32;
+    }
+    const MB_OK: u32 = 0x00000000;
+    const MB_ICONERROR: u32 = 0x00000010;
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide_msg.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_native_error_dialog(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+}
+
 #[tokio::main]
 async fn main() {
     let args = CliArgs::parse();
-    let core = CoreManager::open_default().expect("Failed to initialize Fluxa storage");
+    let core = match CoreManager::open_default() {
+        Ok(c) => c,
+        Err(e) => {
+            fluxa_core::log_error!("Fatal startup error initializing Fluxa storage: {e}");
+            show_native_error_dialog(
+                "Fluxa Startup Error",
+                &format!("Failed to initialize Fluxa storage:\n\n{e}\n\nPlease check your configuration or logs."),
+            );
+            std::process::exit(1);
+        }
+    };
 
     if let Some(CliSubcommand::Add {
         url,

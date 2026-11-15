@@ -843,3 +843,113 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
     }
     assert!(completed, "download must complete after single resume_download");
 }
+
+// 13. Legacy database migration — back up legacy db (+wal/shm) to fluxa.db.legacy-<timestamp>, create fresh schema, never silently drop tables
+#[test]
+fn test_13_db_migration_legacy_backup_and_fresh_schema() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+
+    // Create legacy-shaped database with INTEGER primary key on downloads table
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA user_version = 0;
+            CREATE TABLE downloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            INSERT INTO downloads (url, status) VALUES ('https://example.com/legacy.iso', 'paused');
+            "#,
+        )
+        .unwrap();
+    }
+    // Also create dummy wal and shm files
+    let wal_path = tmp.path().join("fluxa.db-wal");
+    let shm_path = tmp.path().join("fluxa.db-shm");
+    std::fs::write(&wal_path, b"wal data").unwrap();
+    std::fs::write(&shm_path, b"shm data").unwrap();
+
+    // Open via StorageDb::open
+    let db = StorageDb::open(&db_path).expect("must succeed by backing up legacy db and creating fresh schema");
+
+    // Assert that the newly created db has CURRENT_DB_VERSION (1)
+    let cur_items = db.list_downloads().unwrap();
+    assert!(cur_items.is_empty(), "fresh schema starts empty");
+
+    // Assert backup file was created
+    let mut backup_found = false;
+    for entry in std::fs::read_dir(tmp.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("fluxa.db.legacy-") && !name.ends_with("-wal") && !name.ends_with("-shm") {
+            backup_found = true;
+            // Verify the backup still contains the legacy table and row!
+            let backup_conn = rusqlite::Connection::open(entry.path()).unwrap();
+            let count: i64 = backup_conn
+                .query_row("SELECT count(*) FROM downloads WHERE url = 'https://example.com/legacy.iso'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "legacy table and row must be preserved in backup, never dropped");
+        }
+    }
+    assert!(backup_found, "backup file fluxa.db.legacy-<timestamp> must exist on disk");
+}
+
+// 14. Refuse to start if user_version is newer than supported
+#[test]
+fn test_14_db_refuses_newer_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 999;").unwrap();
+    }
+
+    let err = StorageDb::open(&db_path).unwrap_err();
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("newer than supported version"),
+        "expected error about newer version, got: {err_msg}"
+    );
+}
+
+// 15. Idempotent reopen — reopening existing v1 db does not re-seed or back up
+#[test]
+fn test_15_db_idempotent_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+
+    {
+        let db = StorageDb::open(&db_path).unwrap();
+        let cats = db.list_categories().unwrap();
+        assert_eq!(cats.len(), 7);
+    }
+
+    // Reopen second time
+    let db2 = StorageDb::open(&db_path).unwrap();
+    let cats2 = db2.list_categories().unwrap();
+    assert_eq!(cats2.len(), 7);
+
+    // Verify no legacy backup files were created
+    for entry in std::fs::read_dir(tmp.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".legacy-"), "no legacy backup file should be created on idempotent reopen");
+    }
+}
+
+// 16. FLUXA_DATA_DIR override so tests never touch %APPDATA%\Fluxa
+#[test]
+fn test_16_fluxa_data_dir_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::env::set_var("FLUXA_DATA_DIR", tmp.path().to_string_lossy().as_ref());
+
+    let (dir, is_portable) = crate::db::resolve_data_directory();
+    assert_eq!(dir, tmp.path());
+    assert!(!is_portable);
+
+    std::env::remove_var("FLUXA_DATA_DIR");
+}

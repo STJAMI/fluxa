@@ -15,8 +15,17 @@ use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Determines whether portable mode is active (`portable.flag` next to executable)
+/// or an explicit `FLUXA_DATA_DIR` environment override is provided,
 /// and returns `(data_dir, is_portable)`.
 pub fn resolve_data_directory() -> (PathBuf, bool) {
+    if let Ok(dir_override) = std::env::var("FLUXA_DATA_DIR") {
+        if !dir_override.trim().is_empty() {
+            let p = PathBuf::from(dir_override.trim());
+            let _ = std::fs::create_dir_all(&p);
+            return (p, false);
+        }
+    }
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if dir.join(PORTABLE_FLAG_FILE).exists() {
@@ -125,6 +134,8 @@ pub fn dpapi_decrypt_from_hex(hex_str: &str) -> Option<String> {
     String::from_utf8(raw).ok()
 }
 
+pub const CURRENT_DB_VERSION: u32 = 1;
+
 pub struct StorageDb {
     conn: Mutex<Connection>,
 }
@@ -134,6 +145,88 @@ impl StorageDb {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+
+        if db_path.exists() {
+            // Inspect existing database for user_version and legacy shape
+            let check_conn = Connection::open(db_path).map_err(|e| FluxaError::Database(e.to_string()))?;
+            let user_version: u32 = check_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap_or(0);
+
+            if user_version > CURRENT_DB_VERSION {
+                return Err(FluxaError::Database(format!(
+                    "Database user_version {user_version} is newer than supported version {CURRENT_DB_VERSION}"
+                )));
+            }
+
+            if user_version == 0 {
+                let table_count: i64 = check_conn
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+
+                if table_count > 0 {
+                    // Check if it's legacy-shaped
+                    let has_downloads: bool = check_conn
+                        .query_row(
+                            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='downloads'",
+                            [],
+                            |r| r.get::<_, i64>(0).map(|c| c > 0),
+                        )
+                        .unwrap_or(false);
+
+                    let is_legacy = if has_downloads {
+                        let id_type: String = check_conn
+                            .query_row(
+                                "SELECT type FROM pragma_table_info('downloads') WHERE name = 'id'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or_default();
+
+                        let has_domain_rules: bool = check_conn
+                            .query_row(
+                                "SELECT count(*) FROM pragma_table_info('categories') WHERE name = 'domain_rules'",
+                                [],
+                                |r| r.get::<_, i64>(0).map(|c| c > 0),
+                            )
+                            .unwrap_or(false);
+
+                        id_type.to_ascii_uppercase().contains("INT") || !has_domain_rules
+                    } else {
+                        true
+                    };
+
+                    if is_legacy {
+                        drop(check_conn);
+                        let ts = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+                        let file_name = db_path.file_name().and_then(|s| s.to_str()).unwrap_or("fluxa.db");
+                        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+                        let backup_path = parent.join(format!("{}.legacy-{}", file_name, ts));
+                        std::fs::rename(db_path, &backup_path)?;
+
+                        let wal_path = parent.join(format!("{}-wal", file_name));
+                        if wal_path.exists() {
+                            let _ = std::fs::rename(&wal_path, parent.join(format!("{}.legacy-{}-wal", file_name, ts)));
+                        }
+                        let shm_path = parent.join(format!("{}-shm", file_name));
+                        if shm_path.exists() {
+                            let _ = std::fs::rename(&shm_path, parent.join(format!("{}.legacy-{}-shm", file_name, ts)));
+                        }
+
+                        crate::log_warn!(
+                            "Detected legacy database schema at {}. Backed up to {} and creating fresh schema.",
+                            db_path.display(),
+                            backup_path.display()
+                        );
+                    }
+                }
+            }
+        }
+
         let conn =
             Connection::open(db_path).map_err(|e| FluxaError::Database(e.to_string()))?;
         let db = Self {
@@ -276,6 +369,9 @@ impl StorageDb {
             "#,
         )
         .map_err(|e| FluxaError::Database(e.to_string()))?;
+
+        conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_VERSION};"))
+            .map_err(|e| FluxaError::Database(e.to_string()))?;
 
         drop(conn);
         self.seed_defaults()?;
