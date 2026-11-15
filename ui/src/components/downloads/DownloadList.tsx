@@ -132,7 +132,7 @@ export const DownloadList: React.FC = () => {
     count: filteredIds.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => (compactDensity ? 40 : 64),
-    overscan: 2,
+    overscan: 5,
     useFlushSync: false,
   });
 
