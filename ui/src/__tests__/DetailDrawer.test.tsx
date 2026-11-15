@@ -60,6 +60,9 @@ describe('DetailDrawer', () => {
 
     render(<DetailDrawer />);
     expect(screen.getByText('Certificate not valid for this host')).toBeInTheDocument();
-    expect(screen.getByTestId('detail-drawer-error-full')).toHaveTextContent(rawError);
+    expect(screen.getByTestId('detail-drawer-error-full')).toHaveTextContent(
+      rawError.replace(/\r?\n/g, ' ')
+    );
+    expect(screen.getByTestId('detail-drawer-error-full').textContent).toBe(rawError);
   });
 });

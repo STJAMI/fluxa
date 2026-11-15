@@ -134,6 +134,7 @@ interface FluxaState {
 }
 
 let isStoreInitializing = false;
+let unsubscribeCoreEvents: (() => void) | null = null;
 
 export const useFluxaStore = create<FluxaState>((set, get) => ({
   downloads: {},
@@ -287,7 +288,11 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
       };
 
       // Subscribe to backend core events
-      coreClient.subscribe((event: CoreEvent) => {
+      if (unsubscribeCoreEvents) {
+        unsubscribeCoreEvents();
+        unsubscribeCoreEvents = null;
+      }
+      unsubscribeCoreEvents = coreClient.subscribe((event: CoreEvent) => {
         const state = get();
         switch (event.event) {
           case 'progress_batch': {
@@ -301,6 +306,18 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
           case 'download_upserted': {
             const item = event.payload as DownloadItem;
+            const current = state.downloads[item.id];
+            // Revision ordering: If download already exists in the store, ignore older revisions.
+            // If download is unknown (!current), ALWAYS insert it regardless of revision.
+            if (
+              current &&
+              item.revision !== undefined &&
+              current.revision !== undefined &&
+              item.revision < current.revision
+            ) {
+              break;
+            }
+
             if (pendingDiffs) {
               pendingDiffs = {
                 ...pendingDiffs,
@@ -386,6 +403,8 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
       });
     } catch (err) {
       console.error('[useFluxaStore] Init error:', err);
+    } finally {
+      isStoreInitializing = false;
     }
   },
 
