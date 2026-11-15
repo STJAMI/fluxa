@@ -957,3 +957,16 @@ fn test_16_fluxa_data_dir_override() {
 
     std::env::remove_var("FLUXA_DATA_DIR");
 }
+
+// 17. Regression test: CoreManager constructs safely outside any Tokio runtime without panic
+#[test]
+fn test_17_core_manager_constructs_outside_tokio_runtime_without_panic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = Arc::new(StorageDb::open(&db_path).unwrap());
+    // Must not panic with "there is no reactor running"
+    let mgr = CoreManager::new(db, tmp.path().to_path_buf(), false);
+    assert!(!mgr.portable_mode);
+    let items = mgr.db.list_downloads().unwrap();
+    assert!(items.is_empty());
+}

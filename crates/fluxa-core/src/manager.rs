@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +46,7 @@ pub struct CoreManager {
     power_controller: Arc<dyn PowerController>,
     clock: Arc<parking_lot::RwLock<Arc<dyn crate::scheduler::Clock>>>,
     revisions: Arc<Mutex<BTreeMap<DownloadId, u64>>>,
+    emitter_started: AtomicBool,
 }
 
 impl CoreManager {
@@ -71,13 +73,30 @@ impl CoreManager {
                 crate::scheduler::SystemClock,
             ))),
             revisions: Arc::new(Mutex::new(BTreeMap::new())),
+            emitter_started: AtomicBool::new(false),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
         mgr.reconcile_startup_downloads();
 
-        // Spawn 6.7 Hz (150 ms) progress batch emitter loop
-        let mgr_weak = Arc::downgrade(&mgr);
+        // If a Tokio runtime is already running on this thread (e.g. in tests or async tasks),
+        // spawn the progress batch emitter loop automatically. Otherwise, callers outside a Tokio
+        // runtime (like Tauri's sync setup hook) will start it via `mgr.start_event_loop()` inside
+        // Tauri's async runtime.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            mgr.start_event_loop();
+        }
+
+        mgr
+    }
+
+    /// Starts the background progress batch emitter loop (6.7 Hz / 150 ms).
+    /// Safe to call multiple times (idempotent); only the first call spawns the background worker.
+    pub fn start_event_loop(self: &Arc<Self>) {
+        if self.emitter_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mgr_weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -89,8 +108,11 @@ impl CoreManager {
                 }
             }
         });
+    }
 
-        mgr
+    /// Alias for `start_event_loop`.
+    pub fn start_batch_emitter(self: &Arc<Self>) {
+        self.start_event_loop();
     }
 
     pub fn open_default() -> FluxaResult<Arc<Self>> {

@@ -40,7 +40,7 @@ async fn fluxa_dispatch(
 /// Starts the Windows Named Pipe listener (`\\.\pipe\fluxa-core-ipc`) so `fluxa-host.exe`
 /// (Firefox Native Messaging bridge) can send captured downloads and sniffed media.
 pub fn spawn_named_pipe_ipc_server(core: Arc<CoreManager>, app_handle: Option<AppHandle>) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         loop {
             let Ok(server) = ServerOptions::new()
                 .first_pipe_instance(false)
@@ -56,7 +56,7 @@ pub fn spawn_named_pipe_ipc_server(core: Arc<CoreManager>, app_handle: Option<Ap
 
             let core_conn = Arc::clone(&core);
             let app_conn = app_handle.clone();
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 let mut reader = BufReader::new(server);
                 let mut line = String::new();
                 while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
@@ -299,6 +299,12 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                     std::process::exit(1);
                 }
             };
+
+            // Start background progress batch emitter loop on Tauri's async runtime
+            let core_emitter = Arc::clone(&core);
+            tauri::async_runtime::spawn(async move {
+                core_emitter.start_event_loop();
+            });
 
             app.manage(AppState {
                 core: Arc::clone(&core),
