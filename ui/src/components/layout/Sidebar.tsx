@@ -73,8 +73,19 @@ export const Sidebar: React.FC = React.memo(() => {
         {/* Brand Header */}
         <div className="h-14 flex items-center justify-between px-3.5 border-b border-border">
           <div className="flex items-center gap-2.5 overflow-hidden">
-            <div className="w-7 h-7 rounded-control bg-gradient-accent flex items-center justify-center shrink-0 shadow-glass-sm">
-              <svg className="w-4 h-4 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+            <div
+              data-testid="sidebar-logo"
+              className="w-7 h-7 rounded-control bg-accent-primary/15 border border-accent-primary/30 flex items-center justify-center shrink-0 shadow-glass-sm text-accent-primary"
+            >
+              <svg
+                className="w-4 h-4 text-accent-primary"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
                 <path d="M12 3v13m0 0l-4-4m4 4l4-4" />
                 <path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" />
               </svg>

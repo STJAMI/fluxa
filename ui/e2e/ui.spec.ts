@@ -193,6 +193,11 @@ test.describe('Fluxa Desktop UI', () => {
     await expect(row).toHaveScreenshot('download-row-light.png', { maxDiffPixelRatio: 0.01 });
     await expect(progressSegments).toHaveScreenshot('progress-segments-light.png', { maxDiffPixelRatio: 0.01 });
 
+    // Element-level screenshot: sidebar logo (light)
+    const sidebarLogo = page.locator('[data-testid="sidebar-logo"]');
+    await expect(sidebarLogo).toBeVisible();
+    await expect(sidebarLogo).toHaveScreenshot('sidebar-logo-light.png', { maxDiffPixelRatio: 0.01 });
+
     // 5. Light theme Add dialog
     await page.keyboard.press('Control+n');
     await expect(dialog).toBeVisible();
