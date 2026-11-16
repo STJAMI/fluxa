@@ -1050,6 +1050,7 @@ async fn test_19_transient_error_exhausted_attempts_marks_failed() {
 
     mgr.set_retry_backoff_base_ms(20);
     mgr.set_max_network_retries(2);
+    let mut rx = mgr.event_tx.subscribe();
 
     // Persistent 503 errors exceeding 2 attempts
     server.control.transient_503_count.store(10, Ordering::SeqCst);
@@ -1064,15 +1065,30 @@ async fn test_19_transient_error_exhausted_attempts_marks_failed() {
     let mut failed = false;
 
     while tokio::time::Instant::now() < deadline {
-        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
-            if d.status == DownloadStatus::Retrying {
-                saw_retrying = true;
-            } else if d.status == DownloadStatus::Failed {
-                failed = true;
-                break;
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id {
+                        if boxed.status == DownloadStatus::Retrying {
+                            saw_retrying = true;
+                        } else if boxed.status == DownloadStatus::Failed {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    if d.status == DownloadStatus::Retrying {
+                        saw_retrying = true;
+                    } else if d.status == DownloadStatus::Failed {
+                        failed = true;
+                        break;
+                    }
+                }
             }
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
     assert!(saw_retrying, "must observe DownloadStatus::Retrying before exhausting attempts");
