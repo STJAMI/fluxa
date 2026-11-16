@@ -14,21 +14,55 @@ interface SegmentMapMiniProps {
 // Redraws are throttled: we only repaint when the segments prop actually
 // changes (via a shallow array reference check in useEffect). The rAF-batched
 // store update already ensures this happens at most once per frame.
+// CSS token colours — cached outside render loop to avoid forced style recalculations
+let cachedColors: {
+  theme: string;
+  accent: string;
+  success: string;
+  inactive: string;
+  accentSec: string;
+} | null = null;
+
+function getThemeColors() {
+  if (typeof document === 'undefined') {
+    return {
+      theme: 'dark',
+      accent: '#9D80FF',
+      success: '#34D399',
+      inactive: 'rgba(40,48,72,0.95)',
+      accentSec: '#22D3EE',
+    };
+  }
+  const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+  if (!cachedColors || cachedColors.theme !== currentTheme) {
+    const root = getComputedStyle(document.documentElement);
+    cachedColors = {
+      theme: currentTheme,
+      accent: root.getPropertyValue('--accent-primary').trim() || '#9D80FF',
+      success: root.getPropertyValue('--success').trim() || '#34D399',
+      inactive: root.getPropertyValue('--glass-surface-active').trim() || 'rgba(40,48,72,0.95)',
+      accentSec: root.getPropertyValue('--accent-secondary').trim() || '#22D3EE',
+    };
+  }
+  return cachedColors;
+}
+
 export const SegmentMapMini: React.FC<SegmentMapMiniProps> = React.memo(
   ({ segments, className = '' }) => {
     const canvasRef = useRef<HTMLCanvasElement>(null);
+    const widthRef = useRef(0);
 
-    // CSS token colours — read once at mount, they don't change per-frame.
     const drawSegments = useCallback(
-      (canvas: HTMLCanvasElement, segs: SegmentView[]) => {
+      (canvas: HTMLCanvasElement, segs: SegmentView[], explicitWidth?: number) => {
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
         const dpr = window.devicePixelRatio || 1;
-        const cssW = canvas.clientWidth;
-        const cssH = canvas.clientHeight;
-        // Guard against zero-size (not yet laid out).
-        if (cssW === 0 || cssH === 0) return;
+        const cssW = explicitWidth || widthRef.current || canvas.clientWidth;
+        if (cssW === 0) return;
+        widthRef.current = cssW;
+
+        const cssH = 2; // fixed height in CSS: style={{ height: '2px' }}
 
         // Resize backing store only when necessary.
         const targetW = Math.round(cssW * dpr);
@@ -37,7 +71,7 @@ export const SegmentMapMini: React.FC<SegmentMapMiniProps> = React.memo(
           canvas.width = targetW;
           canvas.height = targetH;
         }
-        ctx.scale(dpr, dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
         ctx.clearRect(0, 0, cssW, cssH);
 
@@ -50,12 +84,16 @@ export const SegmentMapMini: React.FC<SegmentMapMiniProps> = React.memo(
         const totalGaps = (count - 1) * gap;
         const laneW = (cssW - totalGaps) / count;
 
-        // Read CSS custom properties for colours (falls back to hardcoded).
-        const root = getComputedStyle(document.documentElement);
-        const accent = root.getPropertyValue('--accent-primary').trim() || '#9D80FF';
-        const success = root.getPropertyValue('--success').trim() || '#34D399';
-        const inactive = root.getPropertyValue('--glass-surface-active').trim() || 'rgba(40,48,72,0.95)';
-        const accentSec = root.getPropertyValue('--accent-secondary').trim() || '#22D3EE';
+        const colors = getThemeColors();
+        const accent = colors.accent;
+        const success = colors.success;
+        const inactive = colors.inactive;
+        const accentSec = colors.accentSec;
+
+        // Gradient for active lanes (one gradient per canvas width)
+        const grad = ctx.createLinearGradient(0, 0, cssW, 0);
+        grad.addColorStop(0, accent);
+        grad.addColorStop(1, accentSec);
 
         for (let i = 0; i < count; i++) {
           const seg = visible[i];
@@ -65,34 +103,18 @@ export const SegmentMapMini: React.FC<SegmentMapMiniProps> = React.memo(
 
           // Track background
           ctx.fillStyle = inactive;
-          ctx.beginPath();
-          if (ctx.roundRect) {
-            ctx.roundRect(x, 0, laneW, laneH, laneH / 2);
-          } else {
-            ctx.rect(x, 0, laneW, laneH);
-          }
-          ctx.fill();
+          ctx.fillRect(x, 0, laneW, laneH);
 
           // Fill
           if (pct > 0) {
             if (seg.active) {
-              // Gradient for active lane
-              const grad = ctx.createLinearGradient(x, 0, x + laneW * pct, 0);
-              grad.addColorStop(0, accent);
-              grad.addColorStop(1, accentSec);
               ctx.fillStyle = grad;
             } else if (pct >= 1) {
               ctx.fillStyle = success;
             } else {
               ctx.fillStyle = accent + '66'; // 40% opacity
             }
-            ctx.beginPath();
-            if (ctx.roundRect) {
-              ctx.roundRect(x, 0, laneW * pct, laneH, laneH / 2);
-            } else {
-              ctx.rect(x, 0, laneW * pct, laneH);
-            }
-            ctx.fill();
+            ctx.fillRect(x, 0, laneW * pct, laneH);
           }
         }
 

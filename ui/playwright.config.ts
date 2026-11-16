@@ -18,6 +18,12 @@ export default defineConfig({
     {
       name: 'chromium',
       use: { ...devices['Desktop Chrome'] },
+      testIgnore: '**/benchmark.spec.ts',
+    },
+    {
+      name: 'benchmark',
+      use: { ...devices['Desktop Chrome'] },
+      testMatch: '**/benchmark.spec.ts',
     },
   ],
   webServer: {

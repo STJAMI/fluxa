@@ -218,7 +218,9 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             >
               <div
                 data-testid="download-progressbar-fill"
-                className={`h-full rounded-full relative overflow-hidden transition-[width] duration-150 ${
+                className={`h-full rounded-full relative overflow-hidden ${
+                  item.status === 'downloading' ? 'transition-none' : 'transition-[width] duration-150'
+                } ${
                   item.status === 'completed'
                     ? 'bg-status-success'
                     : item.status === 'failed'

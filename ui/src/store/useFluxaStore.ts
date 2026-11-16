@@ -324,7 +324,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
                 diffs: pendingDiffs.diffs.filter((d) => d.id !== item.id),
               };
             }
-            const updatedDownloads = { ...state.downloads, [item.id]: item };
+            const updatedDownloads = { ...state.downloads, [item.id]: { ...item } };
             const updatedIds = state.downloadIds.includes(item.id)
               ? state.downloadIds
               : [item.id, ...state.downloadIds];
@@ -509,4 +509,5 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
 if (typeof window !== 'undefined') {
   (window as any).__fluxaStore = useFluxaStore;
+  (window as any).__fluxaCoreClient = coreClient;
 }
