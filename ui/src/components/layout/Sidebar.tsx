@@ -286,12 +286,17 @@ export const Sidebar: React.FC = React.memo(() => {
 
       {/* Bottom info */}
       {!sidebarCollapsed && (
-        <div className="p-3 border-t border-border text-[11px] text-content-muted flex items-center justify-between">
+        <div
+          data-testid="sidebar-scheduler-row"
+          className="p-3 border-t border-border text-[11px] text-content-muted flex items-center justify-between select-none"
+        >
           <div className="flex items-center gap-1.5">
             <Calendar className="w-3.5 h-3.5" />
             <span>Scheduler</span>
           </div>
-          <span className="font-mono text-[10px] text-accent-primary">Active</span>
+          <span className="font-mono text-[10px] text-content-muted px-1.5 py-0.5 rounded bg-surface-base/50">
+            Coming soon
+          </span>
         </div>
       )}
     </aside>

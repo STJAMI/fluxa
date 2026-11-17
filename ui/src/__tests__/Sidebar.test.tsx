@@ -7,6 +7,7 @@ import { APP_NAME } from '../lib/brand.gen';
 describe('Sidebar', () => {
   beforeEach(async () => {
     await useFluxaStore.getState().init();
+    useFluxaStore.setState({ sidebarCollapsed: false });
   });
 
   it('renders branding and status filters', () => {
@@ -32,5 +33,13 @@ describe('Sidebar', () => {
     const collapseBtn = screen.getByTitle(/collapse sidebar|expand sidebar/i);
     fireEvent.click(collapseBtn);
     expect(useFluxaStore.getState().sidebarCollapsed).toBe(!initialCollapsed);
+  });
+
+  it('visibly marks the Scheduler row as Coming soon', () => {
+    render(<Sidebar />);
+    const schedulerRow = screen.getByTestId('sidebar-scheduler-row');
+    expect(schedulerRow).toBeInTheDocument();
+    expect(schedulerRow).toHaveTextContent('Scheduler');
+    expect(schedulerRow).toHaveTextContent('Coming soon');
   });
 });
