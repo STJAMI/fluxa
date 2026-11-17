@@ -509,5 +509,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
 if (typeof window !== 'undefined') {
   (window as any).__fluxaStore = useFluxaStore;
-  (window as any).__fluxaCoreClient = coreClient;
+  if (import.meta.env.MODE === 'test' || import.meta.env.VITE_PREVIEW === 'true') {
+    (window as any).__fluxaCoreClient = coreClient;
+  }
 }
