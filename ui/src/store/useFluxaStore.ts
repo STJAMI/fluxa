@@ -78,6 +78,21 @@ export function computeSidebarCounts(downloads: Record<DownloadId, DownloadItem>
   };
 }
 
+export function computeActiveMetrics(downloads: Record<DownloadId, DownloadItem>): {
+  globalSpeedBps: number;
+  activeCount: number;
+} {
+  let globalSpeedBps = 0;
+  let activeCount = 0;
+  for (const item of Object.values(downloads)) {
+    if (item.status === 'downloading') {
+      activeCount++;
+      globalSpeedBps += item.speed_bps || 0;
+    }
+  }
+  return { globalSpeedBps, activeCount };
+}
+
 interface FluxaState {
   // Data
   downloads: Record<DownloadId, DownloadItem>;
@@ -204,10 +219,14 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         document.documentElement.dataset.theme = initialTheme;
       }
 
+      const initialMetrics = computeActiveMetrics(downloadsMap);
+
       set({
         downloads: downloadsMap,
         downloadIds: ids,
         sidebarCounts: computeSidebarCounts(downloadsMap),
+        globalSpeedBps: initialMetrics.globalSpeedBps,
+        activeCount: initialMetrics.activeCount,
         categories: snapshot.categories,
         queues: snapshot.queues,
         schedules: snapshot.schedules,
@@ -272,17 +291,21 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
           }
         }
 
+        const metrics = computeActiveMetrics(updatedDownloads);
+        const finalSpeed = metrics.activeCount === 0 ? 0 : payload.global_speed_bps;
+        const finalActive = metrics.activeCount === 0 ? 0 : payload.active_count;
+
         if (changed) {
           set({
             downloads: updatedDownloads,
-            globalSpeedBps: payload.global_speed_bps,
-            activeCount: payload.active_count,
+            globalSpeedBps: finalSpeed,
+            activeCount: finalActive,
             ...(statusChanged ? { sidebarCounts: computeSidebarCounts(updatedDownloads) } : {}),
           });
-        } else if (state.globalSpeedBps !== payload.global_speed_bps || state.activeCount !== payload.active_count) {
+        } else if (state.globalSpeedBps !== finalSpeed || state.activeCount !== finalActive) {
           set({
-            globalSpeedBps: payload.global_speed_bps,
-            activeCount: payload.active_count,
+            globalSpeedBps: finalSpeed,
+            activeCount: finalActive,
           });
         }
       };
@@ -328,10 +351,13 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
             const updatedIds = state.downloadIds.includes(item.id)
               ? state.downloadIds
               : [item.id, ...state.downloadIds];
+            const metrics = computeActiveMetrics(updatedDownloads);
 
             set({
               downloads: updatedDownloads,
               downloadIds: updatedIds,
+              globalSpeedBps: metrics.globalSpeedBps,
+              activeCount: metrics.activeCount,
               sidebarCounts: computeSidebarCounts(updatedDownloads),
             });
             break;
@@ -350,12 +376,15 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
             const updatedIds = state.downloadIds.filter((itemId) => itemId !== id);
             const updatedSelected = state.selectedIds.filter((itemId) => itemId !== id);
             const updatedDrawer = state.activeDrawerId === id ? null : state.activeDrawerId;
+            const metrics = computeActiveMetrics(updatedDownloads);
 
             set({
               downloads: updatedDownloads,
               downloadIds: updatedIds,
               selectedIds: updatedSelected,
               activeDrawerId: updatedDrawer,
+              globalSpeedBps: metrics.globalSpeedBps,
+              activeCount: metrics.activeCount,
               sidebarCounts: computeSidebarCounts(updatedDownloads),
             });
             break;
