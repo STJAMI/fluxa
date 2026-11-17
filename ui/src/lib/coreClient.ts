@@ -880,6 +880,12 @@ export class MockCoreClient implements CoreClient {
         } as CoreCommandMap[K]['result'];
       }
 
+      case 'log_client_error': {
+        const { message, stack } = (payload || {}) as { message: string; stack?: string };
+        console.error('[MockCoreClient: UI Client Error]', message, stack);
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
       default:
         return { ok: true } as CoreCommandMap[K]['result'];
     }

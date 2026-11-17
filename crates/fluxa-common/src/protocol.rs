@@ -167,6 +167,10 @@ pub enum CoreCommand {
     },
     CheckWeeklyRelease,
     UpdateYtDlpBinary,
+    LogClientError {
+        message: String,
+        stack: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

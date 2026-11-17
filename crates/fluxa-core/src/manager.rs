@@ -1436,6 +1436,14 @@ impl CoreManager {
             CoreCommand::UpdateYtDlpBinary => {
                 Ok(serde_json::json!({ "status": "up_to_date" }))
             }
+            CoreCommand::LogClientError { message, stack } => {
+                if let Some(ref st) = stack {
+                    crate::log_error!("[UI Client Error] {message}\nStack: {st}");
+                } else {
+                    crate::log_error!("[UI Client Error] {message}");
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
         }
     }
 
