@@ -1,6 +1,7 @@
 import React, { useRef, useCallback } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { DownloadCloud, Play, Pause, Trash2, X, Plus } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { DownloadRow } from './DownloadRow';
 import { DownloadId, DownloadItem } from '../../lib/types.gen';
@@ -67,11 +68,17 @@ const TableHeaders = React.memo(() => (
 // Does NOT re-render on every progress_batch — it only watches ids/filter/search.
 // ---------------------------------------------------------------------------
 export const DownloadList: React.FC = () => {
+  if (typeof window !== 'undefined') {
+    (window as any).__downloadListRenderCount = ((window as any).__downloadListRenderCount || 0) + 1;
+  }
   // When viewing 'all' without search (the default/benchmark view),
   // return `s.downloadIds` directly by reference so DownloadList never
   // re-renders on progress ticks.
+  // Using useShallow guarantees that for filtered views, if the filtered
+  // ID list has identical elements, the previous array reference is preserved,
+  // preventing re-render loops and 'Maximum update depth exceeded' errors.
   const filteredIds = useFluxaStore(
-    useCallback((s) => {
+    useShallow((s) => {
       const q = s.searchQuery.trim().toLowerCase();
       if (s.activeFilter.type === 'all' && !q) {
         return s.downloadIds;
@@ -113,7 +120,7 @@ export const DownloadList: React.FC = () => {
 
         return true;
       });
-    }, [])
+    })
   );
 
   const searchQuery = useFluxaStore((s) => s.searchQuery);
