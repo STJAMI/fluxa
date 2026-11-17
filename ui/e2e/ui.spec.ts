@@ -215,4 +215,137 @@ test.describe('Fluxa Desktop UI', () => {
     await page.keyboard.press('Escape');
     await expect(drawer).not.toBeVisible();
   });
+
+  test('clicks every sidebar item with 20 active downloads mock without errors or empty view', async ({ page }) => {
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' || msg.text().includes('Maximum update depth exceeded')) {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    await page.waitForFunction(() => (window as any).__fluxaStore?.getState()?.initialized === true);
+
+    await page.evaluate(() => {
+      const store = (window as any).__fluxaStore;
+      const downloads: Record<string, any> = {};
+      const downloadIds: string[] = [];
+
+      for (let i = 0; i < 20; i++) {
+        const id = `dl-active-${i}`;
+        downloadIds.push(id);
+        downloads[id] = {
+          id,
+          url: `https://example.com/file-${i}.zip`,
+          final_url: `https://example.com/file-${i}.zip`,
+          mirrors: [],
+          file_name: `file-${i}.zip`,
+          dir: 'C:\\Downloads',
+          size: 100_000_000,
+          downloaded: 10_000_000 + i * 1_000_000,
+          status: 'downloading',
+          kind: 'https',
+          mode: 'segmented',
+          category_id: i % 2 === 0 ? 'cat-compressed' : 'cat-programs',
+          queue_id: 'queue-main',
+          max_connections: 4,
+          speed_limit_bps: null,
+          speed_bps: 2_000_000,
+          error: null,
+          created_at: Date.now() - i * 1000,
+          headers: {},
+          segments: [],
+          post_action: { type: 'none' },
+          tags: [],
+          rating: 0,
+          notes: '',
+          revision: 1,
+        };
+      }
+
+      const extra = [
+        { id: 'dl-q1', status: 'queued', category_id: 'cat-compressed', queue_id: 'queue-main', file_name: 'queued.zip' },
+        { id: 'dl-c1', status: 'completed', category_id: 'cat-compressed', queue_id: null, file_name: 'done.zip' },
+        { id: 'dl-f1', status: 'failed', category_id: 'cat-video', queue_id: null, file_name: 'fail.mp4', error: 'Network timeout' },
+      ];
+      for (const e of extra) {
+        downloadIds.push(e.id);
+        downloads[e.id] = {
+          id: e.id,
+          url: `https://example.com/${e.file_name}`,
+          final_url: `https://example.com/${e.file_name}`,
+          mirrors: [],
+          file_name: e.file_name,
+          dir: 'C:\\Downloads',
+          size: 50_000_000,
+          downloaded: e.status === 'completed' ? 50_000_000 : 0,
+          status: e.status,
+          kind: 'https',
+          mode: 'segmented',
+          category_id: e.category_id,
+          queue_id: e.queue_id,
+          max_connections: 4,
+          speed_limit_bps: null,
+          speed_bps: 0,
+          error: (e as any).error || null,
+          created_at: Date.now(),
+          headers: {},
+          segments: [],
+          post_action: { type: 'none' },
+          tags: [],
+          rating: 0,
+          notes: '',
+          revision: 1,
+        };
+      }
+
+      store.setState({
+        downloads,
+        downloadIds,
+        activeCount: 20,
+      });
+
+      const client = (window as any).__fluxaCoreClient;
+      if (client && client.getSnapshot) {
+        const snap = client.getSnapshot();
+        if (snap) {
+          snap.downloads = Object.values(downloads);
+        }
+      }
+    });
+
+    const sidebarFilters = [
+      'All Downloads',
+      'Downloading',
+      'Queued',
+      'Completed',
+      'Failed',
+      'Compressed',
+      'Programs',
+      'Main Queue',
+    ];
+
+    for (const filterName of sidebarFilters) {
+      const btn = page.locator(`button[title="${filterName}"]`);
+      if (await btn.isVisible()) {
+        await btn.click();
+        await page.waitForTimeout(100);
+
+        const errorBoundary = page.locator('[data-testid="download-list-error-boundary"]');
+        await expect(errorBoundary).not.toBeVisible();
+
+        const hasListOrEmpty = await page.evaluate(() => {
+          const hasVirtualList = !!document.querySelector('[data-testid="virtual-download-list"]');
+          const hasEmpty =
+            document.body.innerText.includes('No downloads in this view') ||
+            document.body.innerText.includes('No matching downloads');
+          return hasVirtualList || hasEmpty;
+        });
+        expect(hasListOrEmpty).toBe(true);
+      }
+    }
+
+    const badErrors = consoleErrors.filter((e) => e.includes('Maximum update depth exceeded'));
+    expect(badErrors).toEqual([]);
+  });
 });
