@@ -470,6 +470,7 @@ impl CoreManager {
                 let batcher = self.batcher.clone();
                 let id_for_prog = id.clone();
                 let mgr_hls = Arc::clone(self);
+                let ctrl_hls = ctrl.clone();
                 let res = download_hls_stream(
                     &item.url,
                     None,
@@ -478,6 +479,9 @@ impl CoreManager {
                     &out_path,
                     &limiter,
                     move |bytes, done_segs, total_segs| {
+                        if ctrl_hls.is_paused() || ctrl_hls.is_cancelled() {
+                            return;
+                        }
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
                             revision: mgr_hls.next_revision(&id_for_prog),
@@ -534,6 +538,7 @@ impl CoreManager {
                 let db_persist = Arc::clone(&self.db);
                 let id_persist = id.clone();
                 let mgr_http = Arc::clone(self);
+                let ctrl_http = ctrl.clone();
 
                 let res = run_http_download_job(
                     cfg,
@@ -541,6 +546,9 @@ impl CoreManager {
                     limiter,
                     ctrl.clone(),
                     move |call_site, downloaded, speed_bps, segments| {
+                        if ctrl_http.is_paused() || ctrl_http.is_cancelled() {
+                            return;
+                        }
                         use std::sync::atomic::{AtomicU64, Ordering};
                         static TICKER_COUNT: AtomicU64 = AtomicU64::new(0);
                         static TICKER_ZERO: AtomicU64 = AtomicU64::new(0);
@@ -616,6 +624,7 @@ impl CoreManager {
             self.active_controls.lock().remove(&id);
 
             if ctrl.is_cancelled() || matches!(outcome_res, Err(FluxaError::Cancelled)) {
+                self.batcher.remove_download(&id);
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
                 }
@@ -1142,6 +1151,7 @@ impl CoreManager {
                 if let Some(ctrl) = self.active_controls.lock().remove(&id) {
                     ctrl.cancel();
                 }
+                self.batcher.remove_download(&id);
                 if delete_partial_file {
                     if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
                         let part =
@@ -1160,6 +1170,7 @@ impl CoreManager {
                 if let Some(ctrl) = self.active_controls.lock().remove(&id) {
                     ctrl.cancel();
                 }
+                self.batcher.remove_download(&id);
                 if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
                     let full = PathBuf::from(&d.dir).join(&d.file_name);
                     let part = fluxa_engine::part_file_path(&full);

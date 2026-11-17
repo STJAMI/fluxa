@@ -1361,3 +1361,74 @@ async fn test_24_throttled_norange_single_stream_speed_stability() {
     assert_eq!(zero_count, 0, "no diffs should have speed 0 while Downloading after warmup, but got {zero_count}/{}", post_warmup_diffs.len());
     assert!(in_range_pct >= 0.90, "at least 90% of diffs must be within 25% of throttle (got {:.1}%)", in_range_pct * 100.0);
 }
+
+// 25. Pause all active downloads emits a progress batch with global_speed_bps == 0 within 1 s
+#[tokio::test]
+async fn test_25_pause_all_emits_zero_global_speed_within_one_second() {
+    let server = TestServerHandle::start().await;
+    let throttle = 2 * 1024 * 1024u64; // 2 MB/s
+    server.control.throttle_bps.store(throttle, Ordering::SeqCst);
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let size = 20 * 1024 * 1024u64; // 20 MB
+    let url1 = server.url(&format!("/range/{size}"));
+    let mut req1 = sample_request(&url1, "pause_all_1.bin", &tmp);
+    req1.start_mode = StartMode::StartNow;
+
+    let url2 = server.url(&format!("/range/{size}"));
+    let mut req2 = sample_request(&url2, "pause_all_2.bin", &tmp);
+    req2.start_mode = StartMode::StartNow;
+
+    let mut rx = mgr.subscribe_events();
+    let _item1 = mgr.add_download(req1).await.expect("add download 1");
+    let _item2 = mgr.add_download(req2).await.expect("add download 2");
+
+    // Wait until both downloads have active positive speed
+    let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_active_1 = false;
+    let mut saw_active_2 = false;
+    while tokio::time::Instant::now() < warmup_deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::ProgressBatch(batch)) = event {
+                    for d in &batch.diffs {
+                        if d.id == _item1.id && d.status == DownloadStatus::Downloading && d.speed_bps > 0 {
+                            saw_active_1 = true;
+                        }
+                        if d.id == _item2.id && d.status == DownloadStatus::Downloading && d.speed_bps > 0 {
+                            saw_active_2 = true;
+                        }
+                    }
+                    if saw_active_1 && saw_active_2 && batch.active_count >= 2 {
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    assert!(saw_active_1 && saw_active_2, "both downloads must have active positive speed before pausing all");
+
+    // Pause all downloads
+    mgr.handle_command(CoreCommand::PauseAll).await.expect("pause all");
+
+    // Assert a batch with global_speed_bps == 0 and active_count == 0 is emitted within 1 second
+    let pause_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut saw_zero_batch = false;
+    while tokio::time::Instant::now() < pause_deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::ProgressBatch(batch)) = event {
+                    if batch.global_speed_bps == 0 && batch.active_count == 0 {
+                        saw_zero_batch = true;
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+    assert!(saw_zero_batch, "must receive a ProgressBatch with global_speed_bps == 0 and active_count == 0 within 1s after pause all");
+}
+

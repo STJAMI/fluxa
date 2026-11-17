@@ -2,16 +2,24 @@
 //! Blueprint §3 & §16: "Progress events are batched at 4 to 10 Hz and sent as compact diffs,
 //! not per chunk, to keep the UI smooth."
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::Utc;
 use fluxa_common::{CoreEvent, DownloadId, DownloadStatus, ProgressBatchPayload, ProgressDiff};
 use parking_lot::Mutex;
 
+#[derive(Default)]
+struct BatcherInner {
+    pending: BTreeMap<DownloadId, ProgressDiff>,
+    active_downloads: BTreeSet<DownloadId>,
+    last_active_count: usize,
+    last_global_speed: u64,
+}
+
 #[derive(Default, Clone)]
 pub struct EventBatcher {
-    pending: Arc<Mutex<BTreeMap<DownloadId, ProgressDiff>>>,
+    inner: Arc<Mutex<BatcherInner>>,
 }
 
 impl EventBatcher {
@@ -21,10 +29,22 @@ impl EventBatcher {
 
     /// Records or updates the latest progress diff for `diff.id`.
     /// Never emits directly on chunk boundaries.
+    /// Non-downloading statuses always have speed 0 and None eta.
     /// A worker-path update cannot replace a nonzero speed with 0 while Downloading.
-    pub fn record_diff(&self, diff: ProgressDiff) {
-        let mut guard = self.pending.lock();
-        if let Some(existing) = guard.get_mut(&diff.id) {
+    pub fn record_diff(&self, mut diff: ProgressDiff) {
+        if diff.status != DownloadStatus::Downloading {
+            diff.speed_bps = 0;
+            diff.eta_secs = None;
+        }
+
+        let mut inner = self.inner.lock();
+        if diff.status == DownloadStatus::Downloading {
+            inner.active_downloads.insert(diff.id.clone());
+        } else {
+            inner.active_downloads.remove(&diff.id);
+        }
+
+        if let Some(existing) = inner.pending.get_mut(&diff.id) {
             let preserved_speed = if diff.speed_bps == 0
                 && diff.status == DownloadStatus::Downloading
                 && existing.speed_bps > 0
@@ -50,28 +70,56 @@ impl EventBatcher {
             existing.error = diff.error;
             existing.segments = diff.segments;
         } else {
-            guard.insert(diff.id.clone(), diff);
+            inner.pending.insert(diff.id.clone(), diff);
         }
     }
 
-    /// Flushes all pending diffs into a single `CoreEvent::ProgressBatch` if any diffs exist.
+    /// Removes a download from both pending diffs and active download tracking.
+    pub fn remove_download(&self, id: &DownloadId) {
+        let mut inner = self.inner.lock();
+        inner.pending.remove(id);
+        inner.active_downloads.remove(id);
+    }
+
+    /// Flushes all pending diffs into a single `CoreEvent::ProgressBatch`.
+    /// When actively downloading items transitions from nonzero to zero,
+    /// emits exactly one ProgressBatch with global_speed_bps = 0 and active_count = 0.
+    /// Returns None when idle afterwards (no spam).
     pub fn flush_batch(&self) -> Option<CoreEvent> {
-        let mut guard = self.pending.lock();
-        if guard.is_empty() {
+        let mut inner = self.inner.lock();
+
+        if inner.pending.is_empty() {
+            if inner.active_downloads.is_empty()
+                && (inner.last_active_count > 0 || inner.last_global_speed > 0)
+            {
+                inner.last_active_count = 0;
+                inner.last_global_speed = 0;
+                return Some(CoreEvent::ProgressBatch(ProgressBatchPayload {
+                    timestamp_ms: Utc::now().timestamp_millis(),
+                    global_speed_bps: 0,
+                    active_count: 0,
+                    diffs: Vec::new(),
+                }));
+            }
             return None;
         }
-        let diffs: Vec<ProgressDiff> = guard.values().cloned().collect();
-        guard.clear();
 
-        let global_speed_bps: u64 = diffs
-            .iter()
-            .filter(|d| d.status == DownloadStatus::Downloading)
-            .map(|d| d.speed_bps)
-            .sum();
-        let active_count = diffs
-            .iter()
-            .filter(|d| d.status == DownloadStatus::Downloading)
-            .count();
+        let diffs: Vec<ProgressDiff> = inner.pending.values().cloned().collect();
+        inner.pending.clear();
+
+        let global_speed_bps: u64 = if inner.active_downloads.is_empty() {
+            0
+        } else {
+            diffs
+                .iter()
+                .filter(|d| d.status == DownloadStatus::Downloading)
+                .map(|d| d.speed_bps)
+                .sum()
+        };
+        let active_count = inner.active_downloads.len();
+
+        inner.last_active_count = active_count;
+        inner.last_global_speed = global_speed_bps;
 
         Some(CoreEvent::ProgressBatch(ProgressBatchPayload {
             timestamp_ms: Utc::now().timestamp_millis(),
@@ -109,6 +157,102 @@ mod tests {
         assert_eq!(batch.diffs.len(), 1);
         assert_eq!(batch.diffs[0].downloaded, 500 * 1024);
         assert_eq!(batch.global_speed_bps, 10_000_000);
+        assert!(batcher.flush_batch().is_none());
+    }
+
+    #[test]
+    fn non_downloading_diff_is_never_speed_preserved() {
+        let batcher = EventBatcher::new();
+        // Record initial active downloading diff
+        batcher.record_diff(ProgressDiff {
+            id: "dl-1".into(),
+            revision: 1,
+            downloaded: 100_000,
+            size: Some(1_000_000),
+            speed_bps: 2_000_000,
+            eta_secs: Some(10),
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: Vec::new(),
+        });
+
+        // Record a non-downloading diff for the same download with nonzero speed/eta
+        batcher.record_diff(ProgressDiff {
+            id: "dl-1".into(),
+            revision: 2,
+            downloaded: 100_000,
+            size: Some(1_000_000),
+            speed_bps: 500_000,
+            eta_secs: Some(5),
+            status: DownloadStatus::Paused,
+            error: None,
+            segments: Vec::new(),
+        });
+
+        let Some(CoreEvent::ProgressBatch(batch)) = batcher.flush_batch() else {
+            panic!("expected ProgressBatch");
+        };
+        assert_eq!(batch.diffs.len(), 1);
+        let diff = &batch.diffs[0];
+        assert_eq!(diff.speed_bps, 0, "non-downloading diff must have 0 speed");
+        assert_eq!(diff.eta_secs, None, "non-downloading diff must have None eta");
+
+        // Record a fresh non-downloading diff (no prior existing diff) with nonzero speed/eta
+        batcher.record_diff(ProgressDiff {
+            id: "dl-2".into(),
+            revision: 1,
+            downloaded: 500_000,
+            size: Some(500_000),
+            speed_bps: 1_000_000,
+            eta_secs: Some(2),
+            status: DownloadStatus::Completed,
+            error: None,
+            segments: Vec::new(),
+        });
+
+        let Some(CoreEvent::ProgressBatch(batch2)) = batcher.flush_batch() else {
+            panic!("expected ProgressBatch");
+        };
+        assert_eq!(batch2.diffs.len(), 1);
+        let diff2 = &batch2.diffs[0];
+        assert_eq!(diff2.speed_bps, 0, "completed diff must have 0 speed");
+        assert_eq!(diff2.eta_secs, None, "completed diff must have None eta");
+    }
+
+    #[test]
+    fn emits_zero_batch_when_active_downloads_transition_to_zero() {
+        let batcher = EventBatcher::new();
+        // 1. Download active
+        batcher.record_diff(ProgressDiff {
+            id: "dl-1".into(),
+            revision: 1,
+            downloaded: 100_000,
+            size: Some(1_000_000),
+            speed_bps: 2_000_000,
+            eta_secs: Some(10),
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: Vec::new(),
+        });
+        let Some(CoreEvent::ProgressBatch(batch)) = batcher.flush_batch() else {
+            panic!("expected ProgressBatch");
+        };
+        assert_eq!(batch.global_speed_bps, 2_000_000);
+        assert_eq!(batch.active_count, 1);
+
+        // 2. Active download transitions to zero (e.g. cancelled/removed via remove_download)
+        batcher.remove_download(&"dl-1".into());
+
+        // flush_batch must emit exactly one zero batch!
+        let Some(CoreEvent::ProgressBatch(zero_batch)) = batcher.flush_batch() else {
+            panic!("must emit zero-speed batch when transitioning to zero active downloads");
+        };
+        assert_eq!(zero_batch.global_speed_bps, 0);
+        assert_eq!(zero_batch.active_count, 0);
+        assert!(zero_batch.diffs.is_empty());
+
+        // 3. Idle afterwards: must return None (no spam)
+        assert!(batcher.flush_batch().is_none());
         assert!(batcher.flush_batch().is_none());
     }
 }
