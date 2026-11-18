@@ -1559,4 +1559,73 @@ async fn cancel_race_with_completion_or_retry_does_not_resurrect_row() {
     }
 }
 
+#[tokio::test]
+async fn test_max_network_retries_clamped_and_zero_fails_immediately() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // 1. Verify out-of-range value (e.g. 25) is clamped to 20 via UpdateSettings
+    let mut settings = mgr.db.load_settings().unwrap();
+    settings.max_network_retries = 25;
+    mgr.handle_command(CoreCommand::UpdateSettings(Box::new(settings)))
+        .await
+        .expect("update settings");
+
+    let saved = mgr.db.load_settings().unwrap();
+    assert_eq!(
+        saved.max_network_retries, 20,
+        "max_network_retries > 20 must be clamped to 20"
+    );
+
+    // 2. Set max_network_retries = 0: must fail immediately on transient error with NO retrying
+    let mut settings0 = mgr.db.load_settings().unwrap();
+    settings0.max_network_retries = 0;
+    mgr.handle_command(CoreCommand::UpdateSettings(Box::new(settings0)))
+        .await
+        .expect("update settings to 0");
+
+    // Inject transient 503 error
+    server.control.transient_503_count.store(5, Ordering::SeqCst);
+
+    let url = server.url("/range/16384");
+    let req = sample_request(&url, "zero_retry_fail.bin", &tmp);
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_retrying = false;
+    let mut failed = false;
+
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id {
+                        if boxed.status == DownloadStatus::Retrying {
+                            saw_retrying = true;
+                        } else if boxed.status == DownloadStatus::Failed {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    if d.status == DownloadStatus::Retrying {
+                        saw_retrying = true;
+                    } else if d.status == DownloadStatus::Failed {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(!saw_retrying, "when max_network_retries == 0, download must NEVER enter Retrying status");
+    assert!(failed, "when max_network_retries == 0, transient network error must transition immediately to Failed");
+}
+
 

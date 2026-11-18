@@ -198,6 +198,7 @@ export interface AppSettings {
   onboarding_completed: boolean;
   torrent_seeding_ratio_limit?: number | null;
   torrent_seeding_minutes_limit?: number | null;
+  max_network_retries: number;
 }
 
 export interface DownloadItem {

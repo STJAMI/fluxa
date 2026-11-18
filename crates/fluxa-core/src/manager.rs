@@ -451,7 +451,7 @@ impl CoreManager {
             .max_network_retries_override
             .read()
             .unwrap_or(settings.max_network_retries)
-            .max(1);
+            .min(20);
 
         let mut attempt = 0u8;
 
@@ -1382,7 +1382,8 @@ impl CoreManager {
                 self.db.delete_site_rule(&id)?;
                 Ok(serde_json::to_value(self.db.list_site_rules()?).unwrap())
             }
-            CoreCommand::UpdateSettings(settings) => {
+            CoreCommand::UpdateSettings(mut settings) => {
+                settings.max_network_retries = settings.max_network_retries.min(20);
                 self.db.save_settings(&settings)?;
                 self.global_limiter.set_limit(if settings.speed_limiter_enabled {
                     settings.global_speed_limit_bps

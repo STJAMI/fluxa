@@ -183,6 +183,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     proxy: { kind: 'system' },
     language: 'en',
     onboarding_completed: true,
+    max_network_retries: 5,
   },
   stats: [],
   toasts: [],

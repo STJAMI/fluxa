@@ -50,6 +50,7 @@ class TestClient implements CoreClient {
         proxy: { kind: 'system' },
         language: 'en',
         onboarding_completed: true,
+        max_network_retries: 5,
       },
       sniffed_media: [],
       portable_mode: false,

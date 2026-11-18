@@ -50,6 +50,7 @@ vi.mock('@tauri-apps/api/core', () => ({
           proxy: { kind: 'system' },
           language: 'en',
           onboarding_completed: true,
+          max_network_retries: 5,
         },
         sniffed_media: [],
         portable_mode: false,

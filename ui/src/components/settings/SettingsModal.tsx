@@ -58,9 +58,15 @@ export const SettingsModal: React.FC = () => {
   };
 
   const handleSave = async () => {
-    await coreClient.dispatch('update_settings', localSettings);
-    setTheme(localSettings.theme);
-    setCompactDensity(localSettings.compact_density);
+    const rawRetries = Number(localSettings.max_network_retries);
+    const sanitizedRetries = isNaN(rawRetries) ? 0 : Math.max(0, Math.min(20, Math.floor(rawRetries)));
+    const settingsToSave = {
+      ...localSettings,
+      max_network_retries: sanitizedRetries,
+    };
+    await coreClient.dispatch('update_settings', settingsToSave);
+    setTheme(settingsToSave.theme);
+    setCompactDensity(settingsToSave.compact_density);
     setSaved(true);
     setTimeout(() => {
       setSaved(false);
@@ -262,6 +268,39 @@ export const SettingsModal: React.FC = () => {
                     onChange={(e) => setLocalSettings({ ...localSettings, max_global_connections: parseInt(e.target.value, 10) })}
                     className="w-full accent-accent-primary"
                   />
+                </div>
+
+                <div className="pt-2 border-t border-border">
+                  <div className="flex justify-between items-center mb-1">
+                    <label htmlFor="network-retries-input" className="text-content-secondary font-medium">
+                      Network retries
+                    </label>
+                    <span className="font-mono text-accent-primary font-bold">
+                      {localSettings.max_network_retries}
+                    </span>
+                  </div>
+                  <input
+                    id="network-retries-input"
+                    aria-label="Network retries"
+                    type="number"
+                    min={0}
+                    max={20}
+                    step={1}
+                    value={localSettings.max_network_retries}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      if (isNaN(val)) {
+                        setLocalSettings({ ...localSettings, max_network_retries: 0 });
+                        return;
+                      }
+                      const clamped = Math.max(0, Math.min(20, Math.floor(val)));
+                      setLocalSettings({ ...localSettings, max_network_retries: clamped });
+                    }}
+                    className="glass-input text-xs w-32 font-mono"
+                  />
+                  <p className="text-[10px] text-content-muted mt-1">
+                    Automatic retries for temporary network errors (DNS, connection reset, timeouts, 429/5xx). Waits 1s, 2s, 4s... up to 30s between attempts.
+                  </p>
                 </div>
 
                 <div className="pt-2 border-t border-border space-y-2.5">

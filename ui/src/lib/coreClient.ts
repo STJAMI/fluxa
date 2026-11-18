@@ -206,6 +206,7 @@ export class MockCoreClient implements CoreClient {
       onboarding_completed: true,
       torrent_seeding_ratio_limit: 1.5,
       torrent_seeding_minutes_limit: 60,
+      max_network_retries: 5,
     };
 
     const mockDownloads: DownloadItem[] = [
