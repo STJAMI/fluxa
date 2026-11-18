@@ -11,6 +11,7 @@ import {
   ThemeMode,
   CoreEvent,
   ProgressBatchPayload,
+  ProgressDiff,
 } from '../lib/types.gen';
 import { coreClient } from '../lib/coreClient';
 
@@ -334,8 +335,25 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         const state = get();
         switch (event.event) {
           case 'progress_batch': {
-            // Accumulate into the pending slot; schedule a single flush per rAF.
-            pendingDiffs = event.payload as ProgressBatchPayload;
+            // Accumulate into the pending slot; coalesce all batches within an animation frame.
+            const batch = event.payload as ProgressBatchPayload;
+            if (!pendingDiffs) {
+              pendingDiffs = { ...batch, diffs: [...batch.diffs] };
+            } else {
+              const diffMap = new Map<string, ProgressDiff>();
+              for (const d of pendingDiffs.diffs) {
+                diffMap.set(d.id, d);
+              }
+              for (const d of batch.diffs) {
+                diffMap.set(d.id, d);
+              }
+              pendingDiffs = {
+                timestamp_ms: Math.max(pendingDiffs.timestamp_ms, batch.timestamp_ms),
+                global_speed_bps: batch.global_speed_bps,
+                active_count: Math.max(pendingDiffs.active_count, batch.active_count),
+                diffs: Array.from(diffMap.values()),
+              };
+            }
             if (rafHandle === 0) {
               rafHandle = requestAnimationFrame(flushPendingDiffs);
             }

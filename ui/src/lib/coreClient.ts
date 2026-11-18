@@ -143,8 +143,10 @@ export class MockCoreClient implements CoreClient {
     this.startProgressSimulation();
   }
 
-  private nextRevision(id: string): number {
-    const r = (this.downloadRevisions.get(id) ?? 0) + 1;
+  private nextRevision(id: string, initialRev: number = 0): number {
+    const current = this.downloadRevisions.get(id);
+    const base = current !== undefined ? current : initialRev;
+    const r = base + 1;
     this.downloadRevisions.set(id, r);
     return r;
   }
@@ -477,6 +479,13 @@ export class MockCoreClient implements CoreClient {
   }
 
   public simulateTick(): void {
+    if (typeof window !== 'undefined' && (window as any).__fluxaStore) {
+      const storeDownloads = (window as any).__fluxaStore.getState?.()?.downloads;
+      if (storeDownloads && Object.keys(storeDownloads).length > this.snapshot.downloads.length) {
+        this.snapshot.downloads = Object.values(storeDownloads);
+      }
+    }
+
     const downloadingItems = this.snapshot.downloads.filter((d) => d.status === 'downloading');
     if (downloadingItems.length === 0) return;
 
@@ -583,7 +592,7 @@ export class MockCoreClient implements CoreClient {
         });
       }
 
-      const rev = this.nextRevision(item.id);
+      const rev = this.nextRevision(item.id, item.revision || 1);
       item.revision = rev;
       diffs.push({
         id: item.id,

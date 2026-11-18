@@ -89,6 +89,35 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
       }
     });
 
+    // Deterministic readiness barrier: wait until store exists and all 20 items are present and in 'downloading' status
+    await page.waitForFunction(() => {
+      const store = (window as any).__fluxaStore;
+      if (!store || typeof store.getState !== 'function') return false;
+      const state = store.getState();
+      if (!state || !state.downloads || !state.downloadIds) return false;
+      if (state.downloadIds.length < 1000) return false;
+      for (let i = 0; i < 20; i++) {
+        const id = `dl-perf-${i}`;
+        const item = state.downloads[id];
+        if (!item || item.status !== 'downloading' || !item.size || item.size <= 0) {
+          return false;
+        }
+      }
+      return true;
+    }, { timeout: 10000 });
+
+    // Loud guard: verify downloading count in store is >= 20 before starting passes
+    const readyDownloadingItems = await page.evaluate(() => {
+      const store = (window as any).__fluxaStore;
+      if (!store) throw new Error('__fluxaStore not found on window');
+      const state = store.getState();
+      if (!state || !state.downloads) throw new Error('store.getState().downloads is empty');
+      return Object.values(state.downloads).filter(
+        (d: any) => d.status === 'downloading'
+      ).length;
+    });
+    expect(readyDownloadingItems).toBeGreaterThanOrEqual(20);
+
     // Deterministic settled signal (replaces 600ms sleep):
     // 1. Initial item in viewport is mounted and visible
     await expect(page.locator('[data-testid="download-row-dl-perf-0"]')).toBeVisible();
@@ -125,10 +154,22 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
         fps: number;
         samples: number;
         droppedFrames: number;
+        canvasDraws: number;
+        flushCount: number;
       }>;
       medianP95: number;
       worstP95: number;
       allP95s: number[];
+      perfMetrics: {
+        canvasDuration: number;
+        canvasDraws: number;
+        rowRenderDuration: number;
+        rowRenderCount: number;
+        virtualizerDuration: number;
+        virtualizerCalls: number;
+        storeFlushDuration: number;
+        storeFlushCalls: number;
+      };
     }>((resolve) => {
       const container = (document.querySelector('[data-testid="virtual-download-list"]') ||
         document.querySelector('main .overflow-y-auto')) as HTMLElement;
@@ -186,11 +227,14 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
       rowObserver.observe(container, { childList: true, subtree: true, attributes: true, characterData: true });
 
       // Live 5 Hz diffs (every 200 ms) via production coreClient / store event loop across all 5 passes
-      const diffInterval = setInterval(() => {
+      const emitDiffTick = () => {
         const client = (window as any).__fluxaCoreClient;
-        if (client && client.simulateTick) {
-          client.simulateTick();
-          return;
+        if (client && typeof client.simulateTick === 'function' && typeof client.getSnapshot === 'function') {
+          const snap = client.getSnapshot();
+          if (snap && snap.downloads && snap.downloads.some((d: any) => d.id === 'dl-perf-0')) {
+            client.simulateTick();
+            return;
+          }
         }
 
         // Production/preview mode: drive realistic diffs through store's handleCoreEvent batch path
@@ -249,7 +293,9 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
             },
           });
         }
-      }, 200);
+      };
+
+      const diffInterval = setInterval(emitDiffTick, 200);
 
       const TOTAL_PASSES = 5;
       const DURATION_PER_PASS_MS = 3000;
@@ -267,6 +313,8 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
         fps: number;
         samples: number;
         droppedFrames: number;
+        canvasDraws: number;
+        flushCount: number;
       }> = [];
 
       let currentPass = 1;
@@ -274,11 +322,17 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
       let pos = 0;
       let lastTime = 0;
       let passStartTime = 0;
+      let passStartCanvas = 0;
+      let passStartFlush = 0;
+      let passStartMeasure = 0;
 
       const runFrame = (now: number) => {
         if (lastTime === 0) {
           lastTime = now;
           passStartTime = now;
+          passStartCanvas = perfMetrics.canvasDraws;
+          passStartFlush = perfMetrics.storeFlushCalls;
+          passStartMeasure = performance.getEntriesByName('fluxa:store-flush').length;
           requestAnimationFrame(runFrame);
           return;
         }
@@ -311,6 +365,13 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
           const droppedFrames = samples.filter((t) => t > 20).length;
           const fps = avg > 0 ? 1000 / avg : 60;
 
+          const currentMeasure = performance.getEntriesByName('fluxa:store-flush').length;
+          const passCanvasDraws = perfMetrics.canvasDraws - passStartCanvas;
+          const passFlushCalls = Math.max(
+            perfMetrics.storeFlushCalls - passStartFlush,
+            currentMeasure - passStartMeasure
+          );
+
           passResults.push({
             pass: currentPass,
             avgMs: Number(avg.toFixed(2)),
@@ -323,6 +384,8 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
             fps: Number(fps.toFixed(1)),
             samples: samples.length,
             droppedFrames,
+            canvasDraws: passCanvasDraws,
+            flushCount: passFlushCalls,
           });
 
           if (currentPass < TOTAL_PASSES) {
@@ -330,6 +393,9 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
             frameDeltas = [];
             lastTime = 0;
             passStartTime = 0;
+            passStartCanvas = perfMetrics.canvasDraws;
+            passStartFlush = perfMetrics.storeFlushCalls;
+            passStartMeasure = performance.getEntriesByName('fluxa:store-flush').length;
             pos = 0;
             container.scrollTop = 0;
             requestAnimationFrame(runFrame);
@@ -337,8 +403,9 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
             clearInterval(diffInterval);
 
             const flushEntries = performance.getEntriesByName('fluxa:store-flush');
-            if (flushEntries.length > 0 && perfMetrics.storeFlushCalls === 0) {
-              perfMetrics.storeFlushCalls = flushEntries.length;
+            const totalFlushCalls = Math.max(perfMetrics.storeFlushCalls, flushEntries.length);
+            perfMetrics.storeFlushCalls = totalFlushCalls;
+            if (flushEntries.length > 0) {
               perfMetrics.storeFlushDuration = flushEntries.reduce((sum, e) => sum + e.duration, 0);
             }
 
@@ -364,7 +431,7 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
     console.log(`=== 5-Pass Realistic Benchmark Results (Overscan 5, 20 Downloading + 4-Seg Canvases + 5 Hz Diffs) ===`);
     results.passes.forEach((p) => {
       console.log(
-        `Pass ${p.pass}: p95 = ${p.p95Ms} ms | p50 = ${p.p50Ms} ms | Avg = ${p.avgMs} ms | FPS = ${p.fps} | Dropped (>20ms): ${p.droppedFrames}/${p.samples} | Max = ${p.maxMs} ms`
+        `Pass ${p.pass}: p95 = ${p.p95Ms} ms | p50 = ${p.p50Ms} ms | Avg = ${p.avgMs} ms | FPS = ${p.fps} | Dropped (>20ms): ${p.droppedFrames}/${p.samples} | Max = ${p.maxMs} ms | Canvas draws = ${p.canvasDraws} | Store flushes = ${p.flushCount}`
       );
     });
     console.log(`All per-pass p95 values: [${results.allP95s.join(', ')}] ms`);
@@ -378,6 +445,24 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
       console.log(`(c) Virtualizer measure/scroll work: Total = ${pm.virtualizerDuration.toFixed(2)} ms | Count = ${pm.virtualizerCalls} | Avg = ${(pm.virtualizerCalls ? pm.virtualizerDuration / pm.virtualizerCalls : 0).toFixed(3)} ms/scroll`);
       console.log(`(d) Store flush: Total = ${pm.storeFlushDuration.toFixed(2)} ms | Count = ${pm.storeFlushCalls} | Avg = ${(pm.storeFlushCalls ? pm.storeFlushDuration / pm.storeFlushCalls : 0).toFixed(3)} ms/flush`);
     }
+
+    // Guard: flush count >= 100 per run
+    const totalFlushes = (results as any).perfMetrics?.storeFlushCalls || 0;
+    console.log(`Total store flushes across benchmark run: ${totalFlushes}`);
+    expect(totalFlushes).toBeGreaterThanOrEqual(100);
+
+    // Guard: at least 20 items in 'downloading' status
+    const finalDownloadingCount = await page.evaluate(() => {
+      const store = (window as any).__fluxaStore;
+      if (!store) throw new Error('__fluxaStore not found on window');
+      const state = store.getState();
+      if (!state || !state.downloads) throw new Error('store.getState().downloads is empty');
+      return Object.values(state.downloads).filter(
+        (d: any) => d.status === 'downloading'
+      ).length;
+    });
+    console.log(`Final downloading items in store: ${finalDownloadingCount}`);
+    expect(finalDownloadingCount).toBeGreaterThanOrEqual(20);
 
     // Assertion uses median-of-p95 <= 20 ms (threshold stays 20)
     expect(results.medianP95).toBeLessThanOrEqual(20);
