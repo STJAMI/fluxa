@@ -136,6 +136,7 @@ interface FluxaState {
   setTheme: (theme: ThemeMode) => void;
   setCompactDensity: (compact: boolean) => void;
   dismissToast: (id: string) => void;
+  handleCoreEvent: (event: CoreEvent) => void;
 
   // Core Commands
   pauseDownload: (id: DownloadId) => Promise<void>;
@@ -199,6 +200,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   theme: 'dark',
   compactDensity: false,
   initialized: false,
+  handleCoreEvent: () => {},
 
   init: async () => {
     if (get().initialized || isStoreInitializing) return;
@@ -238,7 +240,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
       });
 
       // rAF-batch accumulator: coalesce all progress_batch events that arrive
-      // within a single animation frame into one Zustand set() call.
+      // within a single animation frame into one Zustand setState call.
       let pendingDiffs: ProgressBatchPayload | null = null;
       let rafHandle = 0;
 
@@ -247,6 +249,10 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         if (!pendingDiffs) return;
         const payload = pendingDiffs;
         pendingDiffs = null;
+
+        if (typeof performance !== 'undefined' && performance.mark) {
+          performance.mark('fluxa:store-flush:start');
+        }
 
         const state = get();
         // Build a new downloads map, touching ONLY the entries that changed.
@@ -296,26 +302,30 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         const finalActive = metrics.activeCount === 0 ? 0 : payload.active_count;
 
         if (changed) {
-          set({
+          useFluxaStore.setState({
             downloads: updatedDownloads,
             globalSpeedBps: finalSpeed,
             activeCount: finalActive,
             ...(statusChanged ? { sidebarCounts: computeSidebarCounts(updatedDownloads) } : {}),
           });
         } else if (state.globalSpeedBps !== finalSpeed || state.activeCount !== finalActive) {
-          set({
+          useFluxaStore.setState({
             globalSpeedBps: finalSpeed,
             activeCount: finalActive,
           });
         }
+
+        if (typeof performance !== 'undefined' && performance.mark && performance.measure) {
+          performance.mark('fluxa:store-flush:end');
+          try {
+            performance.measure('fluxa:store-flush', 'fluxa:store-flush:start', 'fluxa:store-flush:end');
+          } catch {
+            // ignore if marks cleared
+          }
+        }
       };
 
-      // Subscribe to backend core events
-      if (unsubscribeCoreEvents) {
-        unsubscribeCoreEvents();
-        unsubscribeCoreEvents = null;
-      }
-      unsubscribeCoreEvents = coreClient.subscribe((event: CoreEvent) => {
+      const handleCoreEvent = (event: CoreEvent) => {
         const state = get();
         switch (event.event) {
           case 'progress_batch': {
@@ -429,6 +439,17 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
           default:
             break;
         }
+      };
+
+      set({ handleCoreEvent });
+
+      // Subscribe to backend core events
+      if (unsubscribeCoreEvents) {
+        unsubscribeCoreEvents();
+        unsubscribeCoreEvents = null;
+      }
+      unsubscribeCoreEvents = coreClient.subscribe((event: CoreEvent) => {
+        get().handleCoreEvent(event);
       });
     } catch (err) {
       console.error('[useFluxaStore] Init error:', err);

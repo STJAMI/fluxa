@@ -185,11 +185,69 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
       });
       rowObserver.observe(container, { childList: true, subtree: true, attributes: true, characterData: true });
 
-      // Live 5 Hz diffs (every 200 ms) via production coreClient event loop across all 5 passes
+      // Live 5 Hz diffs (every 200 ms) via production coreClient / store event loop across all 5 passes
       const diffInterval = setInterval(() => {
         const client = (window as any).__fluxaCoreClient;
         if (client && client.simulateTick) {
           client.simulateTick();
+          return;
+        }
+
+        // Production/preview mode: drive realistic diffs through store's handleCoreEvent batch path
+        const currentStore = (window as any).__fluxaStore;
+        if (!currentStore) return;
+        const state = currentStore.getState();
+        if (state && typeof state.handleCoreEvent === 'function') {
+          const diffs: any[] = [];
+          let globalSpeed = 0;
+
+          for (let i = 0; i < 20; i++) {
+            const id = `dl-perf-${i}`;
+            const item = state.downloads[id];
+            if (!item || !item.size) continue;
+
+            const speedBps = 8_000_000;
+            const deltaBytes = Math.floor(speedBps * 0.2);
+            const newDownloaded = Math.min(item.size, item.downloaded + deltaBytes);
+            globalSpeed += speedBps;
+
+            const remainingBytes = item.size - newDownloaded;
+            const etaSecs = speedBps > 0 ? Math.ceil(remainingBytes / speedBps) : null;
+
+            const segments = (item.segments || []).map((seg: any) => {
+              const segCap = seg.end - seg.start + 1;
+              const segDelta = Math.floor(deltaBytes / 4);
+              const segDl = Math.min(segCap, seg.downloaded + segDelta);
+              return {
+                ...seg,
+                downloaded: segDl,
+                speed_bps: 2_000_000,
+                active: segDl < segCap,
+              };
+            });
+
+            diffs.push({
+              id,
+              revision: (item.revision || 1) + 1,
+              downloaded: newDownloaded,
+              size: item.size,
+              speed_bps: speedBps,
+              eta_secs: etaSecs,
+              status: 'downloading',
+              error: null,
+              segments,
+            });
+          }
+
+          state.handleCoreEvent({
+            event: 'progress_batch',
+            payload: {
+              timestamp_ms: Date.now(),
+              global_speed_bps: globalSpeed,
+              active_count: 20,
+              diffs,
+            },
+          });
         }
       }, 200);
 
@@ -277,6 +335,12 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
             requestAnimationFrame(runFrame);
           } else {
             clearInterval(diffInterval);
+
+            const flushEntries = performance.getEntriesByName('fluxa:store-flush');
+            if (flushEntries.length > 0 && perfMetrics.storeFlushCalls === 0) {
+              perfMetrics.storeFlushCalls = flushEntries.length;
+              perfMetrics.storeFlushDuration = flushEntries.reduce((sum, e) => sum + e.duration, 0);
+            }
 
             const allP95s = passResults.map((p) => p.p95Ms);
             const sortedP95s = [...allP95s].sort((a, b) => a - b);
