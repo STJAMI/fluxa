@@ -15,6 +15,7 @@ struct BatcherInner {
     active_downloads: BTreeSet<DownloadId>,
     last_active_count: usize,
     last_global_speed: u64,
+    removed_tombstones: BTreeSet<DownloadId>,
 }
 
 #[derive(Default, Clone)]
@@ -38,6 +39,9 @@ impl EventBatcher {
         }
 
         let mut inner = self.inner.lock();
+        if inner.removed_tombstones.contains(&diff.id) {
+            return;
+        }
         if diff.status == DownloadStatus::Downloading {
             inner.active_downloads.insert(diff.id.clone());
         } else {
@@ -74,11 +78,19 @@ impl EventBatcher {
         }
     }
 
-    /// Removes a download from both pending diffs and active download tracking.
+    /// Removes a download from both pending diffs and active download tracking,
+    /// and records it in removed_tombstones so trailing callbacks cannot re-insert it.
     pub fn remove_download(&self, id: &DownloadId) {
         let mut inner = self.inner.lock();
         inner.pending.remove(id);
         inner.active_downloads.remove(id);
+        inner.removed_tombstones.insert(id.clone());
+    }
+
+    /// Clears any removal tombstone for an id (e.g. when a download is re-added).
+    pub fn unremove_download(&self, id: &DownloadId) {
+        let mut inner = self.inner.lock();
+        inner.removed_tombstones.remove(id);
     }
 
     /// Flushes all pending diffs into a single `CoreEvent::ProgressBatch`.
@@ -254,5 +266,47 @@ mod tests {
         // 3. Idle afterwards: must return None (no spam)
         assert!(batcher.flush_batch().is_none());
         assert!(batcher.flush_batch().is_none());
+    }
+
+    #[test]
+    fn trailing_diff_after_remove_download_is_ignored() {
+        let batcher = EventBatcher::new();
+        batcher.record_diff(ProgressDiff {
+            id: "dl-1".into(),
+            revision: 1,
+            downloaded: 100_000,
+            size: Some(1_000_000),
+            speed_bps: 2_000_000,
+            eta_secs: Some(10),
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: Vec::new(),
+        });
+        let _ = batcher.flush_batch();
+
+        // Download removed
+        batcher.remove_download(&"dl-1".into());
+        let _ = batcher.flush_batch(); // consumes the zero-speed batch
+
+        // In-flight progress diff arrives after remove_download:
+        batcher.record_diff(ProgressDiff {
+            id: "dl-1".into(),
+            revision: 2,
+            downloaded: 200_000,
+            size: Some(1_000_000),
+            speed_bps: 2_000_000,
+            eta_secs: Some(8),
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: Vec::new(),
+        });
+
+        // Batcher must NOT resurrect dl-1 or emit a diff for it!
+        let trailing = batcher.flush_batch();
+        assert!(
+            trailing.is_none(),
+            "batcher must not resurrect or flush diff for removed download, got {:?}",
+            trailing
+        );
     }
 }

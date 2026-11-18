@@ -1432,3 +1432,131 @@ async fn test_25_pause_all_emits_zero_global_speed_within_one_second() {
     assert!(saw_zero_batch, "must receive a ProgressBatch with global_speed_bps == 0 and active_count == 0 within 1s after pause all");
 }
 
+#[tokio::test]
+async fn cancel_active_downloads_never_resurrects_in_db_or_events() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let mut rx = mgr.event_tx.subscribe();
+
+    let mut ids = Vec::new();
+    for i in 1..=10 {
+        let req = sample_request(
+            &server.url("/speed/1000000/chunk/16384"),
+            &format!("bulk_cancel_{}.bin", i),
+            &tmp,
+        );
+        let item = mgr.add_download(req).await.expect("add download");
+        ids.push(item.id);
+    }
+
+    // Let downloads start streaming
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Concurrently cancel 9 of them (leaving ids[9])
+    let to_cancel = ids[0..9].to_vec();
+    for id in &to_cancel {
+        mgr.handle_command(CoreCommand::CancelDownload {
+            id: id.clone(),
+            delete_partial_file: true,
+        })
+        .await
+        .unwrap();
+    }
+
+    // Wait for in-flight tasks and event loops to settle
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Check DB: None of the cancelled downloads should exist in SQLite!
+    let all = mgr.db.list_downloads().unwrap();
+    for id in &to_cancel {
+        assert!(
+            all.iter().all(|d| &d.id != id),
+            "cancelled download {} must NOT exist in SQLite db, found: {:?}",
+            id,
+            all.iter().map(|d| &d.id).collect::<Vec<_>>()
+        );
+    }
+
+    // Check Event stream: For each cancelled id, no DownloadUpserted event must appear after DownloadRemoved
+    let mut removed_seen = std::collections::HashSet::new();
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            CoreEvent::DownloadRemoved { id } => {
+                removed_seen.insert(id);
+            }
+            CoreEvent::DownloadUpserted(item) => {
+                if removed_seen.contains(&item.id) {
+                    panic!("DownloadUpserted emitted for id {} AFTER it was removed!", item.id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancel_race_with_completion_or_retry_does_not_resurrect_row() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let mut rx = mgr.event_tx.subscribe();
+
+    // Add 25 downloads
+    let mut ids = Vec::new();
+    for i in 1..=25 {
+        let url = if i % 2 == 0 {
+            server.url("/speed/1000000/chunk/16384")
+        } else {
+            server.url("/range/1024")
+        };
+        let req = sample_request(&url, &format!("bulk_race_{}.bin", i), &tmp);
+        let item = mgr.add_download(req).await.expect("add download");
+        ids.push(item.id);
+    }
+
+    // Rapidly cancel 24 downloads (all except ids[24])
+    let to_cancel = ids[0..24].to_vec();
+    for id in &to_cancel {
+        let _ = mgr
+            .handle_command(CoreCommand::CancelDownload {
+                id: id.clone(),
+                delete_partial_file: true,
+            })
+            .await;
+    }
+
+    // Wait for all worker tasks to complete
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Check DB: None of the 24 cancelled downloads should exist in SQLite!
+    let all = mgr.db.list_downloads().unwrap();
+    for id in &to_cancel {
+        assert!(
+            all.iter().all(|d| &d.id != id),
+            "cancelled download {} must NOT exist in SQLite db, found: {:?}",
+            id,
+            all.iter().map(|d| &d.id).collect::<Vec<_>>()
+        );
+    }
+
+    // Check Event stream: For each cancelled id, no DownloadUpserted event must appear after DownloadRemoved
+    let mut removed_seen = std::collections::HashSet::new();
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            CoreEvent::DownloadRemoved { id } => {
+                removed_seen.insert(id);
+            }
+            CoreEvent::DownloadUpserted(item) => {
+                if removed_seen.contains(&item.id) {
+                    panic!("DownloadUpserted emitted for id {} AFTER it was removed!", item.id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+

@@ -1,7 +1,7 @@
 //! Central `CoreManager` coordinating SQLite storage, the multi-connection engine,
 //! media/torrent workers, queues, site rules, and batched UI events.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -49,6 +49,7 @@ pub struct CoreManager {
     emitter_started: AtomicBool,
     pub max_network_retries_override: Arc<parking_lot::RwLock<Option<u8>>>,
     pub retry_backoff_base_ms: Arc<parking_lot::RwLock<Option<u64>>>,
+    cancelled_ids: Arc<Mutex<HashSet<DownloadId>>>,
 }
 
 impl CoreManager {
@@ -79,6 +80,7 @@ impl CoreManager {
             emitter_started: AtomicBool::new(false),
             max_network_retries_override: Arc::new(parking_lot::RwLock::new(None)),
             retry_backoff_base_ms: Arc::new(parking_lot::RwLock::new(None)),
+            cancelled_ids: Arc::new(Mutex::new(HashSet::new())),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -227,7 +229,22 @@ impl CoreManager {
         *map.entry(id.to_string()).or_insert(1)
     }
 
+    pub fn is_cancelled_or_deleted(&self, id: &str) -> bool {
+        self.cancelled_ids.lock().contains(id)
+    }
+
+    pub fn mark_cancelled_or_deleted(&self, id: &DownloadId) {
+        self.cancelled_ids.lock().insert(id.clone());
+    }
+
+    pub fn unmark_cancelled_or_deleted(&self, id: &DownloadId) {
+        self.cancelled_ids.lock().remove(id);
+    }
+
     pub fn emit_upserted(&self, mut item: DownloadItem) {
+        if self.is_cancelled_or_deleted(&item.id) {
+            return;
+        }
         item.revision = self.next_revision(&item.id);
         self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
     }
@@ -402,6 +419,8 @@ impl CoreManager {
             revision: 0,
         };
 
+        self.unmark_cancelled_or_deleted(&item.id);
+        self.batcher.unremove_download(&item.id);
         self.db.upsert_download(&item, req.cookies.as_deref())?;
         self.emit_upserted(item.clone());
 
@@ -420,6 +439,9 @@ impl CoreManager {
     }
 
     async fn execute_download_task(self: &Arc<Self>, id: DownloadId) -> FluxaResult<()> {
+        if self.is_cancelled_or_deleted(&id) {
+            return Ok(());
+        }
         let settings = self.db.load_settings()?;
         if settings.prevent_sleep_while_downloading {
             self.power_controller.set_prevent_sleep(true);
@@ -435,6 +457,9 @@ impl CoreManager {
 
         loop {
             attempt += 1;
+            if self.is_cancelled_or_deleted(&id) {
+                return Ok(());
+            }
 
             let mut item = self
                 .db
@@ -442,6 +467,10 @@ impl CoreManager {
                 .into_iter()
                 .find(|d| d.id == id)
                 .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
+
+            if self.is_cancelled_or_deleted(&id) {
+                return Ok(());
+            }
 
             item.status = DownloadStatus::Downloading;
             item.error = None;
@@ -460,6 +489,9 @@ impl CoreManager {
             );
 
             let ctrl = JobControlHandle::new();
+            if self.is_cancelled_or_deleted(&id) {
+                return Ok(());
+            }
             self.active_controls.lock().insert(id.clone(), ctrl.clone());
 
             let limiter =
@@ -623,7 +655,10 @@ impl CoreManager {
 
             self.active_controls.lock().remove(&id);
 
-            if ctrl.is_cancelled() || matches!(outcome_res, Err(FluxaError::Cancelled)) {
+            if self.is_cancelled_or_deleted(&id)
+                || ctrl.is_cancelled()
+                || matches!(outcome_res, Err(FluxaError::Cancelled))
+            {
                 self.batcher.remove_download(&id);
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
@@ -632,6 +667,9 @@ impl CoreManager {
             }
 
             if ctrl.is_paused() {
+                if self.is_cancelled_or_deleted(&id) {
+                    return Ok(());
+                }
                 let segs = self.db.load_segments(&id).unwrap_or_default();
                 item.downloaded = segs.iter().map(|s| s.downloaded).sum();
                 item.status = DownloadStatus::Paused;
@@ -669,6 +707,9 @@ impl CoreManager {
                     return self.finalize_item_after_run(item, Ok(data)).await;
                 }
                 Err(ref err) if err.is_transient_network_error() && attempt < max_attempts => {
+                    if self.is_cancelled_or_deleted(&id) {
+                        return Ok(());
+                    }
                     crate::log_warn!(
                         "Transient network error on download id={} (attempt {}/{}): {}. Auto-retrying...",
                         item.id,
@@ -768,6 +809,9 @@ impl CoreManager {
         mut item: DownloadItem,
         result: FluxaResult<(u64, Option<String>)>,
     ) -> FluxaResult<()> {
+        if self.is_cancelled_or_deleted(&item.id) {
+            return Ok(());
+        }
         let settings = self.db.load_settings()?;
 
         match result {
@@ -1148,6 +1192,7 @@ impl CoreManager {
                 id,
                 delete_partial_file,
             } => {
+                self.mark_cancelled_or_deleted(&id);
                 if let Some(ctrl) = self.active_controls.lock().remove(&id) {
                     ctrl.cancel();
                 }
@@ -1167,6 +1212,7 @@ impl CoreManager {
                 id,
                 delete_file_on_disk,
             } => {
+                self.mark_cancelled_or_deleted(&id);
                 if let Some(ctrl) = self.active_controls.lock().remove(&id) {
                     ctrl.cancel();
                 }

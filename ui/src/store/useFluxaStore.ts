@@ -243,6 +243,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
       // within a single animation frame into one Zustand setState call.
       let pendingDiffs: ProgressBatchPayload | null = null;
       let rafHandle = 0;
+      const removedTombstones = new Set<string>();
 
       const flushPendingDiffs = () => {
         rafHandle = 0;
@@ -264,6 +265,9 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         let statusChanged = false;
 
         for (const diff of payload.diffs) {
+          if (removedTombstones.has(diff.id)) {
+            continue;
+          }
           const current = updatedDownloads[diff.id];
           if (current) {
             // Revision ordering: ignore diffs not newer than the last applied revision.
@@ -339,6 +343,10 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
           case 'download_upserted': {
             const item = event.payload as DownloadItem;
+            // Ignore trailing events for removed downloads
+            if (removedTombstones.has(item.id)) {
+              break;
+            }
             const current = state.downloads[item.id];
             // Revision ordering: If download already exists in the store, ignore older revisions.
             // If download is unknown (!current), ALWAYS insert it regardless of revision.
@@ -375,6 +383,10 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
           case 'download_removed': {
             const { id } = event.payload as { id: DownloadId };
+            removedTombstones.add(id);
+            setTimeout(() => {
+              removedTombstones.delete(id);
+            }, 60000);
             if (pendingDiffs) {
               pendingDiffs = {
                 ...pendingDiffs,
