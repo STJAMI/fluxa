@@ -58,6 +58,50 @@ class TestClient implements CoreClient {
     };
     return snap as any;
   };
+
+  async revealInFolder(_path: string): Promise<void> {}
+  async openFile(_path: string): Promise<void> {}
+  async pickDirectory(): Promise<string | null> {
+    return null;
+  }
+}
+
+function makeItem(id: string): DownloadItem {
+  return {
+    id,
+    url: `http://localhost/${id}.bin`,
+    final_url: `http://localhost/${id}.bin`,
+    file_name: `${id}.bin`,
+    dir: 'C:\\Downloads',
+    size: 10_000_000,
+    downloaded: 1_000_000,
+    status: 'downloading',
+    mode: 'segmented',
+    kind: 'https',
+    max_connections: 4,
+    speed_bps: 1_000_000,
+    eta_secs: 9,
+    created_at: 1000,
+    completed_at: null,
+    error: null,
+    checksum_algo: undefined,
+    expected_checksum: undefined,
+    computed_checksum: undefined,
+    category_id: 'cat-compressed',
+    queue_id: null,
+    headers: {},
+    etag: null,
+    last_modified: null,
+    speed_limit_bps: null,
+    post_action: { type: 'none' },
+    tags: [],
+    rating: 0,
+    notes: '',
+    page_url: null,
+    revision: 1,
+    mirrors: [],
+    segments: [],
+  };
 }
 
 describe('Ghost Download Removal Invariant', () => {
@@ -73,37 +117,7 @@ describe('Ghost Download Removal Invariant', () => {
     // 1. Add 25 downloads
     const items: DownloadItem[] = [];
     for (let i = 1; i <= 25; i++) {
-      const item: DownloadItem = {
-        id: `dl-${i}`,
-        url: `http://localhost/file-${i}.bin`,
-        file_name: `file-${i}.bin`,
-        dir: 'C:\\Downloads',
-        size: 10_000_000,
-        downloaded: 1_000_000,
-        status: 'downloading',
-        mode: 'dynamic',
-        max_connections: 4,
-        speed_bps: 1_000_000,
-        eta_secs: 9,
-        created_at: 1000 + i,
-        completed_at: null,
-        error: null,
-        checksum_algo: null,
-        expected_checksum: null,
-        computed_checksum: null,
-        category_id: null,
-        queue_id: null,
-        headers: {},
-        etag: null,
-        last_modified: null,
-        speed_limit_bps: null,
-        post_action: 'none',
-        notes: '',
-        page_url: null,
-        revision: 1,
-        kind: 'regular',
-        mirrors: [],
-      };
+      const item = makeItem(`dl-${i}`);
       items.push(item);
       client.emit({ event: 'download_upserted', payload: item });
     }
