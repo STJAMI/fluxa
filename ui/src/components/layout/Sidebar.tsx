@@ -1,4 +1,5 @@
 import React, { useCallback } from 'react';
+import { motion, useReducedMotion } from 'framer-motion';
 import {
   Inbox,
   ArrowDownCircle,
@@ -20,6 +21,59 @@ import {
 import { useFluxaStore, FilterKind, DEFAULT_SIDEBAR_COUNTS } from '../../store/useFluxaStore';
 import { APP_NAME } from '../../lib/brand.gen';
 
+interface SidebarNavItemProps {
+  active: boolean;
+  onClick: () => void;
+  title: string;
+  icon: React.ReactNode;
+  label: string;
+  badge?: React.ReactNode;
+  sidebarCollapsed: boolean;
+  shouldReduceMotion: boolean;
+  testId?: string;
+}
+
+const SidebarNavItem: React.FC<SidebarNavItemProps> = ({
+  active,
+  onClick,
+  title,
+  icon,
+  label,
+  badge,
+  sidebarCollapsed,
+  shouldReduceMotion,
+  testId,
+}) => {
+  return (
+    <button
+      onClick={onClick}
+      aria-current={active ? 'page' : undefined}
+      title={title}
+      data-testid={testId}
+      className={`relative w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent-primary focus-visible:ring-offset-2 focus-visible:ring-offset-base ${
+        active
+          ? 'font-semibold text-content-primary sidebar-item-active'
+          : 'font-medium text-content-secondary hover:text-content-primary hover:bg-surface-hover/60'
+      }`}
+    >
+      {active && (
+        <motion.div
+          layoutId={shouldReduceMotion ? undefined : 'active-sidebar-pill'}
+          transition={{ duration: 0.15, ease: 'easeOut' }}
+          className="absolute inset-0 rounded-control bg-accent-primary/[0.10] dark:bg-accent-primary/[0.16] pointer-events-none"
+        >
+          <div className="absolute left-0 top-1 bottom-1 w-[3px] rounded-full bg-gradient-accent" />
+        </motion.div>
+      )}
+      <div className="relative z-10 flex items-center gap-2.5 truncate">
+        {icon}
+        {!sidebarCollapsed && <span>{label}</span>}
+      </div>
+      {!sidebarCollapsed && badge && <div className="relative z-10">{badge}</div>}
+    </button>
+  );
+};
+
 export const Sidebar: React.FC = React.memo(() => {
   const categories = useFluxaStore((s) => s.categories);
   const queues = useFluxaStore((s) => s.queues);
@@ -29,6 +83,10 @@ export const Sidebar: React.FC = React.memo(() => {
   const toggleSidebar = useFluxaStore((s) => s.toggleSidebar);
   const activeCount = useFluxaStore((s) => s.activeCount);
   const sidebarCounts = useFluxaStore((s) => s.sidebarCounts);
+  const reduceMotionSetting = useFluxaStore((s) => s.settings.reduce_motion);
+
+  const prefersReduced = useReducedMotion();
+  const shouldReduceMotion = Boolean(prefersReduced || reduceMotionSetting);
 
   const counts = sidebarCounts || DEFAULT_SIDEBAR_COUNTS;
   const getCategoryCount = useCallback(
@@ -108,109 +166,92 @@ export const Sidebar: React.FC = React.memo(() => {
 
         {/* Status Section */}
         <div className="p-2 space-y-0.5">
-          <button
+          <SidebarNavItem
+            active={isFilterActive({ type: 'all' })}
             onClick={() => setActiveFilter({ type: 'all' })}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors ${
-              isFilterActive({ type: 'all' })
-                ? 'bg-accent-primary/15 text-accent-primary font-medium'
-                : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
-            }`}
             title="All Downloads"
-          >
-            <div className="flex items-center gap-2.5 truncate">
-              <Inbox className="w-4 h-4 shrink-0" />
-              {!sidebarCollapsed && <span>All Downloads</span>}
-            </div>
-            {!sidebarCollapsed && (
+            label="All Downloads"
+            icon={<Inbox className="w-4 h-4 shrink-0" />}
+            badge={
               <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-full bg-surface text-content-muted border border-border">
                 {counts.all}
               </span>
-            )}
-          </button>
+            }
+            sidebarCollapsed={sidebarCollapsed}
+            shouldReduceMotion={shouldReduceMotion}
+          />
 
-          <button
+          <SidebarNavItem
+            active={isFilterActive({ type: 'status', status: 'downloading' })}
             onClick={() => setActiveFilter({ type: 'status', status: 'downloading' })}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors ${
-              isFilterActive({ type: 'status', status: 'downloading' })
-                ? 'bg-accent-primary/15 text-accent-primary font-medium'
-                : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
-            }`}
             title="Downloading"
-          >
-            <div className="flex items-center gap-2.5 truncate">
-              <ArrowDownCircle className={`w-4 h-4 shrink-0 ${activeCount > 0 ? 'text-accent-secondary' : ''}`} />
-              {!sidebarCollapsed && <span>Downloading</span>}
-            </div>
-            {!sidebarCollapsed && (
-              <span className={`font-mono text-[11px] px-1.5 py-0.5 rounded-full border border-border ${
-                counts.downloading > 0 ? 'bg-accent-primary/20 text-accent-primary' : 'bg-surface text-content-muted'
-              }`}>
+            label="Downloading"
+            icon={<ArrowDownCircle className={`w-4 h-4 shrink-0 ${activeCount > 0 ? 'text-accent-secondary' : ''}`} />}
+            badge={
+              <span
+                className={`font-mono text-[11px] px-1.5 py-0.5 rounded-full border border-border ${
+                  counts.downloading > 0
+                    ? 'bg-accent-primary/20 text-accent-primary font-semibold'
+                    : 'bg-surface text-content-muted'
+                }`}
+              >
                 {counts.downloading}
               </span>
-            )}
-          </button>
+            }
+            sidebarCollapsed={sidebarCollapsed}
+            shouldReduceMotion={shouldReduceMotion}
+          />
 
-          <button
+          <SidebarNavItem
+            active={isFilterActive({ type: 'status', status: 'queued' })}
             onClick={() => setActiveFilter({ type: 'status', status: 'queued' })}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors ${
-              isFilterActive({ type: 'status', status: 'queued' })
-                ? 'bg-accent-primary/15 text-accent-primary font-medium'
-                : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
-            }`}
             title="Queued"
-          >
-            <div className="flex items-center gap-2.5 truncate">
-              <Clock className="w-4 h-4 shrink-0" />
-              {!sidebarCollapsed && <span>Queued</span>}
-            </div>
-            {!sidebarCollapsed && (
+            label="Queued"
+            icon={<Clock className="w-4 h-4 shrink-0" />}
+            badge={
               <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-full bg-surface text-content-muted border border-border">
                 {counts.queued}
               </span>
-            )}
-          </button>
+            }
+            sidebarCollapsed={sidebarCollapsed}
+            shouldReduceMotion={shouldReduceMotion}
+          />
 
-          <button
+          <SidebarNavItem
+            active={isFilterActive({ type: 'status', status: 'completed' })}
             onClick={() => setActiveFilter({ type: 'status', status: 'completed' })}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors ${
-              isFilterActive({ type: 'status', status: 'completed' })
-                ? 'bg-status-success/15 text-status-success font-medium'
-                : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
-            }`}
             title="Completed"
-          >
-            <div className="flex items-center gap-2.5 truncate">
-              <CheckCircle2 className="w-4 h-4 shrink-0 text-status-success" />
-              {!sidebarCollapsed && <span>Completed</span>}
-            </div>
-            {!sidebarCollapsed && (
+            label="Completed"
+            icon={<CheckCircle2 className="w-4 h-4 shrink-0 text-status-success" />}
+            badge={
               <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-full bg-surface text-content-muted border border-border">
                 {counts.completed}
               </span>
-            )}
-          </button>
+            }
+            sidebarCollapsed={sidebarCollapsed}
+            shouldReduceMotion={shouldReduceMotion}
+          />
 
-          <button
+          <SidebarNavItem
+            active={isFilterActive({ type: 'status', status: 'failed' })}
             onClick={() => setActiveFilter({ type: 'status', status: 'failed' })}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors ${
-              isFilterActive({ type: 'status', status: 'failed' })
-                ? 'bg-status-error/15 text-status-error font-medium'
-                : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
-            }`}
             title="Failed"
-          >
-            <div className="flex items-center gap-2.5 truncate">
-              <AlertCircle className="w-4 h-4 shrink-0 text-status-error" />
-              {!sidebarCollapsed && <span>Failed</span>}
-            </div>
-            {!sidebarCollapsed && (
-              <span className={`font-mono text-[11px] px-1.5 py-0.5 rounded-full border border-border ${
-                counts.failed > 0 ? 'bg-status-error/20 text-status-error' : 'bg-surface text-content-muted'
-              }`}>
+            label="Failed"
+            icon={<AlertCircle className="w-4 h-4 shrink-0 text-status-error" />}
+            badge={
+              <span
+                className={`font-mono text-[11px] px-1.5 py-0.5 rounded-full border border-border ${
+                  counts.failed > 0
+                    ? 'bg-status-error/20 text-status-error font-semibold'
+                    : 'bg-surface text-content-muted'
+                }`}
+              >
                 {counts.failed}
               </span>
-            )}
-          </button>
+            }
+            sidebarCollapsed={sidebarCollapsed}
+            shouldReduceMotion={shouldReduceMotion}
+          />
         </div>
 
         {/* Categories Section */}
@@ -225,26 +266,23 @@ export const Sidebar: React.FC = React.memo(() => {
               const active = isFilterActive({ type: 'category', categoryId: cat.id });
               const count = getCategoryCount(cat.id);
               return (
-                <button
+                <SidebarNavItem
                   key={cat.id}
+                  active={active}
                   onClick={() => setActiveFilter({ type: 'category', categoryId: cat.id })}
-                  className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors ${
-                    active
-                      ? 'bg-accent-primary/15 text-accent-primary font-medium'
-                      : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
-                  }`}
                   title={cat.name}
-                >
-                  <div className="flex items-center gap-2.5 truncate">
-                    {getCategoryIcon(cat.id)}
-                    {!sidebarCollapsed && <span>{cat.name}</span>}
-                  </div>
-                  {!sidebarCollapsed && count > 0 && (
-                    <span className="font-mono text-[10px] text-content-muted">
-                      {count}
-                    </span>
-                  )}
-                </button>
+                  label={cat.name}
+                  icon={getCategoryIcon(cat.id)}
+                  badge={
+                    count > 0 ? (
+                      <span className="font-mono text-[10px] text-content-muted">
+                        {count}
+                      </span>
+                    ) : undefined
+                  }
+                  sidebarCollapsed={sidebarCollapsed}
+                  shouldReduceMotion={shouldReduceMotion}
+                />
               );
             })}
           </div>
@@ -262,21 +300,16 @@ export const Sidebar: React.FC = React.memo(() => {
               {queues.map((q) => {
                 const active = isFilterActive({ type: 'queue', queueId: q.id });
                 return (
-                  <button
+                  <SidebarNavItem
                     key={q.id}
+                    active={active}
                     onClick={() => setActiveFilter({ type: 'queue', queueId: q.id })}
-                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors ${
-                      active
-                        ? 'bg-accent-primary/15 text-accent-primary font-medium'
-                        : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
-                    }`}
                     title={q.name}
-                  >
-                    <div className="flex items-center gap-2.5 truncate">
-                      <ListOrdered className="w-4 h-4 shrink-0 text-content-muted" />
-                      {!sidebarCollapsed && <span>{q.name}</span>}
-                    </div>
-                  </button>
+                    label={q.name}
+                    icon={<ListOrdered className="w-4 h-4 shrink-0 text-content-muted" />}
+                    sidebarCollapsed={sidebarCollapsed}
+                    shouldReduceMotion={shouldReduceMotion}
+                  />
                 );
               })}
             </div>

@@ -42,4 +42,35 @@ describe('Sidebar', () => {
     expect(schedulerRow).toHaveTextContent('Scheduler');
     expect(schedulerRow).toHaveTextContent('Coming soon');
   });
+
+  it('asserts active sidebar item has aria-current="page" and accent styling while inactive items do not', () => {
+    useFluxaStore.setState({ activeFilter: { type: 'all' } });
+    render(<Sidebar />);
+
+    const allBtn = screen.getByRole('button', { name: /all downloads/i });
+    const downloadingBtn = screen.getByRole('button', { name: /downloading/i });
+    const completedBtn = screen.getByRole('button', { name: /completed/i });
+
+    // Active item has aria-current="page" and active class
+    expect(allBtn).toHaveAttribute('aria-current', 'page');
+    expect(allBtn.className).toContain('sidebar-item-active');
+    expect(allBtn.className).toContain('font-semibold');
+
+    // Inactive items do NOT have aria-current and have inactive styling
+    expect(downloadingBtn).not.toHaveAttribute('aria-current');
+    expect(downloadingBtn.className).not.toContain('sidebar-item-active');
+    expect(downloadingBtn.className).toContain('font-medium');
+
+    expect(completedBtn).not.toHaveAttribute('aria-current');
+    expect(completedBtn.className).not.toContain('sidebar-item-active');
+
+    // Click Downloading -> transfers active indicator
+    fireEvent.click(downloadingBtn);
+    expect(downloadingBtn).toHaveAttribute('aria-current', 'page');
+    expect(downloadingBtn.className).toContain('sidebar-item-active');
+    expect(downloadingBtn.className).toContain('font-semibold');
+
+    expect(allBtn).not.toHaveAttribute('aria-current');
+    expect(allBtn.className).not.toContain('sidebar-item-active');
+  });
 });
