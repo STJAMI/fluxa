@@ -20,6 +20,7 @@ import { formatBytes, formatSpeed, formatEta, formatPercent, formatErrorMessage 
 import { SegmentMapMini } from './SegmentMapMini';
 import { ContextMenu } from './ContextMenu';
 import { coreClient } from '../../lib/coreClient';
+import { useFluxaStore } from '../../store/useFluxaStore';
 
 interface DownloadRowProps {
   item: DownloadItem;
@@ -134,6 +135,40 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
       await coreClient.revealInFolder(item.dir);
     };
 
+    const handleDragStart = (e: React.DragEvent) => {
+      e.dataTransfer.setData('application/fluxa-download-id', item.id);
+      e.dataTransfer.setData('text/plain', item.id);
+      e.dataTransfer.effectAllowed = 'move';
+    };
+
+    const handleKeyDown = (e: React.KeyboardEvent) => {
+      if (e.altKey && item.queue_id) {
+        const state = useFluxaStore.getState();
+        const queueId = item.queue_id;
+        const queueItems = state.downloadIds.filter((id) => state.downloads[id]?.queue_id === queueId);
+        const curIndex = queueItems.indexOf(item.id);
+        if (e.key === 'ArrowUp' && curIndex > 0) {
+          e.preventDefault();
+          const next = [...queueItems];
+          [next[curIndex - 1], next[curIndex]] = [next[curIndex], next[curIndex - 1]];
+          state.reorderQueue(queueId, next);
+        } else if (e.key === 'ArrowDown' && curIndex >= 0 && curIndex < queueItems.length - 1) {
+          e.preventDefault();
+          const next = [...queueItems];
+          [next[curIndex + 1], next[curIndex]] = [next[curIndex], next[curIndex + 1]];
+          state.reorderQueue(queueId, next);
+        } else if (e.key === 'Home' && curIndex > 0) {
+          e.preventDefault();
+          const next = [item.id, ...queueItems.filter((id) => id !== item.id)];
+          state.reorderQueue(queueId, next);
+        } else if (e.key === 'End' && curIndex >= 0 && curIndex < queueItems.length - 1) {
+          e.preventDefault();
+          const next = [...queueItems.filter((id) => id !== item.id), item.id];
+          state.reorderQueue(queueId, next);
+        }
+      }
+    };
+
     const rowStyle: React.CSSProperties | undefined =
       start !== undefined && size !== undefined
         ? {
@@ -153,6 +188,10 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           onClick={onSelect}
           onDoubleClick={handleDoubleClick}
           onContextMenu={handleContextMenu}
+          draggable={true}
+          onDragStart={handleDragStart}
+          onKeyDown={handleKeyDown}
+          tabIndex={0}
           style={rowStyle}
           className={`group relative flex items-center border-b border-border/60 cursor-pointer select-none ${
             compact ? 'h-10 px-3 text-xs' : 'h-16 px-4 text-xs'

@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { DownloadRow } from './DownloadRow';
 import { DownloadId, DownloadItem } from '../../lib/types.gen';
+import { QueueHeader } from '../queues/QueueHeader';
 
 // ---------------------------------------------------------------------------
 // RowWrapper: pulls ONE item from the store via a per-id selector.
@@ -124,6 +125,7 @@ export const DownloadList: React.FC = () => {
   );
 
   const searchQuery = useFluxaStore((s) => s.searchQuery);
+  const activeFilter = useFluxaStore((s) => s.activeFilter);
   const selectedIds = useFluxaStore((s) => s.selectedIds);
   const compactDensity = useFluxaStore((s) => s.compactDensity);
   const clearSelection = useFluxaStore((s) => s.clearSelection);
@@ -164,26 +166,29 @@ export const DownloadList: React.FC = () => {
 
   if (filteredIds.length === 0) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-8 select-none">
-        <div className="glass-card max-w-sm w-full p-8 flex flex-col items-center text-center shadow-glass">
-          <div className="w-16 h-16 rounded-full bg-accent-primary/10 flex items-center justify-center mb-4 text-accent-primary">
-            <DownloadCloud className="w-8 h-8" />
+      <div className="flex-1 flex flex-col h-full overflow-hidden">
+        {activeFilter.type === 'queue' && <QueueHeader queueId={activeFilter.queueId} />}
+        <div className="flex-1 flex flex-col items-center justify-center p-8 select-none">
+          <div className="glass-card max-w-sm w-full p-8 flex flex-col items-center text-center shadow-glass">
+            <div className="w-16 h-16 rounded-full bg-accent-primary/10 flex items-center justify-center mb-4 text-accent-primary">
+              <DownloadCloud className="w-8 h-8" />
+            </div>
+            <h3 className="text-base font-semibold text-content-primary">
+              {searchQuery ? 'No matching downloads' : 'No downloads in this view'}
+            </h3>
+            <p className="text-xs text-content-muted mt-1.5 mb-6">
+              {searchQuery
+                ? 'Try adjusting your search terms or filters.'
+                : 'Paste a link, drag and drop URLs here, or click below.'}
+            </p>
+            <button
+              onClick={() => setAddDialogOpen(true)}
+              className="gradient-btn h-9 px-5 text-xs font-semibold rounded-control flex items-center gap-2"
+            >
+              <Plus className="w-4 h-4 stroke-[2.5]" />
+              <span>Add Download</span>
+            </button>
           </div>
-          <h3 className="text-base font-semibold text-content-primary">
-            {searchQuery ? 'No matching downloads' : 'No downloads in this view'}
-          </h3>
-          <p className="text-xs text-content-muted mt-1.5 mb-6">
-            {searchQuery
-              ? 'Try adjusting your search terms or filters.'
-              : 'Paste a link, drag and drop URLs here, or click below.'}
-          </p>
-          <button
-            onClick={() => setAddDialogOpen(true)}
-            className="gradient-btn h-9 px-5 text-xs font-semibold rounded-control flex items-center gap-2"
-          >
-            <Plus className="w-4 h-4 stroke-[2.5]" />
-            <span>Add Download</span>
-          </button>
         </div>
       </div>
     );
@@ -191,6 +196,8 @@ export const DownloadList: React.FC = () => {
 
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden relative">
+      {activeFilter.type === 'queue' && <QueueHeader queueId={activeFilter.queueId} />}
+
       {/* Table Column Headers */}
       <TableHeaders />
 

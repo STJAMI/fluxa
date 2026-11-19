@@ -38,6 +38,7 @@ export interface SidebarCounts {
   completed: number;
   failed: number;
   categoryCounts: Record<string, number>;
+  queueCounts: Record<string, number>;
 }
 
 export const DEFAULT_SIDEBAR_COUNTS: SidebarCounts = {
@@ -47,6 +48,7 @@ export const DEFAULT_SIDEBAR_COUNTS: SidebarCounts = {
   completed: 0,
   failed: 0,
   categoryCounts: {},
+  queueCounts: {},
 };
 
 export function computeSidebarCounts(downloads: Record<DownloadId, DownloadItem>): SidebarCounts {
@@ -56,6 +58,7 @@ export function computeSidebarCounts(downloads: Record<DownloadId, DownloadItem>
   let completed = 0;
   let failed = 0;
   const categoryCounts: Record<string, number> = {};
+  const queueCounts: Record<string, number> = {};
 
   for (let i = 0; i < all.length; i++) {
     const item = all[i];
@@ -67,6 +70,9 @@ export function computeSidebarCounts(downloads: Record<DownloadId, DownloadItem>
     if (item.category_id) {
       categoryCounts[item.category_id] = (categoryCounts[item.category_id] || 0) + 1;
     }
+    if (item.queue_id) {
+      queueCounts[item.queue_id] = (queueCounts[item.queue_id] || 0) + 1;
+    }
   }
 
   return {
@@ -76,6 +82,7 @@ export function computeSidebarCounts(downloads: Record<DownloadId, DownloadItem>
     completed,
     failed,
     categoryCounts,
+    queueCounts,
   };
 }
 
@@ -148,6 +155,16 @@ interface FluxaState {
   pauseAll: () => Promise<void>;
   resumeAll: () => Promise<void>;
   toggleSpeedLimiter: () => Promise<void>;
+
+  // Queue Operations
+  createQueue: (name: string, maxParallel?: number) => Promise<QueueConfig>;
+  renameQueue: (id: string, name: string) => Promise<void>;
+  deleteQueue: (id: string) => Promise<void>;
+  updateQueueMaxParallel: (id: string, maxParallel: number) => Promise<void>;
+  startQueue: (id: string) => Promise<void>;
+  stopQueue: (id: string) => Promise<void>;
+  moveDownloadToQueue: (downloadId: DownloadId, targetQueueId: string) => Promise<void>;
+  reorderQueue: (queueId: string, orderedIds: DownloadId[]) => Promise<void>;
 }
 
 let isStoreInitializing = false;
@@ -584,6 +601,102 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     await coreClient.dispatch('set_global_speed_limit', {
       enabled: newEnabled,
       limit_bps: newEnabled ? limit : null,
+    });
+  },
+
+  createQueue: async (name: string, maxParallel = 4) => {
+    const id = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const newQueue: QueueConfig = {
+      id,
+      name,
+      max_parallel: maxParallel,
+      schedule_id: null,
+      speed_limit_bps: null,
+    };
+    const updatedQueues = await coreClient.dispatch('upsert_queue', newQueue);
+    set({ queues: updatedQueues });
+    return newQueue;
+  },
+
+  renameQueue: async (id: string, name: string) => {
+    const { queues } = get();
+    const existing = queues.find((q) => q.id === id);
+    if (!existing) return;
+    const updated: QueueConfig = { ...existing, name };
+    const updatedQueues = await coreClient.dispatch('upsert_queue', updated);
+    set({ queues: updatedQueues });
+  },
+
+  deleteQueue: async (id: string) => {
+    if (id === 'main') return;
+    const updatedQueues = await coreClient.dispatch('delete_queue', { id });
+    const { downloads, activeFilter } = get();
+    const nextDownloads: Record<DownloadId, DownloadItem> = {};
+    for (const [dId, item] of Object.entries(downloads)) {
+      if (item.queue_id === id) {
+        nextDownloads[dId] = { ...item, queue_id: 'main' };
+      } else {
+        nextDownloads[dId] = item;
+      }
+    }
+    const nextFilter: FilterKind =
+      activeFilter.type === 'queue' && activeFilter.queueId === id
+        ? { type: 'queue', queueId: 'main' }
+        : activeFilter;
+
+    set({
+      queues: updatedQueues,
+      downloads: nextDownloads,
+      activeFilter: nextFilter,
+      sidebarCounts: computeSidebarCounts(nextDownloads),
+    });
+  },
+
+  updateQueueMaxParallel: async (id: string, maxParallel: number) => {
+    const clamped = Math.max(1, Math.min(16, maxParallel));
+    const { queues } = get();
+    const existing = queues.find((q) => q.id === id);
+    if (!existing) return;
+    const updated: QueueConfig = { ...existing, max_parallel: clamped };
+    const updatedQueues = await coreClient.dispatch('upsert_queue', updated);
+    set({ queues: updatedQueues });
+  },
+
+  startQueue: async (id: string) => {
+    await coreClient.dispatch('start_queue', { queue_id: id });
+  },
+
+  stopQueue: async (id: string) => {
+    await coreClient.dispatch('stop_queue', { queue_id: id });
+  },
+
+  moveDownloadToQueue: async (downloadId: DownloadId, targetQueueId: string) => {
+    await coreClient.dispatch('move_download_to_queue', { id: downloadId, queue_id: targetQueueId });
+    const { downloads } = get();
+    const item = downloads[downloadId];
+    if (item) {
+      const updatedDownloads = {
+        ...downloads,
+        [downloadId]: { ...item, queue_id: targetQueueId },
+      };
+      set({
+        downloads: updatedDownloads,
+        sidebarCounts: computeSidebarCounts(updatedDownloads),
+      });
+    }
+  },
+
+  reorderQueue: async (queueId: string, orderedIds: DownloadId[]) => {
+    await coreClient.dispatch('reorder_queue', {
+      queue_id: queueId,
+      ordered_download_ids: orderedIds,
+    });
+    set((state) => {
+      const queueSet = new Set(orderedIds);
+      const remainingIds = state.downloadIds.filter((id) => !queueSet.has(id));
+      return {
+        downloadIds: [...orderedIds, ...remainingIds],
+      };
     });
   },
 }));

@@ -1,4 +1,4 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import {
   Inbox,
@@ -17,9 +17,11 @@ import {
   ChevronRight,
   ListOrdered,
   Calendar,
+  Plus,
 } from 'lucide-react';
 import { useFluxaStore, FilterKind, DEFAULT_SIDEBAR_COUNTS } from '../../store/useFluxaStore';
 import { APP_NAME } from '../../lib/brand.gen';
+import { QueueDialog } from '../dialogs/QueueDialog';
 
 interface SidebarNavItemProps {
   active: boolean;
@@ -31,6 +33,8 @@ interface SidebarNavItemProps {
   sidebarCollapsed: boolean;
   shouldReduceMotion: boolean;
   testId?: string;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDrop?: (e: React.DragEvent) => void;
 }
 
 const SidebarNavItem: React.FC<SidebarNavItemProps> = ({
@@ -43,10 +47,14 @@ const SidebarNavItem: React.FC<SidebarNavItemProps> = ({
   sidebarCollapsed,
   shouldReduceMotion,
   testId,
+  onDragOver,
+  onDrop,
 }) => {
   return (
     <button
       onClick={onClick}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
       aria-current={active ? 'page' : undefined}
       title={title}
       data-testid={testId}
@@ -89,8 +97,16 @@ export const Sidebar: React.FC = React.memo(() => {
   const shouldReduceMotion = Boolean(prefersReduced || reduceMotionSetting);
 
   const counts = sidebarCounts || DEFAULT_SIDEBAR_COUNTS;
+  const moveDownloadToQueue = useFluxaStore((s) => s.moveDownloadToQueue);
+  const createQueue = useFluxaStore((s) => s.createQueue);
+  const [createQueueOpen, setCreateQueueOpen] = useState(false);
+
   const getCategoryCount = useCallback(
     (catId: string) => counts.categoryCounts?.[catId] || 0,
+    [counts]
+  );
+  const getQueueCount = useCallback(
+    (queueId: string) => counts.queueCounts?.[queueId] || 0,
     [counts]
   );
 
@@ -292,13 +308,23 @@ export const Sidebar: React.FC = React.memo(() => {
         {queues.length > 0 && (
           <div className="p-2 pt-1 border-t border-border">
             {!sidebarCollapsed && (
-              <div className="px-2.5 py-1 text-[10px] font-semibold tracking-wider uppercase text-content-muted">
-                Queues
+              <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-semibold tracking-wider uppercase text-content-muted">
+                <span>Queues</span>
+                <button
+                  onClick={() => setCreateQueueOpen(true)}
+                  data-testid="create-queue-btn"
+                  title="Create New Queue"
+                  aria-label="Create New Queue"
+                  className="p-0.5 rounded text-content-muted hover:text-content-primary hover:bg-surface-hover"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
               </div>
             )}
             <div className="space-y-0.5">
               {queues.map((q) => {
                 const active = isFilterActive({ type: 'queue', queueId: q.id });
+                const count = getQueueCount(q.id);
                 return (
                   <SidebarNavItem
                     key={q.id}
@@ -307,6 +333,26 @@ export const Sidebar: React.FC = React.memo(() => {
                     title={q.name}
                     label={q.name}
                     icon={<ListOrdered className="w-4 h-4 shrink-0 text-content-muted" />}
+                    badge={
+                      count > 0 ? (
+                        <span className="font-mono text-[10px] text-content-muted">
+                          {count}
+                        </span>
+                      ) : undefined
+                    }
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const dlId =
+                        e.dataTransfer.getData('application/fluxa-download-id') ||
+                        e.dataTransfer.getData('text/plain');
+                      if (dlId) {
+                        moveDownloadToQueue(dlId, q.id);
+                      }
+                    }}
                     sidebarCollapsed={sidebarCollapsed}
                     shouldReduceMotion={shouldReduceMotion}
                   />
@@ -316,6 +362,14 @@ export const Sidebar: React.FC = React.memo(() => {
           </div>
         )}
       </div>
+
+      <QueueDialog
+        open={createQueueOpen}
+        onClose={() => setCreateQueueOpen(false)}
+        onSave={async (name, parallel) => {
+          await createQueue(name, parallel);
+        }}
+      />
 
       {/* Bottom info */}
       {!sidebarCollapsed && (

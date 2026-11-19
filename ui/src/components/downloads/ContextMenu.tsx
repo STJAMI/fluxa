@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   FileText,
   FolderOpen,
@@ -9,9 +9,15 @@ import {
   Info,
   Trash2,
   Check,
+  ListOrdered,
+  ArrowUp,
+  ArrowDown,
+  ChevronsUp,
+  ChevronsDown,
 } from 'lucide-react';
 import { DownloadItem } from '../../lib/types.gen';
 import { coreClient } from '../../lib/coreClient';
+import { useFluxaStore } from '../../store/useFluxaStore';
 
 interface ContextMenuProps {
   x: number;
@@ -38,6 +44,51 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = React.useState(false);
+  const [showQueueSubmenu, setShowQueueSubmenu] = useState(false);
+
+  const queues = useFluxaStore((s) => s.queues);
+  const activeFilter = useFluxaStore((s) => s.activeFilter);
+  const moveDownloadToQueue = useFluxaStore((s) => s.moveDownloadToQueue);
+  const reorderQueue = useFluxaStore((s) => s.reorderQueue);
+  const downloads = useFluxaStore((s) => s.downloads);
+  const downloadIds = useFluxaStore((s) => s.downloadIds);
+
+  const isQueueView = activeFilter.type === 'queue';
+  const queueId = isQueueView ? activeFilter.queueId : item.queue_id;
+  const queueItems = queueId
+    ? downloadIds.filter((id) => downloads[id]?.queue_id === queueId)
+    : [];
+  const curIndex = queueItems.indexOf(item.id);
+
+  const handleMoveToTop = () => {
+    if (!queueId || curIndex <= 0) return;
+    const newItems = [item.id, ...queueItems.filter((id) => id !== item.id)];
+    reorderQueue(queueId, newItems);
+    onClose();
+  };
+
+  const handleMoveUp = () => {
+    if (!queueId || curIndex <= 0) return;
+    const newItems = [...queueItems];
+    [newItems[curIndex - 1], newItems[curIndex]] = [newItems[curIndex], newItems[curIndex - 1]];
+    reorderQueue(queueId, newItems);
+    onClose();
+  };
+
+  const handleMoveDown = () => {
+    if (!queueId || curIndex < 0 || curIndex >= queueItems.length - 1) return;
+    const newItems = [...queueItems];
+    [newItems[curIndex + 1], newItems[curIndex]] = [newItems[curIndex], newItems[curIndex + 1]];
+    reorderQueue(queueId, newItems);
+    onClose();
+  };
+
+  const handleMoveToBottom = () => {
+    if (!queueId || curIndex < 0 || curIndex >= queueItems.length - 1) return;
+    const newItems = [...queueItems.filter((id) => id !== item.id), item.id];
+    reorderQueue(queueId, newItems);
+    onClose();
+  };
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -164,6 +215,99 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         <Info className="w-3.5 h-3.5" />
         <span>Properties / Details</span>
       </button>
+
+      {/* Queue Move & Reordering */}
+      <div className="h-px bg-border my-1" />
+
+      {isQueueView && queueItems.length > 1 && (
+        <>
+          <button
+            disabled={curIndex <= 0}
+            onClick={handleMoveToTop}
+            className="w-full flex items-center justify-between px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-accent-primary transition-colors text-left disabled:opacity-40 disabled:pointer-events-none"
+          >
+            <div className="flex items-center gap-2.5">
+              <ChevronsUp className="w-3.5 h-3.5" />
+              <span>Move to Top</span>
+            </div>
+            <kbd className="font-mono text-[9px] text-content-muted">Alt+Home</kbd>
+          </button>
+          <button
+            disabled={curIndex <= 0}
+            onClick={handleMoveUp}
+            className="w-full flex items-center justify-between px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-accent-primary transition-colors text-left disabled:opacity-40 disabled:pointer-events-none"
+          >
+            <div className="flex items-center gap-2.5">
+              <ArrowUp className="w-3.5 h-3.5" />
+              <span>Move Up</span>
+            </div>
+            <kbd className="font-mono text-[9px] text-content-muted">Alt+Up</kbd>
+          </button>
+          <button
+            disabled={curIndex < 0 || curIndex >= queueItems.length - 1}
+            onClick={handleMoveDown}
+            className="w-full flex items-center justify-between px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-accent-primary transition-colors text-left disabled:opacity-40 disabled:pointer-events-none"
+          >
+            <div className="flex items-center gap-2.5">
+              <ArrowDown className="w-3.5 h-3.5" />
+              <span>Move Down</span>
+            </div>
+            <kbd className="font-mono text-[9px] text-content-muted">Alt+Down</kbd>
+          </button>
+          <button
+            disabled={curIndex < 0 || curIndex >= queueItems.length - 1}
+            onClick={handleMoveToBottom}
+            className="w-full flex items-center justify-between px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-accent-primary transition-colors text-left disabled:opacity-40 disabled:pointer-events-none"
+          >
+            <div className="flex items-center gap-2.5">
+              <ChevronsDown className="w-3.5 h-3.5" />
+              <span>Move to Bottom</span>
+            </div>
+            <kbd className="font-mono text-[9px] text-content-muted">Alt+End</kbd>
+          </button>
+          <div className="h-px bg-border my-1" />
+        </>
+      )}
+
+      {/* Move to Queue */}
+      <div
+        className="relative"
+        onMouseEnter={() => setShowQueueSubmenu(true)}
+        onMouseLeave={() => setShowQueueSubmenu(false)}
+      >
+        <button
+          className="w-full flex items-center justify-between px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-accent-primary transition-colors text-left"
+        >
+          <div className="flex items-center gap-2.5">
+            <ListOrdered className="w-3.5 h-3.5" />
+            <span>Move to Queue</span>
+          </div>
+          <span className="text-content-muted text-[10px]">▶</span>
+        </button>
+
+        {showQueueSubmenu && (
+          <div className="absolute left-full top-0 ml-1 w-48 glass-panel shadow-glass rounded-control py-1 border border-border z-50">
+            {queues.map((q) => (
+              <button
+                key={q.id}
+                disabled={item.queue_id === q.id}
+                onClick={async () => {
+                  await moveDownloadToQueue(item.id, q.id);
+                  onClose();
+                }}
+                className={`w-full flex items-center justify-between px-3 py-1.5 text-left text-xs transition-colors ${
+                  item.queue_id === q.id
+                    ? 'text-accent-primary font-semibold bg-accent-primary/10'
+                    : 'text-content-primary hover:bg-surface-hover hover:text-accent-primary'
+                }`}
+              >
+                <span className="truncate">{q.name}</span>
+                {item.queue_id === q.id && <Check className="w-3 h-3 shrink-0" />}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
 
       <div className="h-px bg-border my-1" />
 
