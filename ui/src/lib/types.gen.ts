@@ -385,12 +385,14 @@ export type CoreCommandMap = {
   delete_category: { payload: { id: string }; result: Category[] };
   upsert_queue: { payload: QueueConfig; result: QueueConfig[] };
   delete_queue: { payload: { id: string }; result: QueueConfig[] };
+  move_download_to_queue: { payload: { id: DownloadId; queue_id: string }; result: { ok: boolean } };
   reorder_queue: { payload: { queue_id: string; ordered_download_ids: DownloadId[] }; result: { ok: boolean } };
   start_queue: { payload: { queue_id: string }; result: { ok: boolean } };
   stop_queue: { payload: { queue_id: string }; result: { ok: boolean } };
   upsert_schedule: { payload: ScheduleConfig; result: ScheduleConfig[] };
   delete_schedule: { payload: { id: string }; result: ScheduleConfig[] };
   cancel_finish_action_countdown: { payload?: never; result: { ok: boolean } };
+  trigger_finish_action: { payload: { action: FinishScheduleAction; countdown_seconds?: number }; result: { ok: boolean } };
   upsert_site_rule: { payload: SiteRule; result: SiteRule[] };
   delete_site_rule: { payload: { id: string }; result: SiteRule[] };
   update_settings: { payload: AppSettings; result: AppSettings };

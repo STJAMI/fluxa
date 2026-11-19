@@ -2333,6 +2333,98 @@ fn test_safe_upsert_download_drops_writes_for_cancelled_ids() {
     );
 }
 
+#[tokio::test]
+async fn test_move_download_to_queue_and_delete_queue_protection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let mut req = sample_request("https://example.com/test.bin", "test.bin", &tmp);
+    req.queue_id = Some("main".to_string());
+    let item = mgr.add_download(req).await.unwrap();
+
+    // 1. Moving to another queue updates DB and item
+    let move_res = mgr
+        .handle_command(CoreCommand::MoveDownloadToQueue {
+            id: item.id.clone(),
+            queue_id: "night".to_string(),
+        })
+        .await;
+    assert!(move_res.is_ok(), "MoveDownloadToQueue must succeed");
+
+    let loaded = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
+    assert_eq!(loaded.queue_id.as_deref(), Some("night"));
+
+    // 2. Deleting Main Queue must be blocked
+    let del_main = mgr
+        .handle_command(CoreCommand::DeleteQueue {
+            id: "main".to_string(),
+        })
+        .await;
+    assert!(del_main.is_err(), "Deleting Main Queue must fail with an error");
+
+    // 3. Deleting another queue moves its downloads to 'main'
+    let del_night = mgr
+        .handle_command(CoreCommand::DeleteQueue {
+            id: "night".to_string(),
+        })
+        .await;
+    assert!(del_night.is_ok(), "Deleting custom queue must succeed");
+
+    let loaded_after = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
+    assert_eq!(
+        loaded_after.queue_id.as_deref(),
+        Some("main"),
+        "Deleting queue must move its downloads to Main Queue"
+    );
+}
+
+#[tokio::test]
+async fn test_finish_action_countdown_runs_and_cancels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let dry_run = Arc::new(crate::scheduler::DryRunPower::default());
+    mgr.set_power_controller(dry_run.clone());
+
+    // 1. Test cancel during countdown
+    let trigger_res = mgr
+        .handle_command(CoreCommand::TriggerFinishAction {
+            action: FinishScheduleAction::Shutdown,
+            countdown_seconds: Some(1),
+        })
+        .await;
+    assert!(trigger_res.is_ok(), "TriggerFinishAction must succeed");
+
+    // Cancel countdown
+    let cancel_res = mgr
+        .handle_command(CoreCommand::CancelFinishActionCountdown)
+        .await;
+    assert!(cancel_res.is_ok(), "CancelFinishActionCountdown must succeed");
+
+    // Wait past countdown duration
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        dry_run.executed.lock().is_empty(),
+        "Cancelled countdown must NEVER execute the finish action"
+    );
+
+    // 2. Test countdown expiring without cancel executes action
+    let trigger_res2 = mgr
+        .handle_command(CoreCommand::TriggerFinishAction {
+            action: FinishScheduleAction::Sleep,
+            countdown_seconds: Some(1),
+        })
+        .await;
+    assert!(trigger_res2.is_ok(), "TriggerFinishAction must succeed");
+
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(
+        dry_run.executed.lock().as_slice(),
+        &[FinishScheduleAction::Sleep],
+        "Countdown without cancel must execute the finish action"
+    );
+}
+
 
 
 

@@ -121,6 +121,10 @@ pub enum CoreCommand {
     DeleteQueue {
         id: String,
     },
+    MoveDownloadToQueue {
+        id: DownloadId,
+        queue_id: String,
+    },
     ReorderQueue {
         queue_id: String,
         ordered_download_ids: Vec<DownloadId>,
@@ -136,6 +140,10 @@ pub enum CoreCommand {
         id: String,
     },
     CancelFinishActionCountdown,
+    TriggerFinishAction {
+        action: FinishScheduleAction,
+        countdown_seconds: Option<u16>,
+    },
     UpsertSiteRule(SiteRule),
     DeleteSiteRule {
         id: String,

@@ -835,8 +835,77 @@ export class MockCoreClient implements CoreClient {
 
       case 'delete_queue': {
         const { id } = payload as { id: string };
+        if (id === 'main') {
+          throw new Error('Main Queue cannot be deleted');
+        }
         this.snapshot.queues = this.snapshot.queues.filter((item) => item.id !== id);
+        this.snapshot.downloads.forEach((d) => {
+          if (d.queue_id === id) {
+            d.queue_id = 'main';
+            d.revision = this.nextRevision(d.id, d.revision);
+            this.emit({ event: 'download_upserted', payload: d });
+          }
+        });
         return this.snapshot.queues as CoreCommandMap[K]['result'];
+      }
+
+      case 'move_download_to_queue': {
+        const { id, queue_id } = payload as { id: DownloadId; queue_id: string };
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        if (item) {
+          item.queue_id = queue_id;
+          item.revision = this.nextRevision(item.id, item.revision);
+          this.emit({ event: 'download_upserted', payload: item });
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'reorder_queue': {
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'start_queue': {
+        const { queue_id } = payload as { queue_id: string };
+        const q = this.snapshot.queues.find((item) => item.id === queue_id);
+        const limit = q ? q.max_parallel : 4;
+        let started = 0;
+        for (const d of this.snapshot.downloads) {
+          if (d.queue_id === queue_id && d.status === 'queued' && started < limit) {
+            d.status = 'downloading';
+            d.speed_bps = 5_000_000;
+            d.revision = this.nextRevision(d.id, d.revision);
+            this.emit({ event: 'download_upserted', payload: d });
+            started++;
+          }
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'stop_queue': {
+        const { queue_id } = payload as { queue_id: string };
+        for (const d of this.snapshot.downloads) {
+          if (d.queue_id === queue_id && d.status === 'downloading') {
+            d.status = 'paused';
+            d.speed_bps = 0;
+            d.revision = this.nextRevision(d.id, d.revision);
+            this.emit({ event: 'download_upserted', payload: d });
+          }
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'cancel_finish_action_countdown': {
+        this.emit({ event: 'schedule_countdown_cancelled' });
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'trigger_finish_action': {
+        const { action, countdown_seconds } = payload as { action: any; countdown_seconds?: number };
+        this.emit({
+          event: 'schedule_countdown_started',
+          payload: { action, seconds_remaining: countdown_seconds || 60 },
+        });
+        return { ok: true } as CoreCommandMap[K]['result'];
       }
 
       case 'upsert_schedule': {

@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::Utc;
 use fluxa_common::{
     AddDownloadRequest, ConflictPolicy, CoreCommand, CoreEvent, DownloadId, DownloadItem,
-    DownloadKind, DownloadStatus, FluxaError, FluxaResult, InitialStateSnapshot, ProgressDiff,
+    DownloadKind, DownloadStatus, FinishScheduleAction, FluxaError, FluxaResult, InitialStateSnapshot, ProgressDiff,
     SegmentView, SniffedMediaItem, StartMode, StreamMode,
 };
 use fluxa_engine::{
@@ -43,7 +43,7 @@ pub struct CoreManager {
     active_controls: Arc<Mutex<BTreeMap<DownloadId, JobControlHandle>>>,
     sniffed_media: Arc<Mutex<Vec<SniffedMediaItem>>>,
     countdown_handle: Arc<Mutex<Option<FinishCountdownHandle>>>,
-    power_controller: Arc<dyn PowerController>,
+    power_controller: Arc<parking_lot::RwLock<Arc<dyn PowerController>>>,
     clock: Arc<parking_lot::RwLock<Arc<dyn crate::scheduler::Clock>>>,
     revisions: Arc<Mutex<BTreeMap<DownloadId, u64>>>,
     emitter_started: AtomicBool,
@@ -122,7 +122,7 @@ impl CoreManager {
             active_controls: Arc::new(Mutex::new(BTreeMap::new())),
             sniffed_media: Arc::new(Mutex::new(Vec::new())),
             countdown_handle: Arc::new(Mutex::new(None)),
-            power_controller: Arc::new(WindowsPowerController),
+            power_controller: Arc::new(parking_lot::RwLock::new(Arc::new(WindowsPowerController))),
             clock: Arc::new(parking_lot::RwLock::new(Arc::new(
                 crate::scheduler::SystemClock,
             ))),
@@ -388,6 +388,44 @@ impl CoreManager {
         self.clock.read().clone()
     }
 
+    pub fn set_power_controller(&self, pc: Arc<dyn PowerController>) {
+        *self.power_controller.write() = pc;
+    }
+
+    pub fn get_power_controller(&self) -> Arc<dyn PowerController> {
+        self.power_controller.read().clone()
+    }
+
+    pub fn start_finish_action_countdown(
+        self: &Arc<Self>,
+        action: FinishScheduleAction,
+        seconds: u16,
+    ) {
+        if matches!(action, FinishScheduleAction::None) {
+            return;
+        }
+        let handle = FinishCountdownHandle::new();
+        *self.countdown_handle.lock() = Some(handle.clone());
+        self.emit(CoreEvent::ScheduleCountdownStarted {
+            action: action.clone(),
+            seconds_remaining: seconds,
+        });
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let total_secs = seconds as u64;
+            for _ in 0..total_secs {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if handle.is_cancelled() {
+                    return;
+                }
+            }
+            if !handle.is_cancelled() {
+                let pc = mgr.get_power_controller();
+                let _ = pc.execute_finish_action(&action);
+            }
+        });
+    }
+
     pub fn get_initial_state(&self) -> FluxaResult<InitialStateSnapshot> {
         let mut downloads = self.db.list_downloads()?;
         for d in &mut downloads {
@@ -575,7 +613,7 @@ impl CoreManager {
         }
         let settings = self.db.load_settings()?;
         if settings.prevent_sleep_while_downloading {
-            self.power_controller.set_prevent_sleep(true);
+            self.get_power_controller().set_prevent_sleep(true);
         }
 
         let mut attempt = 0u8;
@@ -1521,8 +1559,23 @@ impl CoreManager {
                 Ok(serde_json::to_value(self.db.list_queues()?).unwrap())
             }
             CoreCommand::DeleteQueue { id } => {
+                if id == "main" {
+                    return Err(FluxaError::Protocol("Main Queue cannot be deleted".into()));
+                }
                 self.db.delete_queue(&id)?;
+                for d in self.db.list_downloads()? {
+                    if d.queue_id.as_deref() == Some("main") {
+                        self.emit_upserted(d);
+                    }
+                }
                 Ok(serde_json::to_value(self.db.list_queues()?).unwrap())
+            }
+            CoreCommand::MoveDownloadToQueue { id, queue_id } => {
+                self.db.move_download_to_queue(&id, &queue_id)?;
+                if let Some(item) = self.db.list_downloads()?.into_iter().find(|d| d.id == id) {
+                    self.emit_upserted(item);
+                }
+                Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::ReorderQueue {
                 queue_id,
@@ -1558,6 +1611,14 @@ impl CoreManager {
                     h.cancel();
                 }
                 self.emit(CoreEvent::ScheduleCountdownCancelled);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::TriggerFinishAction {
+                action,
+                countdown_seconds,
+            } => {
+                let secs = countdown_seconds.unwrap_or(60);
+                self.start_finish_action_countdown(action, secs);
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::UpsertSiteRule(rule) => {

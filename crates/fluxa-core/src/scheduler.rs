@@ -184,10 +184,23 @@ impl FinishCountdownHandle {
     }
 }
 
+/// Dry-run power controller for automated tests and headless environments.
+#[derive(Default)]
+pub struct DryRunPower {
+    pub executed: parking_lot::Mutex<Vec<FinishScheduleAction>>,
+}
+
+impl PowerController for DryRunPower {
+    fn execute_finish_action(&self, action: &FinishScheduleAction) -> FluxaResult<()> {
+        self.executed.lock().push(action.clone());
+        Ok(())
+    }
+    fn set_prevent_sleep(&self, _prevent: bool) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
 
     struct FakeClock {
         day: u8,
@@ -201,19 +214,6 @@ mod tests {
         fn now_hh_mm(&self) -> (u8, u8) {
             self.hh_mm
         }
-    }
-
-    #[derive(Default)]
-    struct DryRunPower {
-        executed: Mutex<Vec<FinishScheduleAction>>,
-    }
-
-    impl PowerController for DryRunPower {
-        fn execute_finish_action(&self, action: &FinishScheduleAction) -> FluxaResult<()> {
-            self.executed.lock().push(action.clone());
-            Ok(())
-        }
-        fn set_prevent_sleep(&self, _prevent: bool) {}
     }
 
     #[test]

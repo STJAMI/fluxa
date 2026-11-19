@@ -992,9 +992,27 @@ impl StorageDb {
     }
 
     pub fn delete_queue(&self, id: &str) -> FluxaResult<()> {
+        if id == "main" {
+            return Err(FluxaError::Protocol("Main Queue cannot be deleted".into()));
+        }
         let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE downloads SET queue_id = 'main' WHERE queue_id = ?1",
+            params![id],
+        )
+        .map_err(|e| FluxaError::Database(e.to_string()))?;
         conn.execute("DELETE FROM queues WHERE id = ?1", params![id])
             .map_err(|e| FluxaError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn move_download_to_queue(&self, id: &DownloadId, queue_id: &str) -> FluxaResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE downloads SET queue_id = ?1 WHERE id = ?2",
+            params![queue_id, id],
+        )
+        .map_err(|e| FluxaError::Database(e.to_string()))?;
         Ok(())
     }
 
