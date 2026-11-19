@@ -61,6 +61,9 @@ describe('SettingsModal', () => {
     expect(
       screen.getByText(/Automatic retries for temporary network errors/i)
     ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Changes also apply to downloads currently retrying/i)
+    ).toBeInTheDocument();
 
     // 2. Rejects / clamps 21 to 20
     act(() => {

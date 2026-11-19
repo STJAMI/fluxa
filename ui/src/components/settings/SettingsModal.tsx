@@ -299,7 +299,7 @@ export const SettingsModal: React.FC = () => {
                     className="glass-input text-xs w-32 font-mono"
                   />
                   <p className="text-[10px] text-content-muted mt-1">
-                    Automatic retries for temporary network errors (DNS, connection reset, timeouts, 429/5xx). Waits 1s, 2s, 4s... up to 30s between attempts.
+                    Automatic retries for temporary network errors (DNS, connection reset, timeouts, 429/5xx). Waits 1s, 2s, 4s... up to 30s between attempts. Changes also apply to downloads currently retrying.
                   </p>
                 </div>
 

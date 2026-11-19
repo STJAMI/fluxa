@@ -140,8 +140,23 @@ impl CoreManager {
         self.event_tx.subscribe()
     }
 
+    pub fn get_effective_max_network_retries(&self) -> u8 {
+        if let Ok(settings) = self.db.load_settings() {
+            return settings.max_network_retries.min(20);
+        }
+        self.max_network_retries_override
+            .read()
+            .unwrap_or(5)
+            .min(20)
+    }
+
     pub fn set_max_network_retries(&self, n: u8) {
-        *self.max_network_retries_override.write() = Some(n);
+        let clamped = n.min(20);
+        *self.max_network_retries_override.write() = Some(clamped);
+        if let Ok(mut settings) = self.db.load_settings() {
+            settings.max_network_retries = clamped;
+            let _ = self.db.save_settings(&settings);
+        }
     }
 
     pub fn set_retry_backoff_base_ms(&self, ms: u64) {
@@ -447,12 +462,6 @@ impl CoreManager {
             self.power_controller.set_prevent_sleep(true);
         }
 
-        let max_attempts = self
-            .max_network_retries_override
-            .read()
-            .unwrap_or(settings.max_network_retries)
-            .min(20);
-
         let mut attempt = 0u8;
 
         loop {
@@ -478,6 +487,7 @@ impl CoreManager {
             self.emit_upserted(item.clone());
 
             let resolved_save_path = PathBuf::from(&item.dir).join(&item.file_name);
+            let max_attempts = self.get_effective_max_network_retries();
             crate::log_info!(
                 "Download starting (attempt {}/{}): id={}, name={}, url={}, resolved_path={}",
                 attempt,
@@ -706,15 +716,26 @@ impl CoreManager {
                 Ok(data) => {
                     return self.finalize_item_after_run(item, Ok(data)).await;
                 }
-                Err(ref err) if err.is_transient_network_error() && attempt < max_attempts => {
+                Err(ref err) => {
                     if self.is_cancelled_or_deleted(&id) {
                         return Ok(());
                     }
+
+                    let effective_max_retries = self.get_effective_max_network_retries();
+                    let can_retry = err.is_transient_network_error()
+                        && effective_max_retries > 0
+                        && attempt < effective_max_retries;
+
+                    if !can_retry {
+                        // Non-retryable error (403, 410, cert error, etc.) OR attempts exhausted / limit lowered to 0!
+                        return self.finalize_item_after_run(item, Err(err.clone())).await;
+                    }
+
                     crate::log_warn!(
                         "Transient network error on download id={} (attempt {}/{}): {}. Auto-retrying...",
                         item.id,
                         attempt,
-                        max_attempts,
+                        effective_max_retries,
                         err
                     );
 
@@ -723,7 +744,10 @@ impl CoreManager {
                         item.downloaded = segs.iter().map(|s| s.downloaded).sum();
                     }
                     item.status = DownloadStatus::Retrying;
-                    item.error = Some(format!("Retrying ({}/{}): {}", attempt, max_attempts, err));
+                    item.error = Some(format!(
+                        "Retrying ({}/{}): {}",
+                        attempt, effective_max_retries, err
+                    ));
                     item.speed_bps = 0;
                     self.db.upsert_download(&item, None)?;
                     self.emit_upserted(item.clone());
@@ -752,14 +776,15 @@ impl CoreManager {
 
                     // Exponential backoff: 1s, 2s, 4s, 8s... capped at 30s
                     let base_ms = self.retry_backoff_base_ms.read().unwrap_or(1000);
-                    let backoff_ms = base_ms.saturating_mul(1u64 << (attempt - 1).min(5)).min(30_000);
+                    let backoff_ms =
+                        base_ms.saturating_mul(1u64 << (attempt - 1).min(5)).min(30_000);
 
                     crate::log_info!(
                         "Download id={} waiting {}ms before retry attempt {}/{}",
                         item.id,
                         backoff_ms,
                         attempt + 1,
-                        max_attempts
+                        effective_max_retries
                     );
 
                     let retry_ctrl = JobControlHandle::new();
@@ -768,12 +793,31 @@ impl CoreManager {
                     let sleep_fut = tokio::time::sleep(Duration::from_millis(backoff_ms));
                     tokio::pin!(sleep_fut);
 
-                    let aborted = loop {
+                    enum BackoffAbort {
+                        Cancelled,
+                        Paused,
+                        LimitExceeded,
+                    }
+
+                    let abort_reason = loop {
                         tokio::select! {
-                            _ = &mut sleep_fut => break false,
+                            _ = &mut sleep_fut => {
+                                let cur_limit = self.get_effective_max_network_retries();
+                                if cur_limit == 0 || attempt >= cur_limit {
+                                    break Some(BackoffAbort::LimitExceeded);
+                                }
+                                break None;
+                            }
                             _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                                if retry_ctrl.is_paused() || retry_ctrl.is_cancelled() {
-                                    break true;
+                                if retry_ctrl.is_cancelled() || self.is_cancelled_or_deleted(&id) {
+                                    break Some(BackoffAbort::Cancelled);
+                                }
+                                if retry_ctrl.is_paused() {
+                                    break Some(BackoffAbort::Paused);
+                                }
+                                let cur_limit = self.get_effective_max_network_retries();
+                                if cur_limit == 0 || attempt >= cur_limit {
+                                    break Some(BackoffAbort::LimitExceeded);
                                 }
                             }
                         }
@@ -781,11 +825,12 @@ impl CoreManager {
 
                     self.active_controls.lock().remove(&id);
 
-                    if aborted {
-                        if retry_ctrl.is_cancelled() {
+                    match abort_reason {
+                        Some(BackoffAbort::Cancelled) => {
+                            self.batcher.remove_download(&id);
                             return Ok(());
                         }
-                        if retry_ctrl.is_paused() {
+                        Some(BackoffAbort::Paused) => {
                             let segs = self.db.load_segments(&id).unwrap_or_default();
                             item.downloaded = segs.iter().map(|s| s.downloaded).sum();
                             item.status = DownloadStatus::Paused;
@@ -794,11 +839,25 @@ impl CoreManager {
                             self.emit_upserted(item);
                             return Ok(());
                         }
+                        Some(BackoffAbort::LimitExceeded) => {
+                            return self.finalize_item_after_run(item, Err(err.clone())).await;
+                        }
+                        None => {
+                            if retry_ctrl.is_cancelled() || self.is_cancelled_or_deleted(&id) {
+                                self.batcher.remove_download(&id);
+                                return Ok(());
+                            }
+                            if retry_ctrl.is_paused() {
+                                let segs = self.db.load_segments(&id).unwrap_or_default();
+                                item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                                item.status = DownloadStatus::Paused;
+                                item.speed_bps = 0;
+                                self.db.upsert_download(&item, None)?;
+                                self.emit_upserted(item);
+                                return Ok(());
+                            }
+                        }
                     }
-                }
-                Err(err) => {
-                    // Non-retryable error (403, 410, cert error, etc.) OR attempts exhausted!
-                    return self.finalize_item_after_run(item, Err(err)).await;
                 }
             }
         }
@@ -1384,6 +1443,7 @@ impl CoreManager {
             }
             CoreCommand::UpdateSettings(mut settings) => {
                 settings.max_network_retries = settings.max_network_retries.min(20);
+                *self.max_network_retries_override.write() = Some(settings.max_network_retries);
                 self.db.save_settings(&settings)?;
                 self.global_limiter.set_limit(if settings.speed_limiter_enabled {
                     settings.global_speed_limit_bps

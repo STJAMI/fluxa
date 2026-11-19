@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Clone)]
 pub enum FluxaError {
     #[error("Invalid URL: {0}")]
     InvalidUrl(String),

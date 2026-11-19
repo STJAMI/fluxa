@@ -1628,4 +1628,269 @@ async fn test_max_network_retries_clamped_and_zero_fails_immediately() {
     assert!(failed, "when max_network_retries == 0, transient network error must transition immediately to Failed");
 }
 
+// (a) Limit lowered to 0 while in backoff -> ends Failed without another attempt
+#[tokio::test]
+async fn test_retries_limit_lowered_to_zero_during_backoff_fails_without_new_attempt() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    mgr.set_retry_backoff_base_ms(1000);
+    mgr.set_max_network_retries(5);
+
+    server.control.transient_503_count.store(10, Ordering::SeqCst);
+
+    let url = server.url("/range/16384");
+    let req = sample_request(&url, "retry_lower_to_zero.bin", &tmp);
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_retrying = false;
+    let mut failed = false;
+    let mut lowered = false;
+    let mut requests_at_lower = 0;
+
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id {
+                        if boxed.status == DownloadStatus::Retrying && !lowered {
+                            saw_retrying = true;
+                            requests_at_lower = server.control.total_requests.load(Ordering::SeqCst);
+                            let mut settings = mgr.db.load_settings().unwrap();
+                            settings.max_network_retries = 0;
+                            mgr.handle_command(CoreCommand::UpdateSettings(Box::new(settings)))
+                                .await
+                                .unwrap();
+                            lowered = true;
+                        } else if boxed.status == DownloadStatus::Failed {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    if d.status == DownloadStatus::Retrying && !lowered {
+                        saw_retrying = true;
+                        requests_at_lower = server.control.total_requests.load(Ordering::SeqCst);
+                        let mut settings = mgr.db.load_settings().unwrap();
+                        settings.max_network_retries = 0;
+                        mgr.handle_command(CoreCommand::UpdateSettings(Box::new(settings)))
+                            .await
+                            .unwrap();
+                        lowered = true;
+                    } else if d.status == DownloadStatus::Failed {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(saw_retrying, "must have entered Retrying state");
+    assert!(failed, "must transition to Failed when retries lowered to 0");
+    let final_requests = server.control.total_requests.load(Ordering::SeqCst);
+    assert_eq!(
+        final_requests, requests_at_lower,
+        "must not make another attempt after retries lowered to 0; was {}, now {}",
+        requests_at_lower, final_requests
+    );
+}
+
+// (b) Limit lowered from 5 to 2 when 3 attempts done -> Failed
+#[tokio::test]
+async fn test_retries_limit_lowered_when_attempts_exceeded_fails() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    mgr.set_retry_backoff_base_ms(20);
+    mgr.set_max_network_retries(5);
+
+    server.control.transient_503_count.store(20, Ordering::SeqCst);
+
+    let url = server.url("/range/16384");
+    let req = sample_request(&url, "retry_lower_to_two.bin", &tmp);
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut attempts_observed = 0;
+    let mut lowered = false;
+    let mut failed = false;
+
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id {
+                        if boxed.status == DownloadStatus::Retrying {
+                            attempts_observed += 1;
+                            if attempts_observed == 3 && !lowered {
+                                let mut settings = mgr.db.load_settings().unwrap();
+                                settings.max_network_retries = 2;
+                                mgr.handle_command(CoreCommand::UpdateSettings(Box::new(settings)))
+                                    .await
+                                    .unwrap();
+                                lowered = true;
+                            }
+                        } else if boxed.status == DownloadStatus::Failed {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    if d.status == DownloadStatus::Failed {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(failed, "must transition to Failed once attempts (3) >= new limit (2)");
+    assert_eq!(attempts_observed, 3, "must not attempt 4 or 5 after limit lowered to 2");
+}
+
+// (c) Limit raised from 1 to 5 while retrying -> keeps retrying and recovers when test server comes back
+#[tokio::test]
+async fn test_retries_limit_raised_while_retrying_keeps_retrying_and_recovers() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    mgr.set_retry_backoff_base_ms(20);
+    let mut initial_settings = mgr.db.load_settings().unwrap();
+    initial_settings.max_network_retries = 2;
+    mgr.handle_command(CoreCommand::UpdateSettings(Box::new(initial_settings)))
+        .await
+        .unwrap();
+
+    server.control.transient_503_count.store(5, Ordering::SeqCst);
+
+    let url = server.url("/range/16384");
+    let req = sample_request(&url, "retry_raise_limit.bin", &tmp);
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut raised = false;
+    let mut completed = false;
+
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id {
+                        if boxed.status == DownloadStatus::Retrying && !raised {
+                            let mut settings = mgr.db.load_settings().unwrap();
+                            settings.max_network_retries = 5;
+                            mgr.handle_command(CoreCommand::UpdateSettings(Box::new(settings)))
+                                .await
+                                .unwrap();
+                            raised = true;
+                        } else if boxed.status == DownloadStatus::Completed {
+                            completed = true;
+                            break;
+                        } else if boxed.status == DownloadStatus::Failed {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    if d.status == DownloadStatus::Completed {
+                        completed = true;
+                        break;
+                    } else if d.status == DownloadStatus::Failed {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(raised, "must have raised limit while retrying");
+    assert!(completed, "download must complete after limit raised from 2 to 5 and server recovers");
+}
+
+// (d) Cancel during backoff still removes row with no resurrection
+#[tokio::test]
+async fn test_cancel_during_backoff_removes_row_with_no_resurrection() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    mgr.set_retry_backoff_base_ms(1000);
+    mgr.set_max_network_retries(5);
+
+    server.control.transient_503_count.store(10, Ordering::SeqCst);
+
+    let url = server.url("/range/16384");
+    let req = sample_request(&url, "cancel_in_backoff.bin", &tmp);
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_retrying = false;
+
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id && boxed.status == DownloadStatus::Retrying {
+                        saw_retrying = true;
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    if d.status == DownloadStatus::Retrying {
+                        saw_retrying = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_retrying, "must observe DownloadStatus::Retrying");
+
+    mgr.handle_command(CoreCommand::CancelDownload {
+        id: item.id.clone(),
+        delete_partial_file: true,
+    })
+    .await
+    .expect("cancel download");
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let downloads = mgr.db.list_downloads().unwrap();
+    assert!(
+        !downloads.iter().any(|d| d.id == item.id),
+        "download must remain removed from DB after cancel in backoff, found {:?}",
+        downloads
+    );
+
+    while let Ok(event) = rx.try_recv() {
+        if let CoreEvent::DownloadUpserted(boxed) = event {
+            assert_ne!(
+                boxed.id, item.id,
+                "must not emit upserted event for cancelled download after cancel in backoff"
+            );
+        }
+    }
+}
+
+
 
