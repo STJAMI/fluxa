@@ -49,7 +49,57 @@ pub struct CoreManager {
     emitter_started: AtomicBool,
     pub max_network_retries_override: Arc<parking_lot::RwLock<Option<u8>>>,
     pub retry_backoff_base_ms: Arc<parking_lot::RwLock<Option<u64>>>,
+    pub chunk_stall_timeout_override: Arc<parking_lot::RwLock<Option<Duration>>>,
     cancelled_ids: Arc<Mutex<HashSet<DownloadId>>>,
+}
+
+pub static TICKER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TICKER_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SYNC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SYNC_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SINGLE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SINGLE_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TOTAL_PROGRESS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+pub struct ProgressLogRateLimiter {
+    last_speed_is_zero: Option<bool>,
+    last_log_instant: Option<std::time::Instant>,
+}
+
+impl Default for ProgressLogRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProgressLogRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            last_speed_is_zero: None,
+            last_log_instant: None,
+        }
+    }
+
+    pub fn should_log(&mut self, speed_bps: u64, now: std::time::Instant) -> bool {
+        let is_zero = speed_bps == 0;
+        let transition = match self.last_speed_is_zero {
+            None => true,
+            Some(was_zero) => was_zero != is_zero,
+        };
+        let periodic = match self.last_log_instant {
+            None => true,
+            Some(last_time) => now.duration_since(last_time) >= Duration::from_secs(30),
+        };
+
+        if transition || periodic {
+            self.last_speed_is_zero = Some(is_zero);
+            self.last_log_instant = Some(now);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl CoreManager {
@@ -80,6 +130,7 @@ impl CoreManager {
             emitter_started: AtomicBool::new(false),
             max_network_retries_override: Arc::new(parking_lot::RwLock::new(None)),
             retry_backoff_base_ms: Arc::new(parking_lot::RwLock::new(None)),
+            chunk_stall_timeout_override: Arc::new(parking_lot::RwLock::new(None)),
             cancelled_ids: Arc::new(Mutex::new(HashSet::new())),
         });
 
@@ -168,11 +219,52 @@ impl CoreManager {
     /// preserves downloaded bytes from segments, logs one line per row, and emits `DownloadUpserted`.
     /// Does NOT auto-start them.
     pub fn reconcile_startup_downloads(&self) {
-        let Ok(items) = self.db.list_downloads() else {
-            return;
+        let all = match self.db.list_downloads() {
+            Ok(list) => list,
+            Err(e) => {
+                crate::log_error!("Startup reconciliation: failed to load downloads: {e}");
+                return;
+            }
         };
 
-        for mut item in items {
+        let mut downloading_cnt = 0usize;
+        let mut queued_cnt = 0usize;
+        let mut paused_cnt = 0usize;
+        let mut completed_cnt = 0usize;
+        let mut failed_cnt = 0usize;
+        let mut other_cnt = 0usize;
+
+        for item in &all {
+            match item.status {
+                DownloadStatus::Downloading => downloading_cnt += 1,
+                DownloadStatus::Queued => queued_cnt += 1,
+                DownloadStatus::Paused => paused_cnt += 1,
+                DownloadStatus::Completed => completed_cnt += 1,
+                DownloadStatus::Failed => failed_cnt += 1,
+                _ => other_cnt += 1,
+            }
+            crate::log_info!(
+                "Startup download: id={}, name=\"{}\", status={:?}, created_at={}",
+                item.id,
+                item.file_name,
+                item.status,
+                item.created_at
+            );
+        }
+
+        crate::log_info!(
+            "Startup downloads summary: total={}, downloading={}, queued={}, paused={}, completed={}, failed={}, other={}",
+            all.len(),
+            downloading_cnt,
+            queued_cnt,
+            paused_cnt,
+            completed_cnt,
+            failed_cnt,
+            other_cnt
+        );
+
+        let mut reset_count = 0usize;
+        for mut item in all {
             if matches!(
                 item.status,
                 DownloadStatus::Downloading
@@ -181,7 +273,7 @@ impl CoreManager {
                     | DownloadStatus::Verifying
                     | DownloadStatus::Retrying
             ) {
-                let _old_status = item.status;
+                reset_count += 1;
                 let segs = self.db.load_segments(&item.id).unwrap_or_default();
                 if !segs.is_empty() {
                     item.downloaded = segs.iter().map(|s| s.downloaded).sum();
@@ -201,7 +293,7 @@ impl CoreManager {
                 item.speed_bps = 0;
                 item.eta_secs = None;
 
-                if let Err(e) = self.db.upsert_download(&item, None) {
+                if let Err(e) = self.safe_upsert_download(&item, None) {
                     crate::log_error!(
                         "Startup reconciliation: failed to persist paused status for id={}: {e}",
                         item.id
@@ -217,6 +309,11 @@ impl CoreManager {
                 }
             }
         }
+
+        crate::log_info!(
+            "Startup reconciliation complete: reset {} in-flight downloads to Paused",
+            reset_count
+        );
     }
 
     pub fn emit(&self, event: CoreEvent) {
@@ -254,6 +351,25 @@ impl CoreManager {
 
     pub fn unmark_cancelled_or_deleted(&self, id: &DownloadId) {
         self.cancelled_ids.lock().remove(id);
+    }
+
+    pub fn safe_upsert_download(
+        &self,
+        item: &DownloadItem,
+        cookies: Option<&str>,
+    ) -> FluxaResult<()> {
+        if self.is_cancelled_or_deleted(&item.id) {
+            crate::log_debug!(
+                "safe_upsert_download: dropped DB write for cancelled/deleted download id={}",
+                item.id
+            );
+            return Ok(());
+        }
+        self.db.upsert_download(item, cookies)
+    }
+
+    pub fn set_chunk_stall_timeout(&self, timeout: Option<Duration>) {
+        *self.chunk_stall_timeout_override.write() = timeout;
     }
 
     pub fn emit_upserted(&self, mut item: DownloadItem) {
@@ -483,7 +599,7 @@ impl CoreManager {
 
             item.status = DownloadStatus::Downloading;
             item.error = None;
-            self.db.upsert_download(&item, None)?;
+            self.safe_upsert_download(&item, None)?;
             self.emit_upserted(item.clone());
 
             let resolved_save_path = PathBuf::from(&item.dir).join(&item.file_name);
@@ -572,6 +688,7 @@ impl CoreManager {
                     expected_checksum: item.expected_checksum.clone(),
                     write_motw: settings.write_mark_of_the_web,
                     max_segment_retries: 5,
+                    chunk_stall_timeout: *self.chunk_stall_timeout_override.read(),
                 };
 
                 let batcher = self.batcher.clone();
@@ -580,7 +697,10 @@ impl CoreManager {
                 let db_persist = Arc::clone(&self.db);
                 let id_persist = id.clone();
                 let mgr_http = Arc::clone(self);
+                let mgr_persist = Arc::clone(self);
                 let ctrl_http = ctrl.clone();
+                let rate_limiter = Arc::new(parking_lot::Mutex::new(ProgressLogRateLimiter::new()));
+                let rate_limiter_cb = Arc::clone(&rate_limiter);
 
                 let res = run_http_download_job(
                     cfg,
@@ -591,14 +711,7 @@ impl CoreManager {
                         if ctrl_http.is_paused() || ctrl_http.is_cancelled() {
                             return;
                         }
-                        use std::sync::atomic::{AtomicU64, Ordering};
-                        static TICKER_COUNT: AtomicU64 = AtomicU64::new(0);
-                        static TICKER_ZERO: AtomicU64 = AtomicU64::new(0);
-                        static SYNC_COUNT: AtomicU64 = AtomicU64::new(0);
-                        static SYNC_ZERO: AtomicU64 = AtomicU64::new(0);
-                        static SINGLE_COUNT: AtomicU64 = AtomicU64::new(0);
-                        static SINGLE_ZERO: AtomicU64 = AtomicU64::new(0);
-                        static TOTAL_CALLS: AtomicU64 = AtomicU64::new(0);
+                        use std::sync::atomic::Ordering;
 
                         match call_site {
                             "ticker" => {
@@ -621,18 +734,16 @@ impl CoreManager {
                             }
                             _ => {}
                         }
+                        TOTAL_PROGRESS_CALLS.fetch_add(1, Ordering::Relaxed);
 
-                        let total = TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
-                        if total < 5 || total % 20 == 0 || speed_bps == 0 {
-                            crate::log_info!(
-                                "[ProgressCallbackLog] site={} speed_bps={} dl={} | counts: ticker={}/{} (zero/tot), sync_flushed={}/{} (zero/tot)",
+                        let now = std::time::Instant::now();
+                        if rate_limiter_cb.lock().should_log(speed_bps, now) {
+                            crate::log_debug!(
+                                "Download id={} progress: site={} speed_bps={} dl={}",
+                                id_prog,
                                 call_site,
                                 speed_bps,
-                                downloaded,
-                                TICKER_ZERO.load(Ordering::Relaxed),
-                                TICKER_COUNT.load(Ordering::Relaxed),
-                                SYNC_ZERO.load(Ordering::Relaxed),
-                                SYNC_COUNT.load(Ordering::Relaxed)
+                                downloaded
                             );
                         }
 
@@ -655,7 +766,9 @@ impl CoreManager {
                         });
                     },
                     move |segs| {
-                        let _ = db_persist.save_segments(&id_persist, segs);
+                        if !mgr_persist.is_cancelled_or_deleted(&id_persist) {
+                            let _ = db_persist.save_segments(&id_persist, segs);
+                        }
                     },
                 )
                 .await;
@@ -685,7 +798,7 @@ impl CoreManager {
                 item.status = DownloadStatus::Paused;
                 item.speed_bps = 0;
                 item.eta_secs = None;
-                self.db.upsert_download(&item, None)?;
+                self.safe_upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
                     let views: Vec<SegmentView> = segs
                         .iter()
@@ -749,7 +862,7 @@ impl CoreManager {
                         attempt, effective_max_retries, err
                     ));
                     item.speed_bps = 0;
-                    self.db.upsert_download(&item, None)?;
+                    self.safe_upsert_download(&item, None)?;
                     self.emit_upserted(item.clone());
                     let views: Vec<SegmentView> = segs
                         .iter()
@@ -831,11 +944,15 @@ impl CoreManager {
                             return Ok(());
                         }
                         Some(BackoffAbort::Paused) => {
+                            if self.is_cancelled_or_deleted(&id) {
+                                self.batcher.remove_download(&id);
+                                return Ok(());
+                            }
                             let segs = self.db.load_segments(&id).unwrap_or_default();
                             item.downloaded = segs.iter().map(|s| s.downloaded).sum();
                             item.status = DownloadStatus::Paused;
                             item.speed_bps = 0;
-                            self.db.upsert_download(&item, None)?;
+                            self.safe_upsert_download(&item, None)?;
                             self.emit_upserted(item);
                             return Ok(());
                         }
@@ -848,11 +965,15 @@ impl CoreManager {
                                 return Ok(());
                             }
                             if retry_ctrl.is_paused() {
+                                if self.is_cancelled_or_deleted(&id) {
+                                    self.batcher.remove_download(&id);
+                                    return Ok(());
+                                }
                                 let segs = self.db.load_segments(&id).unwrap_or_default();
                                 item.downloaded = segs.iter().map(|s| s.downloaded).sum();
                                 item.status = DownloadStatus::Paused;
                                 item.speed_bps = 0;
-                                self.db.upsert_download(&item, None)?;
+                                self.safe_upsert_download(&item, None)?;
                                 self.emit_upserted(item);
                                 return Ok(());
                             }
@@ -894,7 +1015,7 @@ impl CoreManager {
                         );
                         item.status = DownloadStatus::Failed;
                         item.error = Some(av_err.to_string());
-                        self.db.upsert_download(&item, None)?;
+                        self.safe_upsert_download(&item, None)?;
                         self.emit_upserted(item);
                         return Err(av_err);
                     }
@@ -915,7 +1036,7 @@ impl CoreManager {
                 item.computed_checksum = verified_hash;
                 item.speed_bps = 0;
                 item.eta_secs = Some(0);
-                self.db.upsert_download(&item, None)?;
+                self.safe_upsert_download(&item, None)?;
 
                 let today = Utc::now().format("%Y-%m-%d").to_string();
                 let _ = self.db.record_daily_stats(&today, total_bytes, 0, 1);
@@ -970,7 +1091,7 @@ impl CoreManager {
                 ));
                 item.speed_bps = 0;
                 item.eta_secs = None;
-                self.db.upsert_download(&item, None)?;
+                self.safe_upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
                 self.batcher.record_diff(ProgressDiff {
                     id: item.id.clone(),
@@ -1000,7 +1121,7 @@ impl CoreManager {
                 ));
                 item.speed_bps = 0;
                 item.eta_secs = None;
-                self.db.upsert_download(&item, None)?;
+                self.safe_upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
                 self.batcher.record_diff(ProgressDiff {
                     id: item.id.clone(),
@@ -1039,7 +1160,7 @@ impl CoreManager {
                 item.error = Some(err.to_string());
                 item.speed_bps = 0;
                 item.eta_secs = None;
-                self.db.upsert_download(&item, None)?;
+                self.safe_upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
                 self.batcher.record_diff(ProgressDiff {
                     id: item.id.clone(),
@@ -1120,6 +1241,9 @@ impl CoreManager {
     }
 
     pub fn pause_download(&self, id: &DownloadId) -> FluxaResult<()> {
+        if self.is_cancelled_or_deleted(id) {
+            return Ok(());
+        }
         if let Some(ctrl) = self.active_controls.lock().get(id) {
             ctrl.pause();
         }
@@ -1129,11 +1253,14 @@ impl CoreManager {
             .into_iter()
             .find(|d| &d.id == id)
         {
+            if self.is_cancelled_or_deleted(id) {
+                return Ok(());
+            }
             let segs = self.db.load_segments(id).unwrap_or_default();
             item.status = DownloadStatus::Paused;
             item.speed_bps = 0;
             item.eta_secs = None;
-            self.db.upsert_download(&item, None)?;
+            self.safe_upsert_download(&item, None)?;
             self.emit_upserted(item.clone());
             let views: Vec<SegmentView> = segs
                 .iter()

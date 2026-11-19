@@ -148,6 +148,13 @@ macro_rules! log_info {
 }
 
 #[macro_export]
+macro_rules! log_debug {
+    ($($arg:tt)*) => {
+        $crate::logging::log_entry("DEBUG", module_path!(), &format!($($arg)*))
+    };
+}
+
+#[macro_export]
 macro_rules! log_warn {
     ($($arg:tt)*) => {
         $crate::logging::log_entry("WARN", module_path!(), &format!($($arg)*))

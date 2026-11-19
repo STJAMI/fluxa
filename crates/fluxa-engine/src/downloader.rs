@@ -52,6 +52,7 @@ pub struct EngineJobConfig {
     pub expected_checksum: Option<String>,
     pub write_motw: bool,
     pub max_segment_retries: u8,
+    pub chunk_stall_timeout: Option<Duration>,
 }
 
 impl EngineJobConfig {
@@ -733,8 +734,20 @@ async fn download_segment_attempt(
     let mut cursor = initial_offset;
     let mut window_start = Instant::now();
     let mut window_bytes = 0u64;
+    let stall_timeout = cfg.chunk_stall_timeout.unwrap_or(Duration::from_secs(30));
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let chunk_res = match tokio::time::timeout(stall_timeout, stream.next()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
+            Err(_) => {
+                return Err(FluxaError::Network(format!(
+                    "Segment {seg_idx} stalled: no data received for {:?}",
+                    stall_timeout
+                )));
+            }
+        };
+
         if control.is_cancelled() {
             write_buf.flush()?;
             sync_flushed_progress(
@@ -941,8 +954,20 @@ where
     let mut window_bytes = 0u64;
     let mut last_emit = Instant::now();
     let mut last_speed = 0u64;
+    let stall_timeout = cfg.chunk_stall_timeout.unwrap_or(Duration::from_secs(30));
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let chunk_res = match tokio::time::timeout(stall_timeout, stream.next()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
+            Err(_) => {
+                return Err(FluxaError::Network(format!(
+                    "Single stream stalled: no data received for {:?}",
+                    stall_timeout
+                )));
+            }
+        };
+
         if control.is_cancelled() {
             write_buf.flush()?;
             return Err(FluxaError::Cancelled);
@@ -1091,6 +1116,7 @@ mod tests {
             expected_checksum: size.map(expected_sha256_for_size),
             write_motw: true,
             max_segment_retries: 5,
+            chunk_stall_timeout: None,
         }
     }
 

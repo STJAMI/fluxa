@@ -1177,34 +1177,21 @@ async fn test_21_step1_throttled_download_log_verification() {
     mgr.pause_download(&item.id).expect("pause download");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Read fluxa.log and inspect the recorded progress callback logs
+    // Explicitly assert on internal progress counters/state instead of searching
+    // fluxa.log for removed per-tick progress lines, preserving test verification
+    // without log flooding.
+    let ticker_tot = crate::manager::TICKER_COUNT.load(Ordering::Relaxed);
+    let sync_tot = crate::manager::SYNC_COUNT.load(Ordering::Relaxed);
+    let total_calls = crate::manager::TOTAL_PROGRESS_CALLS.load(Ordering::Relaxed);
+    assert!(total_calls > 0, "must record progress calls internally");
+    assert!(ticker_tot > 0 || sync_tot > 0, "must record ticker or sync calls");
+
+    // Read fluxa.log and verify no legacy per-tick log flooding exists
     let log_path = tmp.path().join("logs").join("fluxa.log");
     if log_path.exists() {
         let content = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let mut sync_flushed_zero_lines = 0;
-        let mut sync_flushed_total = 0;
-        let mut ticker_zero_lines = 0;
-        let mut ticker_total = 0;
-        for line in content.lines() {
-            if line.contains("[ProgressCallbackLog]") {
-                if line.contains("site=sync_flushed_progress") {
-                    sync_flushed_total += 1;
-                    if line.contains("speed_bps=0") {
-                        sync_flushed_zero_lines += 1;
-                    }
-                }
-                if line.contains("site=ticker") {
-                    ticker_total += 1;
-                    if line.contains("speed_bps=0") {
-                        ticker_zero_lines += 1;
-                    }
-                }
-            }
-        }
-        eprintln!("=== STEP 1 LOG STATS ===");
-        eprintln!("Logged from ticker: total={}, zero={}", ticker_total, ticker_zero_lines);
-        eprintln!("Logged from sync_flushed_progress: total={}, zero={}", sync_flushed_total, sync_flushed_zero_lines);
-        eprintln!("========================");
+        let flooded = content.lines().filter(|l| l.contains("[ProgressCallbackLog]")).count();
+        assert_eq!(flooded, 0, "per-tick [ProgressCallbackLog] must be removed");
     }
 }
 
@@ -2008,6 +1995,344 @@ fn test_tray_image_and_icon_ico_dimensions_and_frames() {
         );
     }
 }
+
+// 26. Step 3: Reproduce ghost downloads across relaunch simulation
+#[tokio::test]
+async fn test_ghost_downloads_relaunch_simulation() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+
+    let db1 = Arc::new(StorageDb::open(&db_path).unwrap());
+    let mut settings = db1.load_settings().unwrap();
+    settings.proxy = ProxyConfig::none();
+    settings.default_download_dir = tmp.path().to_string_lossy().to_string();
+    db1.save_settings(&settings).unwrap();
+
+    let mgr1 = CoreManager::new(db1, tmp.path().to_path_buf(), false);
+    mgr1.set_retry_backoff_base_ms(100);
+    mgr1.set_max_network_retries(5);
+
+    let mut rx = mgr1.subscribe_events();
+
+    // Add 4 downloads
+    let size = 20 * 1024 * 1024u64;
+    let mut items = Vec::new();
+    for i in 1..=4 {
+        let url = server.url(&format!("/range/{size}?dl={i}"));
+        let mut req = sample_request(&url, &format!("item_{i}.bin"), &tmp);
+        req.known_size = Some(size);
+        req.start_mode = StartMode::StartNow;
+        let item = mgr1.add_download(req).await.unwrap();
+        items.push(item);
+    }
+
+    // Drive server into 503 so all downloads enter Retrying/backoff
+    server.control.transient_503_count.store(99, Ordering::SeqCst);
+
+    // Wait until at least some transition to Retrying
+    let mut retrying_count = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && retrying_count < 2 {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.status == DownloadStatus::Retrying {
+                        retrying_count += 1;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+
+    // Now, during backoff/retry:
+    // Cancel item 1 and item 2
+    mgr1.handle_command(CoreCommand::CancelDownload {
+        id: items[0].id.clone(),
+        delete_partial_file: true,
+    })
+    .await
+    .unwrap();
+
+    // On item 2, pause it then cancel it in rapid succession (common UI action when stopping a retry)
+    let _ = mgr1.pause_download(&items[1].id);
+    mgr1.handle_command(CoreCommand::CancelDownload {
+        id: items[1].id.clone(),
+        delete_partial_file: true,
+    })
+    .await
+    .unwrap();
+
+    // Pause item 3
+    mgr1.pause_download(&items[2].id).unwrap();
+
+    // Give in-flight tasks and backoffs time to finish or attempt to write
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Shut down manager 1
+    drop(mgr1);
+
+    // Reopen manager 2 on the SAME database (relaunch simulation)
+    let db2 = Arc::new(StorageDb::open(&db_path).unwrap());
+    let mgr2 = CoreManager::new(db2, tmp.path().to_path_buf(), false);
+
+    let list2 = mgr2.db.list_downloads().unwrap();
+
+    assert!(
+        !list2.iter().any(|d| d.id == items[0].id),
+        "item 1 was cancelled and must NOT exist in DB after relaunch; found: {:?}",
+        list2
+    );
+    assert!(
+        !list2.iter().any(|d| d.id == items[1].id),
+        "item 2 was cancelled and must NOT exist in DB after relaunch; found: {:?}",
+        list2
+    );
+    assert_eq!(
+        list2.len(),
+        2,
+        "expected exactly 2 remaining items in DB after relaunch (items 3 and 4), found: {:?}",
+        list2
+    );
+}
+
+// 27. Task 1: 1000 ticks produce at most a handful of log lines
+#[tokio::test]
+async fn test_1000_ticks_produce_at_most_handful_of_log_lines() {
+    let mut limiter = crate::manager::ProgressLogRateLimiter::new();
+    let start = std::time::Instant::now();
+    let mut log_count = 0;
+    // 1000 ticks at 100ms interval (100 seconds total elapsed)
+    for i in 0..1000 {
+        let now = start + Duration::from_millis(i * 100);
+        if limiter.should_log(0, now) {
+            log_count += 1;
+        }
+    }
+    // Over 100 seconds with 30s interval: at 0s, 30s, 60s, 90s = 4 lines total!
+    assert!(
+        log_count <= 5,
+        "1000 ticks must produce at most a handful of log lines, got {}",
+        log_count
+    );
+}
+
+// 28. Task 2: Startup logging logs one line per loaded row, summary line, and always reconciliation line
+#[tokio::test]
+async fn test_startup_logging_outputs_per_row_summary_and_reconciliation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let data_dir = tmp.path().to_path_buf();
+    crate::logging::init_logging(&data_dir);
+    let log_path = data_dir.join("logs").join("fluxa.log");
+
+    let db = Arc::new(StorageDb::open(&db_path).unwrap());
+    let mut settings = db.load_settings().unwrap();
+    settings.default_download_dir = tmp.path().to_string_lossy().to_string();
+    db.save_settings(&settings).unwrap();
+
+    // Insert 2 Paused and 2 Failed rows into DB
+    for i in 1..=4 {
+        let status = if i <= 2 {
+            DownloadStatus::Paused
+        } else {
+            DownloadStatus::Failed
+        };
+        let item = DownloadItem {
+            id: format!("dl-startup-{i}"),
+            url: format!("https://example.com/test_{i}.bin"),
+            final_url: None,
+            file_name: format!("file_{i}.bin"),
+            dir: tmp.path().to_string_lossy().to_string(),
+            size: Some(1024),
+            downloaded: if i <= 2 { 512 } else { 0 },
+            status,
+            kind: fluxa_common::DownloadKind::Https,
+            error: if i > 2 { Some("Previous error".into()) } else { None },
+            created_at: 1000 + i as i64,
+            completed_at: None,
+            category_id: "cat-other".to_string(),
+            queue_id: None,
+            speed_bps: 0,
+            eta_secs: None,
+            speed_limit_bps: None,
+            max_connections: 4,
+            rating: 0,
+            notes: String::new(),
+            checksum_algo: None,
+            expected_checksum: None,
+            computed_checksum: None,
+            post_action: fluxa_common::PostDownloadAction::None,
+            mirrors: Vec::new(),
+            etag: None,
+            last_modified: None,
+            mode: fluxa_common::StreamMode::Single,
+            revision: 1,
+            referer: None,
+            user_agent: None,
+            headers: BTreeMap::new(),
+            segments: Vec::new(),
+            tags: Vec::new(),
+            page_url: None,
+        };
+        db.upsert_download(&item, None).unwrap();
+    }
+    drop(db);
+
+    // Launch CoreManager afresh on that DB
+    let db2 = Arc::new(StorageDb::open(&db_path).unwrap());
+    let _mgr = CoreManager::new(db2, data_dir, false);
+
+    // Let log messages flush to disk
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
+
+    // (a) One line per loaded row (id, name, status, created_at; no full URLs, no credentials)
+    for i in 1..=4 {
+        let row_pattern = format!("Startup download: id=dl-startup-{i}, name=\"file_{i}.bin\"");
+        assert!(
+            log_content.contains(&row_pattern),
+            "log must contain per-row startup line for item {i}; log was:\n{log_content}"
+        );
+    }
+    assert!(
+        !log_content.contains("https://example.com/test_"),
+        "startup per-row log must not contain full URLs"
+    );
+
+    // (b) One summary line with counts per status
+    assert!(
+        log_content.contains("Startup downloads summary: total=4, downloading=0, queued=0, paused=2, completed=0, failed=2, other=0"),
+        "log must contain summary line with counts per status; log was:\n{log_content}"
+    );
+
+    // (c) ALWAYS one reconciliation line, even when 0 rows were reset
+    assert!(
+        log_content.contains("Startup reconciliation complete: reset 0 in-flight downloads to Paused"),
+        "log must contain reconciliation line even when 0 rows reset; log was:\n{log_content}"
+    );
+}
+
+// 29. Task 6: Stalled download times out within chunk_stall_timeout rather than hanging indefinitely
+#[tokio::test]
+async fn test_stalled_download_times_out_and_aborts_promptly() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // Set stall timeout to 200ms for fast test execution
+    mgr.set_chunk_stall_timeout(Some(Duration::from_millis(200)));
+    mgr.set_max_network_retries(1);
+
+    // Throttle to 100 B/s so between chunks takes >10s, triggering client-side stall detection
+    server.control.throttle_bps.store(100, Ordering::SeqCst);
+    let size = 10 * 1024 * 1024u64;
+    let url = server.url(&format!("/range/{size}"));
+    let mut req = sample_request(&url, "stalled.bin", &tmp);
+    req.max_connections = Some(1);
+
+    let start = tokio::time::Instant::now();
+    let mut rx = mgr.subscribe_events();
+    let item = mgr.add_download(req).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut reached_terminal = false;
+
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            event = rx.recv() => {
+                if let Ok(CoreEvent::DownloadUpserted(boxed)) = event {
+                    if boxed.id == item.id && (boxed.status == DownloadStatus::Failed || boxed.status == DownloadStatus::Retrying) {
+                        reached_terminal = true;
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+                    if d.status == DownloadStatus::Failed || d.status == DownloadStatus::Retrying {
+                        reached_terminal = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let elapsed = start.elapsed();
+    assert!(
+        reached_terminal,
+        "stalled download must transition to Retrying or Failed promptly instead of hanging"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "stalled download must time out within seconds, not 14 minutes (elapsed: {:?})",
+        elapsed
+    );
+}
+
+// 30. Task 4: safe_upsert_download guards against cancelled_ids
+#[test]
+fn test_safe_upsert_download_drops_writes_for_cancelled_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let id = "dl-test-safe-upsert".to_string();
+    let item = DownloadItem {
+        id: id.clone(),
+        url: "https://example.com/test.bin".into(),
+        final_url: None,
+        file_name: "test.bin".into(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(1024),
+        downloaded: 512,
+        status: DownloadStatus::Paused,
+        kind: fluxa_common::DownloadKind::Https,
+        error: None,
+        created_at: 1000,
+        category_id: "cat-other".to_string(),
+        queue_id: None,
+        speed_bps: 0,
+        eta_secs: None,
+        speed_limit_bps: None,
+        max_connections: 4,
+        rating: 0,
+        notes: String::new(),
+        checksum_algo: None,
+        expected_checksum: None,
+        post_action: fluxa_common::PostDownloadAction::None,
+        mirrors: Vec::new(),
+        etag: None,
+        last_modified: None,
+        mode: fluxa_common::StreamMode::Single,
+        revision: 1,
+        completed_at: None,
+        referer: None,
+        user_agent: None,
+        headers: BTreeMap::new(),
+        computed_checksum: None,
+        segments: Vec::new(),
+        tags: Vec::new(),
+        page_url: None,
+    };
+
+    // Mark cancelled
+    mgr.mark_cancelled_or_deleted(&id);
+
+    // Call safe_upsert_download
+    let res = mgr.safe_upsert_download(&item, None);
+    assert!(res.is_ok());
+
+    // Verify it is NOT in SQLite!
+    let list = mgr.db.list_downloads().unwrap();
+    assert!(
+        !list.iter().any(|d| d.id == id),
+        "cancelled id must NEVER be written to SQLite"
+    );
+}
+
 
 
 
