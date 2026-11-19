@@ -371,9 +371,16 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
             )?;
 
             let core_tray = Arc::clone(&core);
-            let _tray = TrayIconBuilder::new()
+            let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))
+                .ok()
+                .or_else(|| app.default_window_icon().cloned());
+            let mut tray_builder = TrayIconBuilder::new()
                 .tooltip(APP_DISPLAY_NAME)
-                .menu(&menu)
+                .menu(&menu);
+            if let Some(icon) = tray_icon {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder
                 .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app_handle.get_webview_window("main") {
@@ -433,3 +440,48 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
         .run(tauri::generate_context!())
         .expect("error while running Fluxa Tauri application");
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    #[test]
+    fn test_tray_image_and_icon_ico_dimensions_and_frames() {
+        let tray_bytes = include_bytes!("../icons/tray.png");
+        let ico_bytes = include_bytes!("../icons/icon.ico");
+
+        let img = tauri::image::Image::from_bytes(tray_bytes).expect("load tray.png");
+        assert!(img.width() > 0 && img.height() > 0);
+        let total_pixels = (img.width() * img.height()) as usize;
+        assert_eq!(img.rgba().len(), total_pixels * 4);
+
+        let opaque_count = img.rgba().chunks_exact(4).filter(|p| p[3] == 255).count();
+        let opaque_ratio = opaque_count as f64 / total_pixels as f64;
+        assert!(
+            opaque_ratio >= 0.10,
+            "tray icon must have >= 10% opaque pixels, got {:.1}%",
+            opaque_ratio * 100.0
+        );
+
+        let count = u16::from_le_bytes(ico_bytes[4..6].try_into().unwrap()) as usize;
+        assert!(count >= 6, "icon.ico must contain at least 6 frames");
+        let mut frame_sizes = HashSet::new();
+        for i in 0..count {
+            let entry = &ico_bytes[6 + i * 16..6 + (i + 1) * 16];
+            let w = match entry[0] {
+                0 => 256,
+                n => n as u32,
+            };
+            frame_sizes.insert(w);
+        }
+        for required in [16, 20, 24, 32, 48, 256] {
+            assert!(
+                frame_sizes.contains(&required),
+                "icon.ico missing required frame size {}px; found {:?}",
+                required,
+                frame_sizes
+            );
+        }
+    }
+}
+

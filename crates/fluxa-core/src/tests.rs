@@ -1892,5 +1892,123 @@ async fn test_cancel_during_backoff_removes_row_with_no_resurrection() {
     }
 }
 
+#[test]
+fn test_tray_image_and_icon_ico_dimensions_and_frames() {
+    let tray_bytes = include_bytes!("../../../src-tauri/icons/tray.png");
+    let ico_bytes = include_bytes!("../../../src-tauri/icons/icon.ico");
+
+    // 1. Verify tray.png dimensions, RGBA length, and at least 10% opaque pixels
+    assert!(tray_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "must be valid PNG");
+    let width = u32::from_be_bytes(tray_bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(tray_bytes[20..24].try_into().unwrap());
+    assert!(width > 0 && height > 0, "tray dimensions must be non-zero");
+
+    let mut idat = Vec::new();
+    let mut pos = 8;
+    while pos + 8 <= tray_bytes.len() {
+        let len = u32::from_be_bytes(tray_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let tag = &tray_bytes[pos + 4..pos + 8];
+        pos += 8;
+        if tag == b"IDAT" {
+            idat.extend_from_slice(&tray_bytes[pos..pos + len]);
+        }
+        pos += len + 4;
+    }
+    use std::io::Read;
+    let mut decoder = flate2::read::ZlibDecoder::new(&idat[..]);
+    let mut decompressed = Vec::new();
+    decoder.read_to_end(&mut decompressed).expect("decompress IDAT");
+
+    let stride = 1 + (width as usize) * 4;
+    assert_eq!(decompressed.len(), stride * (height as usize));
+    let mut raw_rgba = Vec::with_capacity((width * height * 4) as usize);
+    let mut prev_row = vec![0u8; (width as usize) * 4];
+    for y in 0..(height as usize) {
+        let filter = decompressed[y * stride];
+        let mut row = decompressed[y * stride + 1..(y + 1) * stride].to_vec();
+        match filter {
+            0 => {}
+            1 => {
+                for x in 4..row.len() {
+                    row[x] = row[x].wrapping_add(row[x - 4]);
+                }
+            }
+            2 => {
+                for x in 0..row.len() {
+                    row[x] = row[x].wrapping_add(prev_row[x]);
+                }
+            }
+            3 => {
+                for x in 0..row.len() {
+                    let a = if x >= 4 { row[x - 4] as u16 } else { 0 };
+                    let b = prev_row[x] as u16;
+                    row[x] = row[x].wrapping_add(((a + b) / 2) as u8);
+                }
+            }
+            4 => {
+                for x in 0..row.len() {
+                    let a = if x >= 4 { row[x - 4] as i16 } else { 0 };
+                    let b = prev_row[x] as i16;
+                    let c = if x >= 4 { prev_row[x - 4] as i16 } else { 0 };
+                    let p = a + b - c;
+                    let pa = (p - a).abs();
+                    let pb = (p - b).abs();
+                    let pc = (p - c).abs();
+                    let pr = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    row[x] = row[x].wrapping_add(pr as u8);
+                }
+            }
+            _ => panic!("unknown PNG filter: {}", filter),
+        }
+        prev_row = row.clone();
+        raw_rgba.extend_from_slice(&row);
+    }
+
+    assert_eq!(raw_rgba.len(), (width * height * 4) as usize);
+    let total_pixels = (width * height) as usize;
+    let opaque_pixels = raw_rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
+    let opaque_ratio = opaque_pixels as f64 / total_pixels as f64;
+    assert!(
+        opaque_ratio >= 0.10,
+        "tray icon must have at least 10% opaque pixels, got {:.1}% ({}/{})",
+        opaque_ratio * 100.0,
+        opaque_pixels,
+        total_pixels
+    );
+
+    // 2. Verify icon.ico contains required sizes: 16, 20, 24, 32, 48, 256
+    let count = u16::from_le_bytes(ico_bytes[4..6].try_into().unwrap()) as usize;
+    assert!(count >= 6, "icon.ico must have at least 6 frames");
+    let mut frame_sizes = std::collections::HashSet::new();
+    for i in 0..count {
+        let entry = &ico_bytes[6 + i * 16..6 + (i + 1) * 16];
+        let w = match entry[0] {
+            0 => 256,
+            n => n as u32,
+        };
+        let h = match entry[1] {
+            0 => 256,
+            n => n as u32,
+        };
+        assert_eq!(w, h, "icon frames must be square");
+        frame_sizes.insert(w);
+    }
+    for required in [16, 20, 24, 32, 48, 256] {
+        assert!(
+            frame_sizes.contains(&required),
+            "icon.ico missing required frame size {}px; found {:?}",
+            required,
+            frame_sizes
+        );
+    }
+}
+
+
 
 

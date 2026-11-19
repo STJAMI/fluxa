@@ -23,7 +23,7 @@ custom-protocol = ["tauri/custom-protocol"]
 fluxa-common.workspace = true
 fluxa-core.workspace = true
 fluxa-engine.workspace = true
-tauri = { workspace = true }
+tauri = { workspace = true, features = ["image-png"] }
 tauri-plugin-single-instance.workspace = true
 window-vibrancy.workspace = true
 tokio.workspace = true
