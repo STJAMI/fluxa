@@ -350,7 +350,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               pendingDiffs = {
                 timestamp_ms: Math.max(pendingDiffs.timestamp_ms, batch.timestamp_ms),
                 global_speed_bps: batch.global_speed_bps,
-                active_count: Math.max(pendingDiffs.active_count, batch.active_count),
+                active_count: batch.active_count,
                 diffs: Array.from(diffMap.values()),
               };
             }
