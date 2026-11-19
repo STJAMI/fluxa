@@ -125,6 +125,8 @@ interface FluxaState {
   sidebarCollapsed: boolean;
   addDialogOpen: boolean;
   settingsOpen: boolean;
+  schedulerOpen: boolean;
+  activeSchedulerQueueId: string | null;
   theme: ThemeMode;
   compactDensity: boolean;
   initialized: boolean;
@@ -141,10 +143,15 @@ interface FluxaState {
   toggleSidebar: () => void;
   setAddDialogOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
+  setSchedulerOpen: (open: boolean, queueId?: string | null) => void;
   setTheme: (theme: ThemeMode) => void;
   setCompactDensity: (compact: boolean) => void;
   dismissToast: (id: string) => void;
   handleCoreEvent: (event: CoreEvent) => void;
+
+  // Schedule Operations
+  upsertSchedule: (schedule: ScheduleConfig, queueId?: string) => Promise<void>;
+  deleteSchedule: (id: string) => Promise<void>;
 
   // Core Commands
   pauseDownload: (id: DownloadId) => Promise<void>;
@@ -216,6 +223,8 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   sidebarCollapsed: false,
   addDialogOpen: false,
   settingsOpen: false,
+  schedulerOpen: false,
+  activeSchedulerQueueId: null,
   theme: 'dark',
   compactDensity: false,
   initialized: false,
@@ -543,6 +552,29 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
   setAddDialogOpen: (open: boolean) => set({ addDialogOpen: open }),
   setSettingsOpen: (open: boolean) => set({ settingsOpen: open }),
+  setSchedulerOpen: (open: boolean, queueId: string | null = null) =>
+    set({ schedulerOpen: open, activeSchedulerQueueId: queueId }),
+
+  upsertSchedule: async (schedule: ScheduleConfig, queueId?: string) => {
+    const updatedSchedules = await coreClient.dispatch('upsert_schedule', schedule);
+    set({ schedules: updatedSchedules });
+    if (queueId) {
+      const { queues } = get();
+      const q = queues.find((item) => item.id === queueId);
+      if (q && q.schedule_id !== schedule.id) {
+        const updated = { ...q, schedule_id: schedule.id };
+        const updatedQueues = await coreClient.dispatch('upsert_queue', updated);
+        set({ queues: updatedQueues });
+      }
+    }
+  },
+
+  deleteSchedule: async (id: string) => {
+    const updatedSchedules = await coreClient.dispatch('delete_schedule', { id });
+    const { queues } = get();
+    const updatedQueues = queues.map((q) => (q.schedule_id === id ? { ...q, schedule_id: null } : q));
+    set({ schedules: updatedSchedules, queues: updatedQueues });
+  },
 
   setTheme: (theme: ThemeMode) => {
     const effectiveTheme =

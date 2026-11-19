@@ -5,6 +5,7 @@ import {
   Pencil,
   Trash2,
   ListOrdered,
+  Calendar,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { QueueDialog } from '../dialogs/QueueDialog';
@@ -22,6 +23,7 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
   const updateQueueMaxParallel = useFluxaStore((s) => s.updateQueueMaxParallel);
   const renameQueue = useFluxaStore((s) => s.renameQueue);
   const deleteQueue = useFluxaStore((s) => s.deleteQueue);
+  const setSchedulerOpen = useFluxaStore((s) => s.setSchedulerOpen);
 
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -141,6 +143,17 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
               ))}
             </select>
           </div>
+
+          {/* Schedule button */}
+          <button
+            onClick={() => setSchedulerOpen(true, queue.id)}
+            data-testid="queue-schedule-btn"
+            title="Configure schedule for this queue"
+            className="px-2.5 py-1.5 rounded-control glass-btn text-content-primary hover:bg-surface-hover hover:text-accent-primary flex items-center gap-1.5 border border-border"
+          >
+            <Calendar className="w-3.5 h-3.5 text-accent-primary" />
+            <span>Schedule</span>
+          </button>
 
           {/* Rename button */}
           <button

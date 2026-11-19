@@ -35,12 +35,13 @@ describe('Sidebar', () => {
     expect(useFluxaStore.getState().sidebarCollapsed).toBe(!initialCollapsed);
   });
 
-  it('visibly marks the Scheduler row as Coming soon', () => {
+  it('renders the interactive Scheduler button and opens the scheduler modal on click', () => {
     render(<Sidebar />);
     const schedulerRow = screen.getByTestId('sidebar-scheduler-row');
     expect(schedulerRow).toBeInTheDocument();
     expect(schedulerRow).toHaveTextContent('Scheduler');
-    expect(schedulerRow).toHaveTextContent('Coming soon');
+    fireEvent.click(schedulerRow);
+    expect(useFluxaStore.getState().schedulerOpen).toBe(true);
   });
 
   it('asserts active sidebar item has aria-current="page" and accent styling while inactive items do not', () => {

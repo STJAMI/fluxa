@@ -97,6 +97,8 @@ export const Sidebar: React.FC = React.memo(() => {
   const shouldReduceMotion = Boolean(prefersReduced || reduceMotionSetting);
 
   const counts = sidebarCounts || DEFAULT_SIDEBAR_COUNTS;
+  const schedules = useFluxaStore((s) => s.schedules);
+  const setSchedulerOpen = useFluxaStore((s) => s.setSchedulerOpen);
   const moveDownloadToQueue = useFluxaStore((s) => s.moveDownloadToQueue);
   const createQueue = useFluxaStore((s) => s.createQueue);
   const [createQueueOpen, setCreateQueueOpen] = useState(false);
@@ -371,20 +373,28 @@ export const Sidebar: React.FC = React.memo(() => {
         }}
       />
 
-      {/* Bottom info */}
+      {/* Bottom scheduler trigger */}
       {!sidebarCollapsed && (
-        <div
+        <button
+          type="button"
+          onClick={() => setSchedulerOpen(true)}
           data-testid="sidebar-scheduler-row"
-          className="p-3 border-t border-border text-[11px] text-content-muted flex items-center justify-between select-none"
+          className="p-3 border-t border-border text-[11px] text-content-secondary hover:text-content-primary hover:bg-surface-hover/60 flex items-center justify-between select-none transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
         >
           <div className="flex items-center gap-1.5">
-            <Calendar className="w-3.5 h-3.5" />
-            <span>Scheduler</span>
+            <Calendar className="w-3.5 h-3.5 text-accent-primary" />
+            <span className="font-medium">Scheduler</span>
           </div>
-          <span className="font-mono text-[10px] text-content-muted px-1.5 py-0.5 rounded bg-surface-base/50">
-            Coming soon
-          </span>
-        </div>
+          {schedules.some((s) => s.enabled) ? (
+            <span className="font-mono text-[10px] text-accent-primary px-1.5 py-0.5 rounded bg-accent-primary/10 font-semibold">
+              Active
+            </span>
+          ) : (
+            <span className="font-mono text-[10px] text-content-muted px-1.5 py-0.5 rounded bg-surface border border-border">
+              Configure
+            </span>
+          )}
+        </button>
       )}
     </aside>
   );
