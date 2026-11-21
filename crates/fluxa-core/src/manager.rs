@@ -2130,11 +2130,23 @@ impl CoreManager {
                 if id == "main" {
                     return Err(FluxaError::Protocol("Main Queue cannot be deleted".into()));
                 }
+                self.set_queue_stopped(&id, false);
                 self.db.delete_queue(&id)?;
-                for d in self.db.list_downloads()? {
+                let all = self.db.list_downloads()?;
+                let mut transferred_active = false;
+                for d in &all {
                     if d.queue_id.as_deref() == Some("main") {
-                        self.emit_upserted(d);
+                        if d.status == DownloadStatus::Downloading {
+                            transferred_active = true;
+                        }
+                        self.emit_upserted(d.clone());
                     }
+                }
+                if transferred_active {
+                    self.set_queue_stopped("main", false);
+                }
+                if !self.is_queue_stopped("main") {
+                    self.pump_queue("main");
                 }
                 Ok(serde_json::to_value(self.db.list_queues()?).unwrap())
             }

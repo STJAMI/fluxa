@@ -904,3 +904,110 @@ async fn test_b7_rapid_upsert_queue_max_parallel_changes_no_duplicate_or_leaked_
             .await;
     }
 }
+
+// ─── Test 8: DeleteQueue moves downloads to main and pumps main ──────────────
+//
+// Custom queue "new" has max_parallel = 1 with 4 downloads (1 active, 3 queued).
+// "main" has max_parallel = 9.
+// Calling DeleteQueue("new") moves all 4 downloads to "main".
+// "main" must immediately pump and start the remaining 3 queued downloads so all
+// 4 run concurrently.
+//
+// FAILS on old code because DeleteQueue moves downloads in DB but never pumps "main".
+#[tokio::test]
+async fn test_b8_delete_queue_moves_downloads_to_main_and_pumps_main() {
+    use std::sync::atomic::Ordering;
+
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(200, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = make_manager(&tmp);
+
+    // Main queue has max_parallel = 9
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: "main".into(),
+        name: "Main Queue".into(),
+        max_parallel: 9,
+        schedule_id: None,
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+
+    // Create custom queue "new" with max_parallel = 1
+    let qid = "new".to_string();
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: qid.clone(),
+        name: "new".into(),
+        max_parallel: 1,
+        schedule_id: None,
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+
+    let mut ids = Vec::new();
+    for i in 1..=4 {
+        let url = server.url(&format!("/range/209715200?i={i}"));
+        let mut req = make_queued_req(&url, &format!("b8_{i}.bin"), &tmp);
+        req.queue_id = Some(qid.clone());
+        let item = mgr.add_download(req).await.unwrap();
+        ids.push(item.id);
+    }
+
+    // Start queue "new" -> exactly 1 active, 3 queued
+    mgr.handle_command(CoreCommand::StartQueue {
+        queue_id: qid.clone(),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let all_new = mgr.db.list_downloads().unwrap();
+    let act_new = all_new
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Downloading)
+        .count();
+    let qd_new = all_new
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Queued)
+        .count();
+    assert_eq!((act_new, qd_new), (1, 3), "Queue 'new' starts with 1 active, 3 queued");
+
+    // Delete custom queue "new"
+    mgr.handle_command(CoreCommand::DeleteQueue { id: qid.clone() })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Invariant: all 4 moved to "main", and since main max_parallel is 9, all 4 must be Downloading!
+    let all_after = mgr.db.list_downloads().unwrap();
+    let in_main = all_after
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some("main"))
+        .count();
+    assert_eq!(in_main, 4, "All 4 downloads must have moved to 'main'");
+
+    let act_main = all_after
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some("main") && d.status == DownloadStatus::Downloading)
+        .count();
+    let qd_main = all_after
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some("main") && d.status == DownloadStatus::Queued)
+        .count();
+
+    // On old code, act_main is 1 and qd_main is 3 because pump_queue("main") was never called!
+    assert_eq!((act_main, qd_main), (4, 0), "Main queue must pump and run all 4 downloads (limit is 9)");
+
+    // Cleanup
+    for id in ids {
+        let _ = mgr
+            .handle_command(CoreCommand::CancelDownload {
+                id,
+                delete_partial_file: false,
+            })
+            .await;
+    }
+}
