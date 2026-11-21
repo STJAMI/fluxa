@@ -608,7 +608,39 @@ impl CoreManager {
         self.emit_upserted(item.clone());
 
         if req.start_mode == StartMode::StartNow {
-            self.spawn_download_worker(item.id.clone());
+            let mut can_start = true;
+            if let Some(ref qid) = item.queue_id {
+                if let Ok(queues) = self.db.list_queues() {
+                    if let Some(q) = queues.into_iter().find(|q| &q.id == qid) {
+                        let active_ctrls = self.active_controls.lock();
+                        let active_in_q = self
+                            .db
+                            .list_downloads()?
+                            .iter()
+                            .filter(|d| {
+                                d.id != item.id
+                                    && d.queue_id.as_deref() == Some(qid.as_str())
+                                    && (d.status == DownloadStatus::Downloading
+                                        || active_ctrls.contains_key(&d.id))
+                            })
+                            .count();
+                        drop(active_ctrls);
+                        if self.is_queue_stopped(qid) || active_in_q >= q.max_parallel as usize {
+                            can_start = false;
+                        }
+                    }
+                }
+            }
+
+            if can_start {
+                self.spawn_download_worker(item.id.clone());
+            } else {
+                let mut queued_item = item.clone();
+                queued_item.status = DownloadStatus::Queued;
+                self.db.upsert_download(&queued_item, req.cookies.as_deref())?;
+                self.emit_upserted(queued_item.clone());
+                return Ok(queued_item);
+            }
         }
 
         Ok(item)
@@ -847,33 +879,45 @@ impl CoreManager {
                 }
                 let segs = self.db.load_segments(&id).unwrap_or_default();
                 item.downloaded = segs.iter().map(|s| s.downloaded).sum();
-                item.status = DownloadStatus::Paused;
+                let current_status = self
+                    .db
+                    .list_downloads()
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|d| d.id == id))
+                    .map(|d| d.status)
+                    .unwrap_or(DownloadStatus::Paused);
+                let target_status = if current_status == DownloadStatus::Queued {
+                    DownloadStatus::Queued
+                } else {
+                    DownloadStatus::Paused
+                };
+                item.status = target_status;
                 item.speed_bps = 0;
                 item.eta_secs = None;
                 self.safe_upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
-                    let views: Vec<SegmentView> = segs
-                        .iter()
-                        .map(|s| SegmentView {
-                            idx: s.idx,
-                            start: s.start,
-                            end: s.end,
-                            downloaded: s.downloaded,
-                            active: false,
-                            speed_bps: 0,
-                        })
-                        .collect();
-                    self.batcher.record_diff(ProgressDiff {
-                        id: id.clone(),
-                        revision: self.next_revision(&id),
-                        downloaded: item.downloaded,
-                        size: item.size,
+                let views: Vec<SegmentView> = segs
+                    .iter()
+                    .map(|s| SegmentView {
+                        idx: s.idx,
+                        start: s.start,
+                        end: s.end,
+                        downloaded: s.downloaded,
+                        active: false,
                         speed_bps: 0,
-                        eta_secs: None,
-                        status: DownloadStatus::Paused,
-                        error: None,
-                        segments: views,
-                    });
+                    })
+                    .collect();
+                self.batcher.record_diff(ProgressDiff {
+                    id: id.clone(),
+                    revision: self.next_revision(&id),
+                    downloaded: item.downloaded,
+                    size: item.size,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    status: target_status,
+                    error: None,
+                    segments: views,
+                });
                 return Ok(());
             }
 
@@ -1379,7 +1423,98 @@ impl CoreManager {
         Ok(())
     }
 
+    pub fn requeue_download(&self, id: &DownloadId) -> FluxaResult<()> {
+        if self.is_cancelled_or_deleted(id) {
+            return Ok(());
+        }
+        if let Some(ctrl) = self.active_controls.lock().get(id) {
+            ctrl.pause();
+        }
+        if let Some(mut item) = self
+            .db
+            .list_downloads()?
+            .into_iter()
+            .find(|d| &d.id == id)
+        {
+            if self.is_cancelled_or_deleted(id) {
+                return Ok(());
+            }
+            let segs = self.db.load_segments(id).unwrap_or_default();
+            item.status = DownloadStatus::Queued;
+            item.speed_bps = 0;
+            item.eta_secs = None;
+            self.safe_upsert_download(&item, None)?;
+            self.emit_upserted(item.clone());
+            let views: Vec<SegmentView> = segs
+                .iter()
+                .map(|s| SegmentView {
+                    idx: s.idx,
+                    start: s.start,
+                    end: s.end,
+                    downloaded: s.downloaded,
+                    active: false,
+                    speed_bps: 0,
+                })
+                .collect();
+            self.batcher.record_diff(ProgressDiff {
+                id: id.clone(),
+                revision: self.next_revision(id),
+                downloaded: item.downloaded,
+                size: item.size,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Queued,
+                error: None,
+                segments: views,
+            });
+        }
+        Ok(())
+    }
+
     pub fn resume_download(self: &Arc<Self>, id: &DownloadId) -> FluxaResult<()> {
+        if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|d| &d.id == id) {
+            if let Some(ref qid) = item.queue_id {
+                let queues = self.db.list_queues()?;
+                if let Some(q) = queues.into_iter().find(|q| &q.id == qid) {
+                    let active_ctrls = self.active_controls.lock();
+                    let active_in_q = self
+                        .db
+                        .list_downloads()?
+                        .iter()
+                        .filter(|d| {
+                            &d.id != id
+                                && d.queue_id.as_deref() == Some(qid.as_str())
+                                && (d.status == DownloadStatus::Downloading
+                                    || active_ctrls.contains_key(&d.id))
+                        })
+                        .count();
+                    drop(active_ctrls);
+
+                    if self.is_queue_stopped(qid) || active_in_q >= q.max_parallel as usize {
+                        item.status = DownloadStatus::Queued;
+                        item.speed_bps = 0;
+                        item.eta_secs = None;
+                        self.safe_upsert_download(&item, None)?;
+                        self.emit_upserted(item.clone());
+                        self.batcher.record_diff(ProgressDiff {
+                            id: id.clone(),
+                            revision: self.next_revision(id),
+                            downloaded: item.downloaded,
+                            size: item.size,
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::Queued,
+                            error: None,
+                            segments: Vec::new(),
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+            item.status = DownloadStatus::Downloading;
+            self.safe_upsert_download(&item, None)?;
+            self.emit_upserted(item);
+        }
         self.spawn_download_worker(id.clone());
         Ok(())
     }
@@ -1458,10 +1593,59 @@ impl CoreManager {
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::ResumeAll => {
-                for d in self.db.list_downloads()? {
-                    if d.status == DownloadStatus::Paused || d.status == DownloadStatus::Queued {
-                        self.spawn_download_worker(d.id);
+                let queues = self.db.list_queues().unwrap_or_default();
+                let all = self.db.list_downloads()?;
+
+                let mut queue_slots: BTreeMap<String, usize> = BTreeMap::new();
+                for q in &queues {
+                    self.set_queue_stopped(&q.id, false);
+                    let active_ctrls = self.active_controls.lock();
+                    let active_in_q = all
+                        .iter()
+                        .filter(|d| {
+                            d.queue_id.as_deref() == Some(&q.id)
+                                && (d.status == DownloadStatus::Downloading
+                                    || active_ctrls.contains_key(&d.id))
+                        })
+                        .count();
+                    drop(active_ctrls);
+                    let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
+                    queue_slots.insert(q.id.clone(), slots);
+                }
+
+                let mut to_spawn = Vec::new();
+                for mut d in all {
+                    if d.status != DownloadStatus::Paused && d.status != DownloadStatus::Queued {
+                        continue;
                     }
+
+                    if let Some(ref qid) = d.queue_id {
+                        let slots = queue_slots.entry(qid.clone()).or_insert(0);
+                        if *slots > 0 {
+                            *slots -= 1;
+                            d.status = DownloadStatus::Downloading;
+                            let _ = self.db.upsert_download(&d, None);
+                            self.emit_upserted(d.clone());
+                            to_spawn.push(d.id);
+                        } else {
+                            if d.status == DownloadStatus::Paused {
+                                d.status = DownloadStatus::Queued;
+                                d.speed_bps = 0;
+                                d.eta_secs = None;
+                                let _ = self.db.upsert_download(&d, None);
+                                self.emit_upserted(d.clone());
+                            }
+                        }
+                    } else {
+                        d.status = DownloadStatus::Downloading;
+                        let _ = self.db.upsert_download(&d, None);
+                        self.emit_upserted(d.clone());
+                        to_spawn.push(d.id);
+                    }
+                }
+
+                for id in to_spawn {
+                    self.spawn_download_worker(id);
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -1613,6 +1797,28 @@ impl CoreManager {
             }
             CoreCommand::UpsertQueue(q) => {
                 self.db.upsert_queue(&q)?;
+                let all = self.db.list_downloads()?;
+                let active_ctrls = self.active_controls.lock();
+                let active_items: Vec<DownloadItem> = all
+                    .into_iter()
+                    .filter(|d| {
+                        d.queue_id.as_deref() == Some(q.id.as_str())
+                            && (d.status == DownloadStatus::Downloading
+                                || active_ctrls.contains_key(&d.id))
+                    })
+                    .collect();
+                drop(active_ctrls);
+
+                let target_limit = q.max_parallel as usize;
+                if active_items.len() > target_limit {
+                    let excess_count = active_items.len() - target_limit;
+                    for d in active_items.iter().rev().take(excess_count) {
+                        let _ = self.requeue_download(&d.id);
+                    }
+                } else if active_items.len() < target_limit && !self.is_queue_stopped(&q.id) {
+                    self.pump_queue(&q.id);
+                }
+
                 Ok(serde_json::to_value(self.db.list_queues()?).unwrap())
             }
             CoreCommand::DeleteQueue { id } => {
@@ -1628,10 +1834,56 @@ impl CoreManager {
                 Ok(serde_json::to_value(self.db.list_queues()?).unwrap())
             }
             CoreCommand::MoveDownloadToQueue { id, queue_id } => {
+                let old_queue_id = self
+                    .db
+                    .list_downloads()?
+                    .into_iter()
+                    .find(|d| d.id == id)
+                    .and_then(|d| d.queue_id);
+
                 self.db.move_download_to_queue(&id, &queue_id)?;
                 if let Some(item) = self.db.list_downloads()?.into_iter().find(|d| d.id == id) {
-                    self.emit_upserted(item);
+                    if item.status == DownloadStatus::Downloading {
+                        let queues = self.db.list_queues()?;
+                        if let Some(target_q) = queues.into_iter().find(|q| q.id == queue_id) {
+                            let active_ctrls = self.active_controls.lock();
+                            let active_in_target = self
+                                .db
+                                .list_downloads()?
+                                .iter()
+                                .filter(|d| {
+                                    d.id != id
+                                        && d.queue_id.as_deref() == Some(queue_id.as_str())
+                                        && (d.status == DownloadStatus::Downloading
+                                            || active_ctrls.contains_key(&d.id))
+                                })
+                                .count();
+                            drop(active_ctrls);
+
+                            if self.is_queue_stopped(&queue_id)
+                                || active_in_target >= target_q.max_parallel as usize
+                            {
+                                let _ = self.requeue_download(&id);
+                            } else {
+                                self.emit_upserted(item);
+                            }
+                        } else {
+                            self.emit_upserted(item);
+                        }
+                    } else if item.status == DownloadStatus::Queued {
+                        self.emit_upserted(item);
+                        self.pump_queue(&queue_id);
+                    } else {
+                        self.emit_upserted(item);
+                    }
                 }
+
+                if let Some(ref old_qid) = old_queue_id {
+                    if old_qid != &queue_id {
+                        self.pump_queue(old_qid);
+                    }
+                }
+
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::ReorderQueue {
