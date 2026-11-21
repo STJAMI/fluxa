@@ -24,6 +24,7 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
   const renameQueue = useFluxaStore((s) => s.renameQueue);
   const deleteQueue = useFluxaStore((s) => s.deleteQueue);
   const setSchedulerOpen = useFluxaStore((s) => s.setSchedulerOpen);
+  const startedQueueIds = useFluxaStore((s) => s.startedQueueIds);
 
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -34,6 +35,7 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
   let total = 0;
   let active = 0;
   let queued = 0;
+  let paused = 0;
   let completed = 0;
 
   for (const item of Object.values(downloads)) {
@@ -41,12 +43,22 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
       total++;
       if (item.status === 'downloading' || item.status === 'probing') active++;
       else if (item.status === 'queued') queued++;
+      else if (item.status === 'paused') paused++;
       else if (item.status === 'completed') completed++;
     }
   }
 
+  const explicitState = startedQueueIds ? startedQueueIds[queue.id] : undefined;
   const queueState: 'running' | 'stopped' | 'idle' =
-    active > 0 ? 'running' : queued > 0 ? 'stopped' : 'idle';
+    active > 0 || explicitState === true
+      ? 'running'
+      : explicitState === false
+      ? total > completed
+        ? 'stopped'
+        : 'idle'
+      : queued > 0 || paused > 0
+      ? 'stopped'
+      : 'idle';
 
   const stateBadge = {
     running: {
@@ -107,9 +119,18 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
           {/* Start Queue button */}
           <button
             onClick={() => startQueue(queue.id)}
+            disabled={queueState === 'running'}
             data-testid="start-queue-btn"
-            title="Start downloading queued items"
-            className="px-2.5 py-1.5 rounded-control gradient-btn text-white font-medium flex items-center gap-1.5 shadow-sm"
+            title={
+              queueState === 'running'
+                ? 'Queue is already running'
+                : 'Start downloading queued items'
+            }
+            className={
+              queueState === 'running'
+                ? 'px-2.5 py-1.5 rounded-control glass-btn opacity-40 cursor-not-allowed text-content-muted flex items-center gap-1.5 border border-border'
+                : 'px-2.5 py-1.5 rounded-control gradient-btn text-white font-medium flex items-center gap-1.5 shadow-sm'
+            }
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             <span>Start</span>
@@ -118,9 +139,18 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
           {/* Stop Queue button */}
           <button
             onClick={() => stopQueue(queue.id)}
+            disabled={queueState !== 'running'}
             data-testid="stop-queue-btn"
-            title="Pause active downloads in this queue"
-            className="px-2.5 py-1.5 rounded-control glass-btn hover:bg-surface-hover text-content-primary flex items-center gap-1.5 border border-border"
+            title={
+              queueState !== 'running'
+                ? 'Queue is not running'
+                : 'Pause active downloads in this queue'
+            }
+            className={
+              queueState === 'running'
+                ? 'px-2.5 py-1.5 rounded-control bg-status-error/15 text-status-error hover:bg-status-error/25 flex items-center gap-1.5 border border-status-error/30 font-medium shadow-sm transition-colors'
+                : 'px-2.5 py-1.5 rounded-control glass-btn opacity-40 cursor-not-allowed text-content-muted flex items-center gap-1.5 border border-border'
+            }
           >
             <Pause className="w-3.5 h-3.5" />
             <span>Stop</span>

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, act } from '@testing-library/react';
 import { useFluxaStore } from '../store/useFluxaStore';
 import { QueueHeader } from '../components/queues/QueueHeader';
 import { coreClient } from '../lib/coreClient';
@@ -165,5 +165,52 @@ describe('Queues UI & Store Management', () => {
 
     const deleteBtnNight = screen.getByTestId('delete-queue-btn') as HTMLButtonElement;
     expect(deleteBtnNight.disabled).toBe(false);
+  });
+
+  it('QueueHeader Start/Stop button states: disables/mutes Start when Running and disables/mutes Stop when Stopped/Idle', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch');
+
+    // 1. Running state (Main Queue has dl-1 downloading)
+    const { unmount } = render(<QueueHeader queueId="main" />);
+    const startBtnMain = screen.getByTestId('start-queue-btn') as HTMLButtonElement;
+    const stopBtnMain = screen.getByTestId('stop-queue-btn') as HTMLButtonElement;
+
+    expect(startBtnMain.disabled).toBe(true);
+    expect(stopBtnMain.disabled).toBe(false);
+
+    act(() => {
+      stopBtnMain.click();
+    });
+    expect(dispatchSpy).toHaveBeenCalledWith('stop_queue', { queue_id: 'main' });
+
+    unmount();
+
+    // 2. Stopped state (Night Queue has dl-2 queued)
+    const { unmount: unmountNight } = render(<QueueHeader queueId="night" />);
+    const startBtnNight = screen.getByTestId('start-queue-btn') as HTMLButtonElement;
+    const stopBtnNight = screen.getByTestId('stop-queue-btn') as HTMLButtonElement;
+
+    expect(startBtnNight.disabled).toBe(false);
+    expect(stopBtnNight.disabled).toBe(true);
+
+    act(() => {
+      startBtnNight.click();
+    });
+    expect(dispatchSpy).toHaveBeenCalledWith('start_queue', { queue_id: 'night' });
+
+    unmountNight();
+
+    // 3. Idle state (Empty queue)
+    useFluxaStore.setState((s) => ({
+      queues: [...s.queues, { id: 'idle-q', name: 'Idle Queue', max_parallel: 2, schedule_id: null, speed_limit_bps: null }],
+    }));
+    render(<QueueHeader queueId="idle-q" />);
+    const startBtnIdle = screen.getByTestId('start-queue-btn') as HTMLButtonElement;
+    const stopBtnIdle = screen.getByTestId('stop-queue-btn') as HTMLButtonElement;
+
+    expect(startBtnIdle.disabled).toBe(false);
+    expect(stopBtnIdle.disabled).toBe(true);
+
+    dispatchSpy.mockRestore();
   });
 });

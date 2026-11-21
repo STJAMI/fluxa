@@ -134,6 +134,7 @@ interface FluxaState {
   theme: ThemeMode;
   compactDensity: boolean;
   initialized: boolean;
+  startedQueueIds: Record<string, boolean>;
 
   // Actions
   init: () => Promise<void>;
@@ -239,6 +240,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   theme: 'dark',
   compactDensity: false,
   initialized: false,
+  startedQueueIds: {},
   handleCoreEvent: () => {},
 
   init: async () => {
@@ -745,10 +747,12 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
 
   startQueue: async (id: string) => {
+    set((s) => ({ startedQueueIds: { ...s.startedQueueIds, [id]: true } }));
     await coreClient.dispatch('start_queue', { queue_id: id });
   },
 
   stopQueue: async (id: string) => {
+    set((s) => ({ startedQueueIds: { ...s.startedQueueIds, [id]: false } }));
     await coreClient.dispatch('stop_queue', { queue_id: id });
   },
 
