@@ -191,7 +191,7 @@ export const SchedulerModal: React.FC = () => {
                 onClick={() => setSelectedQueueId(q.id)}
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-control text-xs transition-colors whitespace-nowrap ${
                   selectedQueueId === q.id
-                    ? 'bg-accent-primary/20 text-accent-primary font-semibold'
+                    ? 'bg-accent-primary text-white dark:text-slate-950 font-semibold'
                     : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
                 }`}
               >
@@ -309,8 +309,8 @@ export const SchedulerModal: React.FC = () => {
                     onClick={() => toggleDay(day)}
                     className={`flex-1 py-1.5 rounded-control text-xs font-semibold border transition-all ${
                       selected
-                        ? 'bg-accent-primary/20 text-accent-primary border-accent-primary/40'
-                        : 'bg-surface text-content-muted border-border hover:text-content-primary'
+                        ? 'bg-accent-primary text-white dark:text-slate-950 border-accent-primary'
+                        : 'bg-surface text-content-secondary border-border hover:text-content-primary'
                     }`}
                   >
                     {label}

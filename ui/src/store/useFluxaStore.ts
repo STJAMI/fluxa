@@ -93,8 +93,9 @@ export function computeActiveMetrics(downloads: Record<DownloadId, DownloadItem>
 } {
   let globalSpeedBps = 0;
   let activeCount = 0;
-  for (const item of Object.values(downloads)) {
-    if (item.status === 'downloading') {
+  for (const id in downloads) {
+    const item = downloads[id];
+    if (item && item.status === 'downloading') {
       activeCount++;
       globalSpeedBps += item.speed_bps || 0;
     }
