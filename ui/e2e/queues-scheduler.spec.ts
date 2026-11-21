@@ -13,6 +13,8 @@ test.describe('Queues, Scheduler and Post-Actions (Phase C)', () => {
     await schedulerBtn.click();
     const modal = page.getByRole('dialog', { name: /Download Scheduler/i });
     await expect(modal).toBeVisible();
+    // Allow modal fade-in (150ms) to settle computed styles
+    await page.waitForTimeout(200);
 
     // 1. Dark theme modal audit
     const darkModalAudit = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();

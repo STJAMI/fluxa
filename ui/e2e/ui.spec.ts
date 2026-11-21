@@ -348,4 +348,32 @@ test.describe('Fluxa Desktop UI', () => {
     const badErrors = consoleErrors.filter((e) => e.includes('Maximum update depth exceeded'));
     expect(badErrors).toEqual([]);
   });
+
+  test('progress metadata row does not wrap and maintains non-zero separation when Detail Drawer is open', async ({ page }) => {
+    const completedRow = page.locator('[data-testid="download-row-dl-wallpaper-aurora"]');
+    await expect(completedRow).toBeVisible();
+    await completedRow.hover();
+    await completedRow.locator('[data-testid="details-button"]').click();
+    const drawer = page.locator('[data-testid="detail-drawer"]');
+    await expect(drawer).toBeVisible();
+
+    const progressSegments = completedRow.locator('[data-testid="download-progress-segments"]');
+    const percentEl = progressSegments.locator('span').first();
+    const sizeEl = progressSegments.locator('span').nth(1);
+
+    await expect(percentEl).toHaveCSS('white-space', 'nowrap');
+    await expect(sizeEl).toHaveCSS('white-space', 'nowrap');
+
+    const percentBox = await percentEl.boundingBox();
+    const sizeBox = await sizeEl.boundingBox();
+    expect(percentBox).not.toBeNull();
+    expect(sizeBox).not.toBeNull();
+
+    // Height must be single-line (under 20px)
+    expect(sizeBox!.height).toBeLessThan(20);
+    // Size element must be to the right of percentage element with at least 4px separation
+    expect(sizeBox!.x).toBeGreaterThan(percentBox!.x + percentBox!.width);
+    const gap = sizeBox!.x - (percentBox!.x + percentBox!.width);
+    expect(gap).toBeGreaterThanOrEqual(4);
+  });
 });

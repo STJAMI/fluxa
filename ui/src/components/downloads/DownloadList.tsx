@@ -57,9 +57,9 @@ const RowWrapper: React.FC<RowWrapperProps> = React.memo(({ id, compact, start, 
 // Static table column headers (memoized so virtual scrolling never re-renders header nodes)
 const TableHeaders = React.memo(() => (
   <div className="h-8 border-b border-border bg-surface/50 flex items-center px-4 text-[10px] font-semibold text-content-muted uppercase tracking-wider select-none shrink-0">
-    <div className="w-1/3 min-w-[220px] max-w-sm">File Name</div>
-    <div className="flex-1 max-w-md px-4">Progress &amp; Segments</div>
-    <div className="w-48 text-right pr-3">Speed / ETA</div>
+    <div className="w-1/3 min-w-[200px] max-w-sm">File Name</div>
+    <div className="flex-1 min-w-[180px] max-w-md px-4">Progress &amp; Segments</div>
+    <div className="w-40 text-right pr-3">Speed / ETA</div>
     <div className="w-20 shrink-0" />
   </div>
 ));

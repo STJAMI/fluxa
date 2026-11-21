@@ -216,7 +216,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           )}
 
           {/* Icon & File Info */}
-          <div className="flex items-center gap-3 w-1/3 min-w-[220px] max-w-sm truncate pr-2">
+          <div className="flex items-center gap-3 w-1/3 min-w-[200px] max-w-sm truncate pr-2">
             <div className="p-1 rounded-control bg-surface border border-border shrink-0">
               {getFileIcon(item.category_id, compact)}
             </div>
@@ -247,12 +247,19 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           </div>
 
           {/* Progress & Segment Map Column */}
-          <div data-testid="download-progress-segments" className="flex-1 flex flex-col justify-center px-4 max-w-md">
-            <div className="flex items-center justify-between text-[11px] mb-1 leading-none">
-              <span className="font-mono font-medium tabular-nums text-content-primary">
+          <div data-testid="download-progress-segments" className="flex-1 min-w-[180px] max-w-md flex flex-col justify-center px-4">
+            <div className="flex items-center justify-between gap-2 text-[11px] mb-1 leading-none">
+              <span className="font-mono font-medium tabular-nums text-content-primary shrink-0 whitespace-nowrap">
                 {percent}%
               </span>
-              <span className="font-mono tabular-nums text-content-muted text-[10px]">
+              <span
+                className="font-mono tabular-nums text-content-muted text-[10px] truncate min-w-0 whitespace-nowrap text-right"
+                title={
+                  item.status === 'failed' && isSizeUnknown
+                    ? 'Size unknown'
+                    : `${downloadedStr} of ${sizeStr}`
+                }
+              >
                 {item.status === 'failed' && isSizeUnknown
                   ? 'Size unknown'
                   : `${downloadedStr} of ${sizeStr}`}
@@ -296,7 +303,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           {/* Speed & ETA Column */}
           <div
             data-testid="status-badge"
-            className="flex items-center gap-3 justify-end w-48 shrink-0 pr-3 font-mono text-[11px] tabular-nums"
+            className="flex items-center gap-3 justify-end w-40 shrink-0 pr-3 font-mono text-[11px] tabular-nums"
           >
             {item.status === 'downloading' ? (
               <div className="flex items-center gap-2">

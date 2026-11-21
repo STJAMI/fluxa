@@ -270,4 +270,35 @@ describe('DownloadRow', () => {
     expect(errorLabel).toHaveClass('truncate');
     expect(errorLabel).toHaveAttribute('title', fullError);
   });
+
+  it('renders progress percentage and size with whitespace-nowrap and gap-2 to prevent collision', () => {
+    const completedItem: DownloadItem = {
+      ...sampleItem,
+      status: 'completed',
+      downloaded: 976_600,
+      size: 976_600,
+    };
+
+    render(
+      <DownloadRow
+        item={completedItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const progressCol = screen.getByTestId('download-progress-segments');
+    const metadataRow = progressCol.firstElementChild;
+    expect(metadataRow).toHaveClass('gap-2');
+    const percentEl = screen.getByText('100%');
+    expect(percentEl).toHaveClass('whitespace-nowrap', 'shrink-0');
+    const sizeEl = screen.getByText(/953\.7 KB of 953\.7 KB/);
+    expect(sizeEl).toHaveClass('whitespace-nowrap', 'truncate', 'min-w-0');
+  });
 });
