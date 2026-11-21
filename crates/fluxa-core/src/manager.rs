@@ -1482,13 +1482,29 @@ impl CoreManager {
                     }
                 }
 
-                let _ = execute_post_download_action(
+                match execute_post_download_action(
                     &item.post_action,
                     &final_path,
                     &item.url,
                     &item.category_id,
                 )
-                .await;
+                .await
+                {
+                    Ok(new_path) => {
+                        if let Some(new_name) = new_path.file_name().and_then(|s| s.to_str()) {
+                            item.file_name = new_name.to_string();
+                        }
+                        if let Some(new_dir) = new_path.parent().and_then(|p| p.to_str()) {
+                            item.dir = new_dir.to_string();
+                        }
+                    }
+                    Err(e) => {
+                        crate::log_error!(
+                            "Post-download action failed for id={}: {e}",
+                            item.id
+                        );
+                    }
+                }
 
                 item.downloaded = total_bytes;
                 item.size = Some(total_bytes);
@@ -2596,6 +2612,32 @@ impl CoreManager {
             }
             CoreCommand::UpdateYtDlpBinary => {
                 Ok(serde_json::json!({ "status": "up_to_date" }))
+            }
+            CoreCommand::OpenFolder { path } => {
+                let p = std::path::PathBuf::from(&path);
+                match crate::post_actions::open_folder(&p).await {
+                    Ok(()) => {
+                        crate::log_info!("OpenFolder succeeded for path: {}", path);
+                        Ok(serde_json::json!({ "ok": true }))
+                    }
+                    Err(e) => {
+                        crate::log_error!("OpenFolder failed for path '{}': {e}", path);
+                        Err(e)
+                    }
+                }
+            }
+            CoreCommand::OpenFile { path } => {
+                let p = std::path::PathBuf::from(&path);
+                match crate::post_actions::open_file(&p).await {
+                    Ok(()) => {
+                        crate::log_info!("OpenFile succeeded for path: {}", path);
+                        Ok(serde_json::json!({ "ok": true }))
+                    }
+                    Err(e) => {
+                        crate::log_error!("OpenFile failed for path '{}': {e}", path);
+                        Err(e)
+                    }
+                }
             }
             CoreCommand::LogClientError { message, stack } => {
                 if let Some(ref st) = stack {

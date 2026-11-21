@@ -175,7 +175,12 @@ export const DetailDrawer: React.FC = () => {
   };
 
   const handleRevealFolder = async () => {
-    await coreClient.revealInFolder(item.dir);
+    const fullPath = item.dir
+      ? item.dir.endsWith('\\') || item.dir.endsWith('/')
+        ? `${item.dir}${item.file_name}`
+        : `${item.dir}\\${item.file_name}`
+      : item.file_name;
+    await coreClient.revealInFolder(fullPath);
   };
 
   const handleComputeChecksum = async () => {

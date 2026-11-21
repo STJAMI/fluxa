@@ -24,11 +24,14 @@ export type FilterKind =
 
 export interface ToastItem {
   id: string;
-  downloadId: DownloadId;
-  fileName: string;
-  dir: string;
-  size: number;
-  isImage: boolean;
+  type?: 'complete' | 'error';
+  title?: string;
+  message?: string;
+  downloadId?: DownloadId;
+  fileName?: string;
+  dir?: string;
+  size?: number;
+  isImage?: boolean;
   createdAt: number;
 }
 
@@ -153,6 +156,7 @@ interface FluxaState {
   setTheme: (theme: ThemeMode) => void;
   setCompactDensity: (compact: boolean) => void;
   dismissToast: (id: string) => void;
+  showErrorToast: (message: string, title?: string) => void;
   handleCoreEvent: (event: CoreEvent) => void;
 
   // Schedule Operations
@@ -658,6 +662,17 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
   dismissToast: (id: string) =>
     set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) })),
+
+  showErrorToast: (message: string, title?: string) => {
+    const newToast: ToastItem = {
+      id: `toast-err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: 'error',
+      title: title || 'File Not Found',
+      message,
+      createdAt: Date.now(),
+    };
+    set((state) => ({ toasts: [newToast, ...state.toasts.slice(0, 4)] }));
+  },
 
   pauseDownload: async (id: DownloadId) => {
     await coreClient.dispatch('pause_download', { id });

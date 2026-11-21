@@ -100,19 +100,29 @@ export class TauriCoreClient implements CoreClient {
 
   async revealInFolder(path: string): Promise<void> {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('reveal_path', { path });
-    } catch {
-      console.log(`[Tauri] revealInFolder: ${path}`);
+      await this.dispatch('open_folder', { path });
+    } catch (err) {
+      console.error('[Tauri] revealInFolder failed:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        const { useFluxaStore } = await import('../store/useFluxaStore');
+        useFluxaStore.getState().showErrorToast(msg, 'Open Folder Failed');
+      } catch {}
+      throw err;
     }
   }
 
   async openFile(path: string): Promise<void> {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('open_path', { path });
-    } catch {
-      console.log(`[Tauri] openFile: ${path}`);
+      await this.dispatch('open_file', { path });
+    } catch (err) {
+      console.error('[Tauri] openFile failed:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        const { useFluxaStore } = await import('../store/useFluxaStore');
+        useFluxaStore.getState().showErrorToast(msg, 'Open File Failed');
+      } catch {}
+      throw err;
     }
   }
 
@@ -982,6 +992,18 @@ export class MockCoreClient implements CoreClient {
         } as CoreCommandMap[K]['result'];
       }
 
+      case 'open_folder': {
+        const { path } = payload as { path: string };
+        console.log(`[MockCoreClient] open_folder: ${path}`);
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'open_file': {
+        const { path } = payload as { path: string };
+        console.log(`[MockCoreClient] open_file: ${path}`);
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
       case 'log_client_error': {
         const { message, stack } = (payload || {}) as { message: string; stack?: string };
         console.error('[MockCoreClient: UI Client Error]', message, stack);
@@ -1053,10 +1075,12 @@ export class MockCoreClient implements CoreClient {
 
   async revealInFolder(path: string): Promise<void> {
     console.log(`[MockCoreClient] revealInFolder: ${path}`);
+    await this.dispatch('open_folder', { path });
   }
 
   async openFile(path: string): Promise<void> {
     console.log(`[MockCoreClient] openFile: ${path}`);
+    await this.dispatch('open_file', { path });
   }
 
   async pickDirectory(): Promise<string | null> {

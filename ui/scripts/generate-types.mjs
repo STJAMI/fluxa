@@ -441,6 +441,9 @@ export type CoreCommandMap = {
   search_downloads: { payload: { query: string }; result: DownloadItem[] };
   check_weekly_release: { payload?: never; result: { update_available: boolean; latest_version?: string; release_url?: string } };
   update_yt_dlp_binary: { payload?: never; result: { status: string } };
+  open_folder: { payload: { path: string }; result: { ok: boolean } };
+  open_file: { payload: { path: string }; result: { ok: boolean } };
+  log_client_error: { payload: { message: string; stack?: string }; result: { ok: boolean } };
 };
 
 // Wire representation of CoreCommand sent over Tauri IPC

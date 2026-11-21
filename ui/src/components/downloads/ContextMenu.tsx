@@ -157,7 +157,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   };
 
   const handleOpenFolder = async () => {
-    await coreClient.revealInFolder(item.dir);
+    const fullPath = item.dir
+      ? item.dir.endsWith('\\') || item.dir.endsWith('/')
+        ? `${item.dir}${item.file_name}`
+        : `${item.dir}\\${item.file_name}`
+      : item.file_name;
+    await coreClient.revealInFolder(fullPath);
     onClose();
   };
 

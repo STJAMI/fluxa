@@ -4,12 +4,155 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use chrono::Local;
 use fluxa_common::{FluxaError, FluxaResult, PostDownloadAction};
 use fluxa_media::resolve_sidecar_binary;
 use tokio::process::Command;
 use url::Url;
+
+/// Recorded launch invocation target for dry-run or unit test assertions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsLaunchTarget {
+    OpenFile(PathBuf),
+    OpenFolder { path: PathBuf, select: bool },
+}
+
+static TEST_LAUNCH_RECORDER: Mutex<Option<Vec<OsLaunchTarget>>> = Mutex::new(None);
+static TEST_LAUNCHER_ENABLED: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// Enables or disables the test / dry-run launcher mode so tests never pop real OS windows.
+pub fn set_test_launcher_enabled(enabled: bool) {
+    TEST_LAUNCHER_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+/// Returns whether test launcher mode is active.
+pub fn is_test_launcher_enabled() -> bool {
+    TEST_LAUNCHER_ENABLED.load(Ordering::SeqCst) || std::env::var("CARGO").is_ok()
+}
+
+/// Starts recording OS launch invocations in memory for assertion.
+pub fn enable_test_launcher_recording() {
+    set_test_launcher_enabled(true);
+    let mut guard = TEST_LAUNCH_RECORDER.lock().unwrap();
+    *guard = Some(Vec::new());
+}
+
+/// Stops recording OS launch invocations and resets state.
+pub fn disable_test_launcher_recording() {
+    let mut guard = TEST_LAUNCH_RECORDER.lock().unwrap();
+    *guard = None;
+}
+
+/// Returns any OS launch targets recorded while recording was active.
+pub fn get_recorded_launches() -> Option<Vec<OsLaunchTarget>> {
+    let guard = TEST_LAUNCH_RECORDER.lock().unwrap();
+    guard.clone()
+}
+
+/// Opens a file with the default system application.
+pub async fn open_file(path: &Path) -> FluxaResult<()> {
+    if !path.exists() {
+        return Err(FluxaError::Io(format!("File does not exist: {}", path.display())));
+    }
+
+    if is_test_launcher_enabled() {
+        if let Ok(mut recorder) = TEST_LAUNCH_RECORDER.lock() {
+            if let Some(launches) = recorder.as_mut() {
+                launches.push(OsLaunchTarget::OpenFile(path.to_path_buf()));
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &path.to_string_lossy()]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| FluxaError::Io(format!("Failed to open file: {e}")))?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let cmd = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        Command::new(cmd)
+            .arg(path)
+            .spawn()
+            .map_err(|e| FluxaError::Io(format!("Failed to open file: {e}")))?;
+        Ok(())
+    }
+}
+
+/// Opens Windows Explorer (or system file manager) highlighting the target file
+/// or displaying the destination directory.
+pub async fn open_folder(path: &Path) -> FluxaResult<()> {
+    let (target_path, select) = if path.exists() {
+        if path.is_file() {
+            (path.to_path_buf(), true)
+        } else {
+            (path.to_path_buf(), false)
+        }
+    } else if let Some(parent) = path.parent() {
+        if parent.exists() && parent.is_dir() {
+            (parent.to_path_buf(), false)
+        } else {
+            return Err(FluxaError::Io(format!(
+                "Target file or folder does not exist: {}",
+                path.display()
+            )));
+        }
+    } else {
+        return Err(FluxaError::Io(format!(
+            "Target file or folder does not exist: {}",
+            path.display()
+        )));
+    };
+
+    if is_test_launcher_enabled() {
+        if let Ok(mut recorder) = TEST_LAUNCH_RECORDER.lock() {
+            if let Some(launches) = recorder.as_mut() {
+                launches.push(OsLaunchTarget::OpenFolder {
+                    path: target_path,
+                    select,
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer");
+        if select {
+            cmd.arg(format!("/select,{}", target_path.to_string_lossy()));
+        } else {
+            cmd.arg(target_path.as_os_str());
+        }
+        cmd.spawn()
+            .map_err(|e| FluxaError::Io(format!("Failed to open folder: {e}")))?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let cmd = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let mut cmd = Command::new(cmd);
+        if select && cfg!(target_os = "macos") {
+            cmd.arg("-R");
+        }
+        cmd.arg(&target_path);
+        cmd.spawn()
+            .map_err(|e| FluxaError::Io(format!("Failed to open folder: {e}")))?;
+        Ok(())
+    }
+}
 
 /// Runs Windows Defender (`MpCmdRun.exe -Scan -ScanType 3 -File <path>`) or a user-configured
 /// antivirus command on the completed file.
@@ -107,21 +250,11 @@ pub async fn execute_post_download_action(
     match action {
         PostDownloadAction::None => Ok(file_path.to_path_buf()),
         PostDownloadAction::OpenFile => {
-            #[cfg(windows)]
-            {
-                let _ = Command::new("explorer")
-                    .arg(file_path.as_os_str())
-                    .spawn();
-            }
+            open_file(file_path).await?;
             Ok(file_path.to_path_buf())
         }
         PostDownloadAction::OpenFolder => {
-            #[cfg(windows)]
-            {
-                let _ = Command::new("explorer")
-                    .arg(format!("/select,{}", file_path.to_string_lossy()))
-                    .spawn();
-            }
+            open_folder(file_path).await?;
             Ok(file_path.to_path_buf())
         }
         PostDownloadAction::ExtractArchive => {

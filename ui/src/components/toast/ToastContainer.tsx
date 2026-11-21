@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, FolderOpen, FileText, X } from 'lucide-react';
+import { CheckCircle2, AlertCircle, FolderOpen, FileText, X } from 'lucide-react';
 import { useFluxaStore, ToastItem } from '../../store/useFluxaStore';
 import { formatBytes } from '../../lib/formatters';
 import { coreClient } from '../../lib/coreClient';
@@ -57,9 +57,47 @@ const ToastCard: React.FC<{ toast: ToastItem; onDismiss: () => void }> = ({
   };
 
   const handleOpenFolder = async () => {
-    await coreClient.revealInFolder(toast.dir);
+    const fullPath = toast.dir
+      ? toast.dir.endsWith('\\') || toast.dir.endsWith('/')
+        ? `${toast.dir}${toast.fileName}`
+        : `${toast.dir}\\${toast.fileName}`
+      : toast.fileName || '';
+    await coreClient.revealInFolder(fullPath);
     onDismiss();
   };
+
+  if (toast.type === 'error') {
+    return (
+      <div
+        data-testid="toast-card-error"
+        onMouseEnter={pauseTimer}
+        onMouseLeave={startTimer}
+        className="pointer-events-auto glass-panel shadow-glass border border-status-error/40 bg-surface/90 rounded-card p-3 flex flex-col gap-2 select-none animate-in fade-in slide-in-from-right-4 duration-200"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <div className="p-1 rounded-full bg-status-error/15 text-status-error shrink-0 mt-0.5">
+              <AlertCircle className="w-4 h-4" />
+            </div>
+            <div className="flex flex-col leading-tight">
+              <span className="text-[11px] font-semibold text-status-error uppercase tracking-wider">
+                {toast.title || 'Error'}
+              </span>
+              <span className="text-xs text-content-primary mt-0.5 break-all">
+                {toast.message}
+              </span>
+            </div>
+          </div>
+          <button
+            onClick={onDismiss}
+            className="text-content-muted hover:text-content-primary p-0.5 rounded-control transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

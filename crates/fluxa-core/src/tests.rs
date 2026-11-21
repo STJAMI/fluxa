@@ -2457,6 +2457,120 @@ async fn test_update_download_meta_updates_post_action() {
     );
 }
 
+#[tokio::test]
+async fn test_open_folder_open_file_and_rename_by_template_post_action() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    crate::post_actions::enable_test_launcher_recording();
+
+    // 1. Missing file/folder errors
+    let ghost_path = tmp.path().join("non_existent_dir").join("ghost_file.bin");
+    let res_folder = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: ghost_path.to_str().unwrap().into(),
+        })
+        .await;
+    assert!(
+        res_folder.is_err(),
+        "OpenFolder on non-existent path must return error"
+    );
+
+    let res_file = mgr
+        .handle_command(CoreCommand::OpenFile {
+            path: ghost_path.to_str().unwrap().into(),
+        })
+        .await;
+    assert!(
+        res_file.is_err(),
+        "OpenFile on non-existent file must return error"
+    );
+
+    // 2. Existing file & folder launches invoke OS launcher with expected path
+    let test_file = tmp.path().join("existing.bin");
+    std::fs::write(&test_file, b"data").unwrap();
+
+    let res_open_file = mgr
+        .handle_command(CoreCommand::OpenFile {
+            path: test_file.to_str().unwrap().into(),
+        })
+        .await;
+    assert!(res_open_file.is_ok(), "OpenFile on existing file must succeed");
+
+    let res_open_folder = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: test_file.to_str().unwrap().into(),
+        })
+        .await;
+    assert!(res_open_folder.is_ok(), "OpenFolder on existing file must succeed");
+
+    let res_open_dir = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: tmp.path().to_str().unwrap().into(),
+        })
+        .await;
+    assert!(res_open_dir.is_ok(), "OpenFolder on directory must succeed");
+
+    let launches = crate::post_actions::get_recorded_launches().expect("launches recorded");
+    assert_eq!(launches.len(), 3);
+    assert_eq!(launches[0], crate::post_actions::OsLaunchTarget::OpenFile(test_file.clone()));
+    assert_eq!(launches[1], crate::post_actions::OsLaunchTarget::OpenFolder { path: test_file.clone(), select: true });
+    assert_eq!(launches[2], crate::post_actions::OsLaunchTarget::OpenFolder { path: tmp.path().to_path_buf(), select: false });
+
+    // 3. Download with RenameByTemplate must update file on disk AND DB item.file_name
+    let total_size = 64 * 1024u64;
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "original_name.bin", &tmp);
+    req.post_action = PostDownloadAction::RenameByTemplate("[{domain}] {name}_{date}.{ext}".into());
+
+    let item = mgr.add_download(req).await.expect("add download");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut finished = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+            if d.status == DownloadStatus::Completed {
+                finished = true;
+                break;
+            }
+            if d.status == DownloadStatus::Failed {
+                panic!("download failed: {:?}", d.error);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(finished, "download must complete");
+
+    // Old original_name.bin should no longer exist
+    let orig_file = tmp.path().join("original_name.bin");
+    assert!(!orig_file.exists(), "original file must be renamed on disk");
+
+    // DB must reflect the new file_name
+    let updated = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .unwrap();
+    assert_ne!(
+        updated.file_name, "original_name.bin",
+        "item.file_name in DB must be updated to the renamed template filename"
+    );
+    assert!(
+        updated.file_name.contains("original_name"),
+        "renamed filename must contain stem"
+    );
+    let disk_file = tmp.path().join(&updated.file_name);
+    assert!(
+        disk_file.exists(),
+        "renamed file '{}' must exist on disk",
+        disk_file.display()
+    );
+}
+
+
 
 
 

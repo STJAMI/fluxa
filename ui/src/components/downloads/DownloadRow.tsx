@@ -136,7 +136,12 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
     const handleOpenFolder = async (e: React.MouseEvent) => {
       e.stopPropagation();
-      await coreClient.revealInFolder(item.dir);
+      const fullPath = item.dir
+        ? item.dir.endsWith('\\') || item.dir.endsWith('/')
+          ? `${item.dir}${item.file_name}`
+          : `${item.dir}\\${item.file_name}`
+        : item.file_name;
+      await coreClient.revealInFolder(fullPath);
     };
 
     const handleDragStart = (e: React.DragEvent) => {

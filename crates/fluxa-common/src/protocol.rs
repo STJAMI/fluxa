@@ -177,6 +177,12 @@ pub enum CoreCommand {
     },
     CheckWeeklyRelease,
     UpdateYtDlpBinary,
+    OpenFolder {
+        path: String,
+    },
+    OpenFile {
+        path: String,
+    },
     LogClientError {
         message: String,
         stack: Option<String>,
