@@ -52,6 +52,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const reorderQueue = useFluxaStore((s) => s.reorderQueue);
   const downloads = useFluxaStore((s) => s.downloads);
   const downloadIds = useFluxaStore((s) => s.downloadIds);
+  const selectedIds = useFluxaStore((s) => s.selectedIds);
+
+  const targetIds =
+    selectedIds.includes(item.id) && selectedIds.length > 1
+      ? selectedIds
+      : [item.id];
+  const targetCount = targetIds.length;
 
   const isQueueView = activeFilter.type === 'queue';
   const queueId = isQueueView ? activeFilter.queueId : item.queue_id;
@@ -163,35 +170,35 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       {item.status === 'downloading' || item.status === 'retrying' ? (
         <button
           onClick={() => {
-            onPause(item.id);
+            targetIds.forEach((id) => onPause(id));
             onClose();
           }}
           className="w-full flex items-center gap-2.5 px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-status-warning transition-colors text-left"
         >
           <Pause className="w-3.5 h-3.5" />
-          <span>Pause Download</span>
+          <span>{targetCount > 1 ? `Pause ${targetCount} items` : 'Pause Download'}</span>
         </button>
       ) : item.status === 'paused' || item.status === 'queued' ? (
         <button
           onClick={() => {
-            onResume(item.id);
+            targetIds.forEach((id) => onResume(id));
             onClose();
           }}
           className="w-full flex items-center gap-2.5 px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-status-success transition-colors text-left"
         >
           <Play className="w-3.5 h-3.5" />
-          <span>Resume Download</span>
+          <span>{targetCount > 1 ? `Resume ${targetCount} items` : 'Resume Download'}</span>
         </button>
       ) : (
         <button
           onClick={() => {
-            onRetry(item.id);
+            targetIds.forEach((id) => onRetry(id));
             onClose();
           }}
           className="w-full flex items-center gap-2.5 px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-accent-primary transition-colors text-left"
         >
           <RotateCcw className="w-3.5 h-3.5" />
-          <span>Redownload / Retry</span>
+          <span>{targetCount > 1 ? `Retry ${targetCount} items` : 'Redownload / Retry'}</span>
         </button>
       )}
 
@@ -219,7 +226,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       {/* Queue Move & Reordering */}
       <div className="h-px bg-border my-1" />
 
-      {isQueueView && queueItems.length > 1 && (
+      {isQueueView && targetCount === 1 && queueItems.length > 1 && (
         <>
           <button
             disabled={curIndex <= 0}
@@ -280,31 +287,34 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         >
           <div className="flex items-center gap-2.5">
             <ListOrdered className="w-3.5 h-3.5" />
-            <span>Move to Queue</span>
+            <span>{targetCount > 1 ? `Move ${targetCount} items to Queue` : 'Move to Queue'}</span>
           </div>
           <span className="text-content-muted text-[10px]">▶</span>
         </button>
 
         {showQueueSubmenu && (
           <div className="absolute left-full top-0 ml-1 w-48 glass-panel shadow-glass rounded-control py-1 border border-border z-50">
-            {queues.map((q) => (
-              <button
-                key={q.id}
-                disabled={item.queue_id === q.id}
-                onClick={async () => {
-                  await moveDownloadToQueue(item.id, q.id);
-                  onClose();
-                }}
-                className={`w-full flex items-center justify-between px-3 py-1.5 text-left text-xs transition-colors ${
-                  item.queue_id === q.id
-                    ? 'text-accent-primary font-semibold bg-accent-primary/10'
-                    : 'text-content-primary hover:bg-surface-hover hover:text-accent-primary'
-                }`}
-              >
-                <span className="truncate">{q.name}</span>
-                {item.queue_id === q.id && <Check className="w-3 h-3 shrink-0" />}
-              </button>
-            ))}
+            {queues.map((q) => {
+              const allInQ = targetIds.every((id) => downloads[id]?.queue_id === q.id);
+              return (
+                <button
+                  key={q.id}
+                  disabled={allInQ}
+                  onClick={async () => {
+                    await Promise.all(targetIds.map((id) => moveDownloadToQueue(id, q.id)));
+                    onClose();
+                  }}
+                  className={`w-full flex items-center justify-between px-3 py-1.5 text-left text-xs transition-colors ${
+                    allInQ
+                      ? 'text-accent-primary font-semibold bg-accent-primary/10'
+                      : 'text-content-primary hover:bg-surface-hover hover:text-accent-primary'
+                  }`}
+                >
+                  <span className="truncate">{q.name}</span>
+                  {allInQ && <Check className="w-3 h-3 shrink-0" />}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -313,24 +323,24 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
       <button
         onClick={() => {
-          onDelete(item.id, false);
+          targetIds.forEach((id) => onDelete(id, false));
           onClose();
         }}
         className="w-full flex items-center gap-2.5 px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-status-error transition-colors text-left"
       >
         <Trash2 className="w-3.5 h-3.5" />
-        <span>Delete from List</span>
+        <span>{targetCount > 1 ? `Delete ${targetCount} items from List` : 'Delete from List'}</span>
       </button>
 
       <button
         onClick={() => {
-          onDelete(item.id, true);
+          targetIds.forEach((id) => onDelete(id, true));
           onClose();
         }}
         className="w-full flex items-center gap-2.5 px-3 py-1.5 text-status-error hover:bg-status-error/15 transition-colors text-left"
       >
         <Trash2 className="w-3.5 h-3.5" />
-        <span>Delete File from Disk</span>
+        <span>{targetCount > 1 ? `Delete ${targetCount} files from Disk` : 'Delete File from Disk'}</span>
       </button>
     </div>
   );

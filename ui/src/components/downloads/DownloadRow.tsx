@@ -114,6 +114,10 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     const handleContextMenu = (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      const currentSelected = useFluxaStore.getState().selectedIds;
+      if (!currentSelected.includes(item.id)) {
+        useFluxaStore.getState().selectDownload(item.id, false, false);
+      }
       setContextMenuPos({ x: e.clientX, y: e.clientY });
     };
 
