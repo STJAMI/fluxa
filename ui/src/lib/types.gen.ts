@@ -378,7 +378,7 @@ export type CoreCommandMap = {
   set_download_speed_limit: { payload: { id: DownloadId; limit_bps: number | null }; result: { ok: boolean } };
   set_download_connections: { payload: { id: DownloadId; max_connections: number }; result: { ok: boolean } };
   update_download_meta: {
-    payload: { id: DownloadId; tags: string[]; rating: number; notes: string };
+    payload: { id: DownloadId; tags: string[]; rating: number; notes: string; post_action?: PostDownloadAction };
     result: { ok: boolean };
   };
   upsert_category: { payload: Category; result: Category[] };

@@ -14,6 +14,7 @@ import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
 import { ProbeResult, AddDownloadRequest, StartMode, ChecksumAlgo, PostDownloadAction } from '../../lib/types.gen';
 import { formatBytes } from '../../lib/formatters';
+import { RENAME_TEMPLATE_TOKENS, expandRenameTemplate } from '../../lib/renameTemplate';
 
 export const AddDownloadDialog: React.FC = () => {
   const addDialogOpen = useFluxaStore((s) => s.addDialogOpen);
@@ -34,7 +35,8 @@ export const AddDownloadDialog: React.FC = () => {
   const [startMode, setStartMode] = useState<StartMode>('start_now');
   const [checksumAlgo, setChecksumAlgo] = useState<ChecksumAlgo>('sha256');
   const [expectedChecksum, setExpectedChecksum] = useState('');
-  const [postActionType, setPostActionType] = useState<'none' | 'open_file' | 'open_folder' | 'extract_archive'>('none');
+  const [postActionType, setPostActionType] = useState<'none' | 'open_file' | 'open_folder' | 'rename_by_template'>('none');
+  const [renameTemplate, setRenameTemplate] = useState('{name}_{date}.{ext}');
 
   // Probing state
   const [probing, setProbing] = useState(false);
@@ -141,8 +143,8 @@ export const AddDownloadDialog: React.FC = () => {
           ? { type: 'open_file' }
           : postActionType === 'open_folder'
           ? { type: 'open_folder' }
-          : postActionType === 'extract_archive'
-          ? { type: 'extract_archive' }
+          : postActionType === 'rename_by_template'
+          ? { type: 'rename_by_template', value: renameTemplate.trim() || '{name}.{ext}' }
           : { type: 'none' };
 
       const req: AddDownloadRequest = {
@@ -472,10 +474,12 @@ export const AddDownloadDialog: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-content-secondary mb-1">
+                <label htmlFor="add-post-action-select" className="block text-xs font-medium text-content-secondary mb-1">
                   On Completion
                 </label>
                 <select
+                  id="add-post-action-select"
+                  data-testid="add-post-action-select"
                   value={postActionType}
                   onChange={(e) => setPostActionType(e.target.value as typeof postActionType)}
                   className="w-full glass-input text-xs bg-surface text-content-primary"
@@ -483,10 +487,52 @@ export const AddDownloadDialog: React.FC = () => {
                   <option value="none" className="bg-base text-content-primary">Notify only</option>
                   <option value="open_file" className="bg-base text-content-primary">Open downloaded file</option>
                   <option value="open_folder" className="bg-base text-content-primary">Open destination folder</option>
-                  <option value="extract_archive" className="bg-base text-content-primary">Auto-extract archive</option>
+                  <option value="rename_by_template" className="bg-base text-content-primary">Rename with template</option>
                 </select>
               </div>
             </div>
+
+            {/* Template options with live preview */}
+            {postActionType === 'rename_by_template' && (
+              <div data-testid="rename-template-container" className="p-2.5 rounded-control bg-surface border border-border space-y-2">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="rename-template-input" className="text-[11px] font-semibold text-content-primary">
+                    Rename Template
+                  </label>
+                  <span className="text-[10px] text-content-muted">Click token to append</span>
+                </div>
+                <input
+                  id="rename-template-input"
+                  data-testid="rename-template-input"
+                  type="text"
+                  value={renameTemplate}
+                  onChange={(e) => setRenameTemplate(e.target.value)}
+                  placeholder="{name}_{date}.{ext}"
+                  className="w-full glass-input text-xs font-mono"
+                />
+                {/* Token Chips */}
+                <div className="flex flex-wrap gap-1">
+                  {RENAME_TEMPLATE_TOKENS.map((t) => (
+                    <button
+                      key={t.token}
+                      type="button"
+                      title={t.description}
+                      onClick={() => setRenameTemplate((prev) => prev + t.token)}
+                      className="px-1.5 py-0.5 rounded bg-surface-hover hover:bg-accent-primary/20 hover:text-accent-primary border border-border text-[10px] font-mono text-content-secondary transition-colors"
+                    >
+                      {t.token}
+                    </button>
+                  ))}
+                </div>
+                {/* Live Preview */}
+                <div className="p-2 rounded bg-surface-active/50 border border-border/80 flex items-center justify-between text-[11px]">
+                  <span className="text-content-muted">Live Preview:</span>
+                  <span data-testid="rename-template-preview" className="font-mono font-medium text-accent-primary truncate max-w-[280px]">
+                    {expandRenameTemplate(renameTemplate, fileName || 'download.bin', url || 'https://example.com/download.bin', categoryId)}
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* Submit & Cancel Buttons */}
             <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-border mt-1">

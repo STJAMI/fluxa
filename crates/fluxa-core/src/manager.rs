@@ -1571,12 +1571,16 @@ impl CoreManager {
                 tags,
                 rating,
                 notes,
+                post_action,
             } => {
                 if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
                 {
                     item.tags = tags;
                     item.rating = rating.min(5);
                     item.notes = notes;
+                    if let Some(pa) = post_action {
+                        item.post_action = pa;
+                    }
                     self.db.upsert_download(&item, None)?;
                     self.emit_upserted(item);
                 }

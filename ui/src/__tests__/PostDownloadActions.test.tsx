@@ -1,0 +1,184 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { expandRenameTemplate } from '../lib/renameTemplate';
+import { AddDownloadDialog } from '../components/dialogs/AddDownloadDialog';
+import { DetailDrawer } from '../components/drawer/DetailDrawer';
+import { useFluxaStore } from '../store/useFluxaStore';
+import { coreClient } from '../lib/coreClient';
+import { DownloadItem } from '../lib/types.gen';
+
+describe('expandRenameTemplate', () => {
+  it('correctly expands all tokens and sanitizes filename', () => {
+    const template = '{category}/{domain}_{name}_{date}.{ext}';
+    const result = expandRenameTemplate(
+      template,
+      'ubuntu-server-24.04.iso',
+      'https://releases.ubuntu.com/24.04/ubuntu-server-24.04.iso',
+      'linux-isos',
+      '2026-11-21'
+    );
+
+    // Slashes are replaced with _ during Windows filename sanitization
+    expect(result).toBe('linux-isos_releases.ubuntu.com_ubuntu-server-24.04_2026-11-21.iso');
+  });
+
+  it('handles files without extension', () => {
+    const template = '{name}_backup_{date}';
+    const result = expandRenameTemplate(
+      template,
+      'Dockerfile',
+      'https://github.com/org/repo/raw/main/Dockerfile',
+      'dev',
+      '2026-11-21'
+    );
+    expect(result).toBe('Dockerfile_backup_2026-11-21');
+  });
+
+  it('sanitizes illegal Windows characters and trailing spaces/dots', () => {
+    const template = 'test <bad>:name? *star|bar. ';
+    const result = expandRenameTemplate(template, 'sample.txt', 'https://example.com/test');
+    expect(result).not.toMatch(/[<>:"/\\|?*]/);
+    expect(result.endsWith('.')).toBe(false);
+    expect(result.endsWith(' ')).toBe(false);
+  });
+});
+
+describe('AddDownloadDialog Post-Actions', () => {
+  beforeEach(() => {
+    useFluxaStore.setState({
+      addDialogOpen: true,
+      settings: {
+        ...useFluxaStore.getState().settings,
+        default_download_dir: 'C:\\Downloads',
+        default_connections: 8,
+      },
+    });
+  });
+
+  it('shows template options and live preview when rename_by_template is selected', () => {
+    render(<AddDownloadDialog />);
+
+    const select = screen.getByTestId('add-post-action-select');
+    fireEvent.change(select, { target: { value: 'rename_by_template' } });
+
+    expect(screen.getByTestId('rename-template-container')).toBeInTheDocument();
+    expect(screen.getByTestId('rename-template-input')).toBeInTheDocument();
+    expect(screen.getByTestId('rename-template-preview')).toBeInTheDocument();
+
+    // Click a token chip ({domain})
+    const domainTokenBtn = screen.getByTitle('Source website host / domain name');
+    fireEvent.click(domainTokenBtn);
+
+    const input = screen.getByTestId('rename-template-input') as HTMLInputElement;
+    expect(input.value).toContain('{domain}');
+  });
+
+  it('submits add_download request with rename_by_template post-action', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch');
+    render(<AddDownloadDialog />);
+
+    // Fill in URL
+    const urlInput = screen.getByPlaceholderText(/https:\/\/example\.com/i);
+    fireEvent.change(urlInput, { target: { value: 'https://example.com/archive.tar.gz' } });
+
+    // Select rename template
+    const select = screen.getByTestId('add-post-action-select');
+    fireEvent.change(select, { target: { value: 'rename_by_template' } });
+
+    const templateInput = screen.getByTestId('rename-template-input');
+    fireEvent.change(templateInput, { target: { value: '{domain}_{name}.{ext}' } });
+
+    // Submit form
+    const submitBtn = screen.getByRole('button', { name: /Download Now/i });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        'add_download',
+        expect.objectContaining({
+          post_action: {
+            type: 'rename_by_template',
+            value: '{domain}_{name}.{ext}',
+          },
+        })
+      );
+    });
+
+    dispatchSpy.mockRestore();
+  });
+});
+
+describe('DetailDrawer Post-Actions', () => {
+  const dummyItem: DownloadItem = {
+    id: 'test-item-1',
+    url: 'https://releases.ubuntu.com/noble/ubuntu-24.04.iso',
+    file_name: 'ubuntu-24.04.iso',
+    dir: 'C:\\Downloads',
+    category_id: 'iso',
+    queue_id: 'main',
+    status: 'downloading',
+    kind: 'https',
+    mode: 'segmented',
+    size: 5_000_000_000,
+    downloaded: 1_000_000_000,
+    speed_bps: 10_000_000,
+    eta_secs: 400,
+    max_connections: 8,
+    speed_limit_bps: null,
+    created_at: Date.now(),
+    completed_at: null,
+    error: null,
+    segments: [],
+    mirrors: [],
+    headers: {},
+    post_action: { type: 'none' },
+    tags: [],
+    rating: 0,
+    notes: '',
+  };
+
+  beforeEach(() => {
+    useFluxaStore.setState({
+      activeDrawerId: 'test-item-1',
+      downloads: { 'test-item-1': dummyItem },
+      downloadIds: ['test-item-1'],
+    });
+  });
+
+  it('renders post-action selector and allows updating to rename_by_template', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch');
+    render(<DetailDrawer />);
+
+    const select = screen.getByTestId('drawer-post-action-select');
+    expect(select).toBeInTheDocument();
+    expect(select).toHaveValue('none');
+
+    // Change to rename_by_template
+    fireEvent.change(select, { target: { value: 'rename_by_template' } });
+
+    expect(screen.getByTestId('drawer-rename-template-container')).toBeInTheDocument();
+    expect(screen.getByTestId('drawer-rename-template-preview')).toBeInTheDocument();
+
+    // Verify template preview is displayed
+    const preview = screen.getByTestId('drawer-rename-template-preview');
+    expect(preview.textContent).toContain('ubuntu-24.04');
+
+    // Click Apply template button
+    const applyBtn = screen.getByTestId('drawer-save-template-btn');
+    fireEvent.click(applyBtn);
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        'update_download_meta',
+        expect.objectContaining({
+          id: 'test-item-1',
+          post_action: expect.objectContaining({
+            type: 'rename_by_template',
+          }),
+        })
+      );
+    });
+
+    dispatchSpy.mockRestore();
+  });
+});

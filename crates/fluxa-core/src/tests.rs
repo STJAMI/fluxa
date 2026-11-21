@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use fluxa_common::{
     AddDownloadRequest, ChecksumAlgo, ConflictPolicy, CoreCommand, CoreEvent, DownloadItem,
-    DownloadStatus, FinishScheduleAction, ProgressDiff, ProxyConfig, QueueConfig, ScheduleConfig,
+    DownloadStatus, FinishScheduleAction, PostDownloadAction, ProgressDiff, ProxyConfig, QueueConfig, ScheduleConfig,
     SegmentRecord, StartMode,
 };
 use fluxa_engine::compute_file_checksum;
@@ -2422,6 +2422,38 @@ async fn test_finish_action_countdown_runs_and_cancels() {
         dry_run.executed.lock().as_slice(),
         &[FinishScheduleAction::Sleep],
         "Countdown without cancel must execute the finish action"
+    );
+}
+
+#[tokio::test]
+async fn test_update_download_meta_updates_post_action() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let req = sample_request("https://example.com/file.zip", "file.zip", &tmp);
+    let item = mgr.add_download(req).await.unwrap();
+
+    let cmd = CoreCommand::UpdateDownloadMeta {
+        id: item.id.clone(),
+        tags: vec!["test".into()],
+        rating: 4,
+        notes: "test note".into(),
+        post_action: Some(PostDownloadAction::RenameByTemplate("{name}_{date}.{ext}".into())),
+    };
+    let res = mgr.handle_command(cmd).await;
+    assert!(res.is_ok(), "UpdateDownloadMeta must succeed");
+
+    let updated = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .unwrap();
+    assert_eq!(
+        updated.post_action,
+        PostDownloadAction::RenameByTemplate("{name}_{date}.{ext}".into()),
+        "post_action must be updated in DB"
     );
 }
 

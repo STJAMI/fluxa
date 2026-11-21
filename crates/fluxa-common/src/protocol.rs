@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::{
     AddDownloadRequest, AppSettings, Category, ChecksumAlgo, ConflictPolicy, DailyStats,
     DownloadId, DownloadItem, DownloadStatus, FinishScheduleAction, GrabbedFileCandidate,
-    LinkCheckItem, QueueConfig, ScheduleConfig, SegmentView, SiteGrabberRequest,
+    LinkCheckItem, PostDownloadAction, QueueConfig, ScheduleConfig, SegmentView, SiteGrabberRequest,
     SiteRule, SniffedMediaItem,
 };
 
@@ -112,6 +112,8 @@ pub enum CoreCommand {
         tags: Vec<String>,
         rating: u8,
         notes: String,
+        #[serde(default)]
+        post_action: Option<PostDownloadAction>,
     },
     UpsertCategory(Category),
     DeleteCategory {
