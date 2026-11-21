@@ -1,0 +1,245 @@
+/**
+ * Fluxa Floating Video Download Button Content Script
+ * Uses Shadow DOM to isolate styles from the host page.
+ */
+(() => {
+  const api = typeof browser !== 'undefined' ? browser : chrome;
+
+  let attachedVideos = new WeakSet();
+  let overlayContainer = null;
+  let activeOverlays = new Map(); // video -> overlay element
+
+  function getOrCreateOverlayContainer() {
+    if (overlayContainer && document.contains(overlayContainer)) {
+      return overlayContainer;
+    }
+    overlayContainer = document.createElement('div');
+    overlayContainer.id = 'fluxa-video-overlays-container';
+    overlayContainer.style.position = 'absolute';
+    overlayContainer.style.top = '0';
+    overlayContainer.style.left = '0';
+    overlayContainer.style.width = '100%';
+    overlayContainer.style.height = '100%';
+    overlayContainer.style.pointerEvents = 'none';
+    overlayContainer.style.zIndex = '2147483647';
+    (document.body || document.documentElement).appendChild(overlayContainer);
+    return overlayContainer;
+  }
+
+  function createFloatingButton(video) {
+    if (attachedVideos.has(video)) return;
+    attachedVideos.add(video);
+
+    const host = document.createElement('div');
+    host.className = 'fluxa-floating-host';
+    host.style.position = 'absolute';
+    host.style.pointerEvents = 'auto';
+    host.style.display = 'none';
+    host.style.transition = 'opacity 0.2s ease, transform 0.2s ease';
+
+    const shadow = host.attachShadow({ mode: 'closed' });
+
+    // Dark glass styling with #7C5CFF -> #22D3EE accent gradient
+    const style = document.createElement('style');
+    style.textContent = `
+      .fluxa-btn-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(15, 23, 42, 0.88);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        border: 1px solid rgba(124, 92, 255, 0.45);
+        border-radius: 8px;
+        padding: 6px 10px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        font-size: 13px;
+        font-weight: 500;
+        color: #F8FAFC;
+        user-select: none;
+      }
+      .fluxa-download-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: linear-gradient(135deg, #7C5CFF, #22D3EE);
+        color: #FFFFFF;
+        border: none;
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: opacity 0.15s ease, transform 0.15s ease;
+      }
+      .fluxa-download-btn:hover {
+        opacity: 0.92;
+        transform: scale(1.02);
+      }
+      .fluxa-download-btn:active {
+        transform: scale(0.98);
+      }
+      .fluxa-icon {
+        width: 14px;
+        height: 14px;
+        fill: currentColor;
+      }
+      .fluxa-dismiss-btn {
+        background: transparent;
+        border: none;
+        color: #94A3B8;
+        font-size: 16px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 2px 4px;
+        border-radius: 4px;
+      }
+      .fluxa-dismiss-btn:hover {
+        color: #F1F5F9;
+        background: rgba(255, 255, 255, 0.1);
+      }
+    `;
+
+    const wrap = document.createElement('div');
+    wrap.className = 'fluxa-btn-wrap';
+
+    const btn = document.createElement('button');
+    btn.className = 'fluxa-download-btn';
+    btn.innerHTML = `
+      <svg class="fluxa-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
+      <span>Download</span>
+    `;
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.className = 'fluxa-dismiss-btn';
+    dismissBtn.title = 'Dismiss';
+    dismissBtn.innerHTML = '&times;';
+
+    wrap.appendChild(btn);
+    wrap.appendChild(dismissBtn);
+    shadow.appendChild(style);
+    shadow.appendChild(wrap);
+
+    const container = getOrCreateOverlayContainer();
+    container.appendChild(host);
+    activeOverlays.set(video, host);
+
+    function updatePosition() {
+      if (!video || !document.contains(video)) {
+        host.remove();
+        activeOverlays.delete(video);
+        return;
+      }
+      const rect = video.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 80 || rect.bottom < 0 || rect.top > window.innerHeight) {
+        host.style.display = 'none';
+        return;
+      }
+      const scrollX = window.scrollX || window.pageXOffset;
+      const scrollY = window.scrollY || window.pageYOffset;
+      host.style.left = `${rect.right + scrollX - 160}px`;
+      host.style.top = `${rect.top + scrollY + 12}px`;
+    }
+
+    // Show on hover
+    video.addEventListener('mouseenter', () => {
+      updatePosition();
+      host.style.display = 'block';
+      host.style.opacity = '1';
+    });
+
+    host.addEventListener('mouseenter', () => {
+      host.style.display = 'block';
+      host.style.opacity = '1';
+    });
+
+    video.addEventListener('mouseleave', (e) => {
+      if (!host.contains(e.relatedTarget)) {
+        host.style.opacity = '0';
+        setTimeout(() => {
+          if (host.style.opacity === '0') host.style.display = 'none';
+        }, 200);
+      }
+    });
+
+    host.addEventListener('mouseleave', (e) => {
+      if (!video.contains(e.relatedTarget)) {
+        host.style.opacity = '0';
+        setTimeout(() => {
+          if (host.style.opacity === '0') host.style.display = 'none';
+        }, 200);
+      }
+    });
+
+    // Dismiss button hides overlay
+    dismissBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      host.style.display = 'none';
+    });
+
+    // Download button click handler
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const currentSrc = video.currentSrc || video.src;
+      if (!currentSrc) return;
+
+      api.runtime.sendMessage({
+        type: 'CAPTURE_VIDEO_ELEMENT',
+        url: currentSrc,
+        title: document.title || 'Video',
+        pageUrl: window.location.href,
+      });
+
+      btn.textContent = 'Sent to Fluxa!';
+      setTimeout(() => {
+        btn.innerHTML = `
+          <svg class="fluxa-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
+          <span>Download</span>
+        `;
+      }, 2000);
+    });
+
+    window.addEventListener('scroll', updatePosition, { passive: true });
+    window.addEventListener('resize', updatePosition, { passive: true });
+  }
+
+  function scanForVideos() {
+    const videos = document.querySelectorAll('video');
+    videos.forEach(createFloatingButton);
+  }
+
+  // MutationObserver for dynamically added videos
+  const observer = new MutationObserver(() => {
+    scanForVideos();
+  });
+
+  if (document.body) {
+    observer.observe(document.body, { childList: true, subtree: true });
+    scanForVideos();
+  } else {
+    document.addEventListener('DOMContentLoaded', () => {
+      observer.observe(document.body, { childList: true, subtree: true });
+      scanForVideos();
+    });
+  }
+
+  // Intercept SPA route changes (pushState, replaceState, popstate)
+  const originalPushState = history.pushState;
+  history.pushState = function (...args) {
+    const ret = originalPushState.apply(this, args);
+    setTimeout(scanForVideos, 300);
+    return ret;
+  };
+
+  const originalReplaceState = history.replaceState;
+  history.replaceState = function (...args) {
+    const ret = originalReplaceState.apply(this, args);
+    setTimeout(scanForVideos, 300);
+    return ret;
+  };
+
+  window.addEventListener('popstate', () => {
+    setTimeout(scanForVideos, 300);
+  });
+})();

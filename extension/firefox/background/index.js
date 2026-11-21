@@ -5,6 +5,12 @@
 
 const NATIVE_HOST = 'com.fluxa.host';
 
+// Media registry instance
+const mediaRegistry =
+  typeof FluxaMediaSniffer !== 'undefined'
+    ? new FluxaMediaSniffer.TabMediaRegistry()
+    : null;
+
 // In-memory state for Alt-key tracking
 let lastAltClickTimestamp = 0;
 let isAltKeyPressed = false;
@@ -58,8 +64,85 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message.type === 'GET_STATUS') {
     sendNativeHostMessage({ type: 'ping' }).then(sendResponse);
     return true; // Keep message channel open for async response
+  } else if (message.type === 'GET_TAB_MEDIA') {
+    const tabId = message.tabId || (sender && sender.tab ? sender.tab.id : null);
+    const items = mediaRegistry && tabId ? mediaRegistry.getTabMedia(tabId) : [];
+    sendResponse({ ok: true, items });
+    return false;
+  } else if (message.type === 'CAPTURE_VIDEO_ELEMENT') {
+    (async () => {
+      const cookieHeader = await getCookiesForUrl(
+        message.url,
+        sender && sender.tab ? sender.tab.cookieStoreId : undefined
+      );
+      const res = await sendNativeHostMessage({
+        type: 'add_download',
+        url: message.url,
+        filename: message.title ? `${message.title}.mp4` : undefined,
+        referrer: message.pageUrl || (sender && sender.tab ? sender.tab.url : undefined),
+        cookies: cookieHeader || undefined,
+        user_agent: navigator.userAgent,
+        show_dialog: true,
+      });
+      sendResponse(res);
+    })();
+    return true;
   }
 });
+
+// Clear stale tab media on navigation
+api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'loading' && mediaRegistry) {
+    mediaRegistry.clearTab(tabId);
+  }
+});
+
+api.tabs.onRemoved.addListener((tabId) => {
+  if (mediaRegistry) {
+    mediaRegistry.clearTab(tabId);
+  }
+});
+
+// Sniff media requests from web traffic
+if (api.webRequest && api.webRequest.onHeadersReceived) {
+  api.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      if (!mediaRegistry || details.tabId <= 0) return;
+
+      let contentType = '';
+      if (details.responseHeaders) {
+        const ctHeader = details.responseHeaders.find(
+          (h) => h.name.toLowerCase() === 'content-type'
+        );
+        if (ctHeader && ctHeader.value) {
+          contentType = ctHeader.value;
+        }
+      }
+
+      if (FluxaMediaSniffer && FluxaMediaSniffer.isMediaRequest(details.url, contentType)) {
+        const mediaType = FluxaMediaSniffer.classifyMediaType(details.url, contentType);
+        const added = mediaRegistry.addMedia(details.tabId, {
+          url: details.url,
+          contentType,
+          mediaType,
+        });
+
+        if (added) {
+          sendNativeHostMessage({
+            type: 'sniffed_media',
+            media_url: details.url,
+            page_url: details.initiator || details.documentUrl || '',
+            tab_id: details.tabId,
+            media_type: mediaType,
+            quality: undefined,
+          });
+        }
+      }
+    },
+    { urls: ['<all_urls>'] },
+    ['responseHeaders']
+  );
+}
 
 /**
  * Helper to fetch and serialize cookies for a given URL.
