@@ -343,9 +343,17 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
           }
         }
 
-        const metrics = computeActiveMetrics(updatedDownloads);
-        const finalSpeed = metrics.activeCount === 0 ? 0 : payload.global_speed_bps;
-        const finalActive = metrics.activeCount === 0 ? 0 : payload.active_count;
+        let finalSpeed = payload.global_speed_bps;
+        let finalActive = payload.active_count;
+
+        if (statusChanged) {
+          const metrics = computeActiveMetrics(updatedDownloads);
+          finalActive = metrics.activeCount === 0 ? 0 : payload.active_count;
+          finalSpeed = finalActive === 0 ? 0 : payload.global_speed_bps;
+        } else if (payload.active_count === 0) {
+          finalSpeed = 0;
+          finalActive = 0;
+        }
 
         if (changed) {
           useFluxaStore.setState({
