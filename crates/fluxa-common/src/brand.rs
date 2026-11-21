@@ -12,7 +12,8 @@ pub const PART_EXTENSION: &str = ".fluxa-part";
 pub const BACKUP_EXTENSION: &str = ".fluxabak";
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 pub const NATIVE_HOST_NAME: &str = "com.fluxa.host";
-pub const EXTENSION_ID: &str = "fluxa@fluxa.app";
+pub const EXTENSION_ID: &str = "fluxa-extension@fluxa.app";
+pub const LEGACY_EXTENSION_ID: &str = "fluxa@fluxa.app";
 pub const NAMED_PIPE_PATH: &str = r"\\.\pipe\fluxa-core-ipc";
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/fluxa-dl/fluxa/releases/latest";

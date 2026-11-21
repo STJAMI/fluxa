@@ -187,6 +187,17 @@ pub enum CoreCommand {
         message: String,
         stack: Option<String>,
     },
+    GetNativeHostStatus,
+    InstallFirefoxNativeHost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeHostStatus {
+    pub registered: bool,
+    pub manifest_path: String,
+    pub host_exe_path: String,
+    pub host_exists: bool,
+    pub valid: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,34 +233,70 @@ pub enum CoreEvent {
     },
 }
 
+pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_false() -> bool {
+    false
+}
+
 /// Wire messages exchanged between the Firefox WebExtension and `fluxa-host` over Native Messaging.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExtensionToHostMessage {
+    #[serde(alias = "status")]
+    Ping,
     Handshake {
         extension_version: String,
     },
+    #[serde(alias = "add_download")]
     CaptureDownload {
         url: String,
+        #[serde(alias = "filename", default)]
         file_name: Option<String>,
+        #[serde(alias = "referrer", default)]
         referer: Option<String>,
+        #[serde(default)]
         user_agent: Option<String>,
+        #[serde(default)]
         cookies: Option<String>,
+        #[serde(default)]
         headers: BTreeMap<String, String>,
+        #[serde(default)]
         size: Option<u64>,
+        #[serde(default)]
         content_type: Option<String>,
+        #[serde(default)]
         page_url: Option<String>,
+        #[serde(alias = "show_dialog", default)]
         open_dialog: bool,
+        #[serde(default)]
+        queue_id: Option<String>,
+        #[serde(default)]
+        media_type: Option<String>,
+        #[serde(default)]
+        auto_start: Option<bool>,
     },
     SniffedMedia(SniffedMediaItem),
     GetTabMedia {
         tab_id: i64,
     },
+    #[serde(alias = "batch_add_downloads")]
     BatchLinks {
         urls: Vec<String>,
+        #[serde(alias = "referrer", default)]
         referer: Option<String>,
+        #[serde(default)]
         cookies: Option<String>,
+        #[serde(default)]
         page_url: Option<String>,
+        #[serde(default)]
+        queue_id: Option<String>,
+        #[serde(default)]
+        auto_start: Option<bool>,
     },
     SupplyRefreshedLink {
         download_id: DownloadId,
@@ -262,23 +309,49 @@ pub enum ExtensionToHostMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostToExtensionMessage {
+    #[serde(rename = "status_ack")]
+    StatusAck {
+        #[serde(default = "default_true")]
+        ok: bool,
+        app_name: String,
+        version: String,
+        connected: bool,
+        active_downloads: u32,
+    },
+    #[serde(rename = "handshake_ack")]
     HandshakeAck {
+        #[serde(default = "default_true")]
+        ok: bool,
         app_name: String,
         host_version: String,
         core_running: bool,
     },
+    #[serde(rename = "download_accepted")]
     DownloadAccepted {
+        #[serde(default = "default_true")]
+        ok: bool,
         download_id: DownloadId,
     },
+    #[serde(rename = "tab_media_list")]
     TabMediaList {
+        #[serde(default = "default_true")]
+        ok: bool,
         tab_id: i64,
         items: Vec<SniffedMediaItem>,
     },
+    #[serde(rename = "request_link_refresh")]
     RequestLinkRefresh {
+        #[serde(default = "default_true")]
+        ok: bool,
         download_id: DownloadId,
         page_url: String,
     },
+    #[serde(rename = "error")]
     Error {
+        #[serde(default = "default_false")]
+        ok: bool,
+        #[serde(default)]
+        error: String,
         message: String,
     },
 }

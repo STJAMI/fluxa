@@ -1431,7 +1431,7 @@ mod tests {
         let url = srv.url(&format!("/norange/{size}"));
         let no_proxy = ProxyConfig::none();
 
-        let probe = probe_url(&url, &BTreeMap::new(), None, None, Some(&no_proxy))
+        let probe = probe_url(&url, &BTreeMap::new(), None, None, None, Some(&no_proxy))
             .await
             .unwrap();
         assert!(!probe.accept_ranges);
@@ -1520,7 +1520,7 @@ mod tests {
             password: Some("proxypass".into()),
         };
 
-        let probe = probe_url(&target_url, &BTreeMap::new(), None, None, Some(&custom_proxy))
+        let probe = probe_url(&target_url, &BTreeMap::new(), None, None, None, Some(&custom_proxy))
             .await
             .expect("probe through custom proxy must succeed");
         assert_eq!(probe.size, Some(size));
@@ -1591,7 +1591,7 @@ mod tests {
             password: None,
         };
 
-        let probe = probe_url(&target_url, &BTreeMap::new(), None, None, Some(&bypass_proxy))
+        let probe = probe_url(&target_url, &BTreeMap::new(), None, None, None, Some(&bypass_proxy))
             .await
             .expect("probe with ProxyKind::None must succeed");
         assert_eq!(probe.size, Some(size));

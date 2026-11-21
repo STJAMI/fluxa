@@ -137,6 +137,7 @@ pub struct HarnessControl {
     pub proxy_requests: AtomicUsize,
     pub proxy_targets: std::sync::Mutex<Vec<String>>,
     pub proxy_auth_headers: std::sync::Mutex<Vec<String>>,
+    pub recorded_requests: std::sync::Mutex<Vec<(String, std::collections::BTreeMap<String, String>)>>,
     pub drop_first_n_ranges: AtomicUsize,
     pub truncate_first_n_ranges: AtomicUsize,
     pub transient_503_count: AtomicUsize,
@@ -288,6 +289,16 @@ async fn handle_request(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+
+    if let Ok(mut guard) = ctrl.recorded_requests.lock() {
+        let mut hdrs = std::collections::BTreeMap::new();
+        for (k, v) in req.headers() {
+            if let Ok(val) = v.to_str() {
+                hdrs.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+            }
+        }
+        guard.push((path.clone(), hdrs));
+    }
 
     // Global transient 503 injection
     loop {

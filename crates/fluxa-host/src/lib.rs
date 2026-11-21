@@ -61,6 +61,7 @@ pub fn write_native_frame<W: Write>(
 /// Validates URLs and parameters in incoming extension messages (Blueprint §11).
 pub fn validate_extension_message(msg: &ExtensionToHostMessage) -> FluxaResult<()> {
     match msg {
+        ExtensionToHostMessage::Ping => Ok(()),
         ExtensionToHostMessage::Handshake { extension_version } => {
             if extension_version.is_empty() || extension_version.len() > 32 {
                 return Err(FluxaError::SecurityViolation(
@@ -115,23 +116,49 @@ fn validate_downloadable_url(url_str: &str) -> FluxaResult<()> {
 pub async fn forward_to_core_over_pipe(
     msg: &ExtensionToHostMessage,
 ) -> FluxaResult<HostToExtensionMessage> {
+    let pipe_path = std::env::var("FLUXA_IPC_PIPE").unwrap_or_else(|_| NAMED_PIPE_PATH.to_string());
+
+    if let ExtensionToHostMessage::Ping = msg {
+        if let Ok(mut client) = ClientOptions::new().open(&pipe_path) {
+            let mut line = serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
+            line.push('\n');
+            if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
+                let mut reader = BufReader::new(client);
+                let mut resp_line = String::new();
+                if reader.read_line(&mut resp_line).await.is_ok() {
+                    if let Ok(reply) = serde_json::from_str::<HostToExtensionMessage>(resp_line.trim()) {
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
+        return Ok(HostToExtensionMessage::StatusAck {
+            ok: true,
+            app_name: APP_NAME.to_string(),
+            version: APP_VERSION.to_string(),
+            connected: false,
+            active_downloads: 0,
+        });
+    }
+
     if let ExtensionToHostMessage::Handshake { .. } = msg {
-        let running = ClientOptions::new().open(NAMED_PIPE_PATH).is_ok();
+        let running = ClientOptions::new().open(&pipe_path).is_ok();
         return Ok(HostToExtensionMessage::HandshakeAck {
+            ok: true,
             app_name: APP_NAME.to_string(),
             host_version: APP_VERSION.to_string(),
             core_running: running,
         });
     }
 
-    let mut pipe = match ClientOptions::new().open(NAMED_PIPE_PATH) {
+    let mut pipe = match ClientOptions::new().open(&pipe_path) {
         Ok(client) => client,
         Err(_) => {
             try_spawn_core_background();
             let mut connected = None;
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                if let Ok(c) = ClientOptions::new().open(NAMED_PIPE_PATH) {
+                if let Ok(c) = ClientOptions::new().open(&pipe_path) {
                     connected = Some(c);
                     break;
                 }
@@ -199,6 +226,9 @@ mod tests {
             content_type: None,
             page_url: None,
             open_dialog: false,
+            queue_id: None,
+            media_type: None,
+            auto_start: None,
         };
         assert!(validate_extension_message(&bad).is_err());
     }

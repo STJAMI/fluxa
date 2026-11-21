@@ -137,6 +137,7 @@ pub async fn probe_url(
     headers: &BTreeMap<String, String>,
     cookies: Option<&str>,
     user_agent: Option<&str>,
+    referer: Option<&str>,
     proxy: Option<&ProxyConfig>,
 ) -> FluxaResult<ProbeResult> {
     let parsed_url =
@@ -198,6 +199,7 @@ pub async fn probe_url(
             headers: Some(headers),
             cookies,
             user_agent,
+            referer,
             redirect_limit: Some(10),
             connect_timeout: Some(Duration::from_secs(10)),
             timeout: Some(Duration::from_secs(20)),
@@ -388,6 +390,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             None,
+            None,
             Some(&no_proxy),
         )
         .await
@@ -400,6 +403,7 @@ mod tests {
         let p_norange = probe_url(
             &srv.url("/norange/4096"),
             &BTreeMap::new(),
+            None,
             None,
             None,
             Some(&no_proxy),
@@ -415,6 +419,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             None,
+            None,
             Some(&no_proxy),
         )
         .await
@@ -425,6 +430,7 @@ mod tests {
         let p_redir = probe_url(
             &srv.url("/redirect/3/8192"),
             &BTreeMap::new(),
+            None,
             None,
             None,
             Some(&no_proxy),

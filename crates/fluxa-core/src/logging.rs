@@ -126,11 +126,35 @@ pub fn rotate_logs(main_log: &Path, max_rotations: usize) {
     }
 }
 
+/// Redacts sensitive credential headers (Cookie, Authorization, Bearer tokens) so they never
+/// leak into log files or stderr in plaintext.
+pub fn redact_sensitive_headers(raw: &str) -> String {
+    static REDACT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = REDACT_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(cookie:\s*)[^\r\n,;]+|(authorization:\s*)[^\r\n,;]+|(bearer\s+)[a-zA-Z0-9_\-\.]+|(cookies:\s*Some\(\x22)[^\x22]+(\x22\))").unwrap()
+    });
+    re.replace_all(raw, |caps: &regex::Captures| {
+        if let Some(prefix) = caps.get(1) {
+            format!("{}[REDACTED]", prefix.as_str())
+        } else if let Some(prefix) = caps.get(2) {
+            format!("{}[REDACTED]", prefix.as_str())
+        } else if let Some(prefix) = caps.get(3) {
+            format!("{}[REDACTED]", prefix.as_str())
+        } else if let Some(prefix) = caps.get(4) {
+            let suffix = caps.get(5).map(|m| m.as_str()).unwrap_or("\")");
+            format!("{}[REDACTED]{}", prefix.as_str(), suffix)
+        } else {
+            "[REDACTED]".to_string()
+        }
+    }).into_owned()
+}
+
 /// Formats and pushes a log line over the channel to the background thread.
 /// Non-blocking, allocation minimal.
 pub fn log_entry(level: &str, target: &str, message: &str) {
+    let sanitized_msg = redact_sensitive_headers(message);
     let timestamp = Utc::now().to_rfc3339();
-    let line = format!("{timestamp} [{level}] [{target}] {message}");
+    let line = format!("{timestamp} [{level}] [{target}] {sanitized_msg}");
 
     // Also mirror to stderr so terminal output is immediately visible
     eprintln!("{line}");
@@ -202,5 +226,17 @@ mod tests {
         let mut s1 = String::new();
         File::open(&rot1).unwrap().read_to_string(&mut s1).unwrap();
         assert_eq!(s1, "log-content-second");
+    }
+
+    #[test]
+    fn test_privacy_redacts_cookies_and_authorization() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_logging(tmp.path());
+        log_info!("Incoming request with Cookie: session_token=secret_12345 and Authorization: Bearer secret_token_abc");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let log_path = tmp.path().join("logs").join("fluxa.log");
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(!content.contains("secret_12345"), "Log must not contain raw cookie value: {}", content);
+        assert!(!content.contains("secret_token_abc"), "Log must not contain raw auth token: {}", content);
     }
 }

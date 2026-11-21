@@ -10,7 +10,8 @@ use std::time::Duration;
 use chrono::Utc;
 use fluxa_common::{
     AddDownloadRequest, ConflictPolicy, CoreCommand, CoreEvent, DownloadId, DownloadItem,
-    DownloadKind, DownloadStatus, FinishScheduleAction, FluxaError, FluxaResult, InitialStateSnapshot, ProgressDiff,
+    DownloadKind, DownloadStatus, ExtensionToHostMessage, FinishScheduleAction, FluxaError,
+    FluxaResult, HostToExtensionMessage, InitialStateSnapshot, ProgressDiff,
     SegmentView, SniffedMediaItem, StartMode, StreamMode,
 };
 use fluxa_engine::{
@@ -65,6 +66,7 @@ pub struct CoreManager {
     active_schedule_windows: Arc<Mutex<HashSet<String>>>,
     in_flight_tasks: Arc<Mutex<HashSet<DownloadId>>>,
     pub duplicate_worker_spawns: Arc<std::sync::atomic::AtomicU64>,
+    pub ipc_pipe_name_override: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 pub static TICKER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -163,6 +165,7 @@ impl CoreManager {
             active_schedule_windows: Arc::new(Mutex::new(HashSet::new())),
             in_flight_tasks: Arc::new(Mutex::new(HashSet::new())),
             duplicate_worker_spawns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ipc_pipe_name_override: Arc::new(parking_lot::Mutex::new(None)),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -208,6 +211,45 @@ impl CoreManager {
                 m.check_schedules();
             }
         });
+
+        #[cfg(windows)]
+        {
+            let mgr_ipc = Arc::clone(self);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                use tokio::net::windows::named_pipe::ServerOptions;
+
+                loop {
+                    let pipe_name = mgr_ipc.get_ipc_pipe_name();
+                    let server_res = ServerOptions::new()
+                        .first_pipe_instance(false)
+                        .create(&pipe_name);
+                    let Ok(server) = server_res else {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    };
+
+                    if server.connect().await.is_err() {
+                        continue;
+                    }
+
+                    let m_conn = Arc::clone(&mgr_ipc);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(server);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            let reply = m_conn.handle_extension_message(&line).await;
+                            if let Ok(mut json) = serde_json::to_string(&reply) {
+                                json.push('\n');
+                                let _ = reader.get_mut().write_all(json.as_bytes()).await;
+                                let _ = reader.get_mut().flush().await;
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+        }
     }
 
     /// Alias for `start_event_loop`.
@@ -485,6 +527,26 @@ impl CoreManager {
 
     pub fn active_worker_count(&self) -> usize {
         self.active_controls.lock().len()
+    }
+
+    pub fn set_ipc_pipe_name(&self, name: Option<String>) {
+        *self.ipc_pipe_name_override.lock() = name;
+    }
+
+    pub fn get_ipc_pipe_name(&self) -> String {
+        self.ipc_pipe_name_override
+            .lock()
+            .clone()
+            .or_else(|| std::env::var("FLUXA_IPC_PIPE").ok())
+            .unwrap_or_else(|| fluxa_common::brand::NAMED_PIPE_PATH.to_string())
+    }
+
+    pub fn active_download_count(&self) -> u32 {
+        self.active_controls.lock().len() as u32
+    }
+
+    pub fn resolve_native_host_paths(&self) -> (PathBuf, PathBuf) {
+        crate::ipc::resolve_native_host_paths(&self.data_dir)
     }
 
     pub fn duplicate_worker_spawns_detected(&self) -> u64 {
@@ -785,6 +847,7 @@ impl CoreManager {
             &req.headers,
             req.cookies.as_deref(),
             req.user_agent.as_deref(),
+            req.referer.as_deref(),
             Some(effective_proxy),
         )
         .await
@@ -2011,6 +2074,7 @@ impl CoreManager {
                     &headers,
                     cookies.as_deref(),
                     None,
+                    None,
                     Some(&settings.proxy),
                 )
                 .await?;
@@ -2647,6 +2711,202 @@ impl CoreManager {
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
+            CoreCommand::GetNativeHostStatus => {
+                let (host_exe, manifest_path) = self.resolve_native_host_paths();
+                let status = crate::ipc::get_firefox_native_host_status(&host_exe, &manifest_path);
+                Ok(serde_json::to_value(status).unwrap())
+            }
+            CoreCommand::InstallFirefoxNativeHost => {
+                let (host_exe, manifest_path) = self.resolve_native_host_paths();
+                crate::ipc::register_firefox_native_host(&host_exe, &manifest_path)?;
+                let status = crate::ipc::get_firefox_native_host_status(&host_exe, &manifest_path);
+                Ok(serde_json::to_value(status).unwrap())
+            }
+        }
+    }
+
+    pub async fn handle_extension_message(
+        self: &Arc<Self>,
+        line: &str,
+    ) -> HostToExtensionMessage {
+        let parsed: Result<ExtensionToHostMessage, _> = serde_json::from_str(line.trim());
+        match parsed {
+            Ok(ExtensionToHostMessage::Ping) => HostToExtensionMessage::StatusAck {
+                ok: true,
+                app_name: fluxa_common::brand::APP_NAME.to_string(),
+                version: fluxa_common::brand::APP_VERSION.to_string(),
+                connected: true,
+                active_downloads: self.active_download_count(),
+            },
+            Ok(ExtensionToHostMessage::Handshake { .. }) => HostToExtensionMessage::HandshakeAck {
+                ok: true,
+                app_name: fluxa_common::brand::APP_NAME.to_string(),
+                host_version: fluxa_common::brand::APP_VERSION.to_string(),
+                core_running: true,
+            },
+            Ok(ExtensionToHostMessage::CaptureDownload {
+                url,
+                file_name,
+                referer,
+                user_agent,
+                cookies,
+                headers,
+                size,
+                content_type: _,
+                page_url,
+                open_dialog,
+                queue_id,
+                media_type: _,
+                auto_start,
+            }) => {
+                let start_mode = if auto_start.unwrap_or(true) {
+                    StartMode::StartNow
+                } else {
+                    StartMode::AddToQueue
+                };
+                let req = AddDownloadRequest {
+                    url,
+                    mirrors: Vec::new(),
+                    file_name,
+                    dir: None,
+                    category_id: None,
+                    queue_id,
+                    max_connections: None,
+                    speed_limit_bps: None,
+                    referer,
+                    user_agent,
+                    headers,
+                    cookies,
+                    auth: None,
+                    proxy: None,
+                    ignore_tls_errors: None,
+                    checksum_algo: None,
+                    expected_checksum: None,
+                    conflict_policy: Default::default(),
+                    start_mode,
+                    post_action: Default::default(),
+                    media_format_id: None,
+                    subtitle_langs: None,
+                    audio_only_format: None,
+                    selected_file_indices: None,
+                    sequential_torrent: None,
+                    tags: Vec::new(),
+                    notes: None,
+                    page_url,
+                    known_size: size,
+                };
+
+                if open_dialog {
+                    self.emit(CoreEvent::BrowserCaptureRequested(Box::new(req)));
+                    HostToExtensionMessage::DownloadAccepted {
+                        ok: true,
+                        download_id: "dialog".into(),
+                    }
+                } else {
+                    match self.add_download(req).await {
+                        Ok(item) => HostToExtensionMessage::DownloadAccepted {
+                            ok: true,
+                            download_id: item.id,
+                        },
+                        Err(err) => HostToExtensionMessage::Error {
+                            ok: false,
+                            error: "add_download_failed".into(),
+                            message: err.to_string(),
+                        },
+                    }
+                }
+            }
+            Ok(ExtensionToHostMessage::SniffedMedia(media)) => {
+                self.record_sniffed_media(media);
+                HostToExtensionMessage::DownloadAccepted {
+                    ok: true,
+                    download_id: "sniffed".into(),
+                }
+            }
+            Ok(ExtensionToHostMessage::GetTabMedia { tab_id }) => {
+                let items = self.list_tab_media(tab_id);
+                HostToExtensionMessage::TabMediaList {
+                    ok: true,
+                    tab_id,
+                    items,
+                }
+            }
+            Ok(ExtensionToHostMessage::BatchLinks {
+                urls,
+                referer,
+                cookies,
+                page_url,
+                queue_id,
+                auto_start,
+            }) => {
+                let start_mode = if auto_start.unwrap_or(false) {
+                    StartMode::StartNow
+                } else {
+                    StartMode::AddToQueue
+                };
+                for u in urls {
+                    let req = AddDownloadRequest {
+                        url: u,
+                        mirrors: Vec::new(),
+                        file_name: None,
+                        dir: None,
+                        category_id: None,
+                        queue_id: queue_id.clone().or_else(|| Some("main".into())),
+                        max_connections: None,
+                        speed_limit_bps: None,
+                        referer: referer.clone(),
+                        user_agent: None,
+                        headers: Default::default(),
+                        cookies: cookies.clone(),
+                        auth: None,
+                        proxy: None,
+                        ignore_tls_errors: None,
+                        checksum_algo: None,
+                        expected_checksum: None,
+                        conflict_policy: Default::default(),
+                        start_mode,
+                        post_action: Default::default(),
+                        media_format_id: None,
+                        subtitle_langs: None,
+                        audio_only_format: None,
+                        selected_file_indices: None,
+                        sequential_torrent: None,
+                        tags: Vec::new(),
+                        notes: None,
+                        page_url: page_url.clone(),
+                        known_size: None,
+                    };
+                    let _ = self.add_download(req).await;
+                }
+                HostToExtensionMessage::DownloadAccepted {
+                    ok: true,
+                    download_id: "batch".into(),
+                }
+            }
+            Ok(ExtensionToHostMessage::SupplyRefreshedLink {
+                download_id,
+                new_url,
+                cookies,
+                headers,
+            }) => {
+                let _ = self
+                    .handle_command(CoreCommand::RefreshExpiredLink {
+                        id: download_id.clone(),
+                        new_url,
+                        cookies,
+                        headers,
+                    })
+                    .await;
+                HostToExtensionMessage::DownloadAccepted {
+                    ok: true,
+                    download_id,
+                }
+            }
+            Err(err) => HostToExtensionMessage::Error {
+                ok: false,
+                error: "malformed_request".into(),
+                message: format!("Malformed message: {err}"),
+            },
         }
     }
 

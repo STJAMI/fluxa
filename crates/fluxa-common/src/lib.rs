@@ -20,7 +20,7 @@ mod tests {
         assert_eq!(info.part_extension, ".fluxa-part");
         let ts = generate_ts_brand_source();
         assert!(ts.contains("APP_NAME: \"Fluxa\""));
-        assert!(ts.contains("EXTENSION_ID: \"fluxa@fluxa.app\""));
+        assert!(ts.contains("EXTENSION_ID: \"fluxa-extension@fluxa.app\""));
     }
 
     #[test]

@@ -50,7 +50,8 @@ pub fn register_firefox_native_host(
     let manifest = FirefoxNativeHostManifest::for_binary_path(host_exe_path);
     let json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| FluxaError::Io(e.to_string()))?;
-    std::fs::write(manifest_path, json)?;
+    // UTF-8 explicitly without BOM
+    std::fs::write(manifest_path, json.as_bytes())?;
 
     #[cfg(windows)]
     {
@@ -67,6 +68,84 @@ pub fn register_firefox_native_host(
     }
 
     Ok(())
+}
+
+/// Inspects current Firefox native host registration, manifest integrity, and binary existence.
+pub fn get_firefox_native_host_status(
+    host_exe_path: &Path,
+    manifest_path: &Path,
+) -> fluxa_common::NativeHostStatus {
+    let manifest_exists = manifest_path.exists();
+    let host_exists = host_exe_path.exists();
+
+    let mut valid = false;
+    let mut registered = false;
+
+    if manifest_exists {
+        if let Ok(bytes) = std::fs::read(manifest_path) {
+            // Verify NO UTF-8 BOM
+            if !bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                if let Ok(manifest) = serde_json::from_slice::<FirefoxNativeHostManifest>(&bytes) {
+                    if manifest.name == NATIVE_HOST_NAME
+                        && manifest.allowed_extensions.iter().any(|e| e == EXTENSION_ID)
+                    {
+                        valid = true;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key_path = format!(r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}");
+        if let Ok(key) = hkcu.open_subkey_with_flags(&key_path, KEY_READ) {
+            if let Ok(reg_val) = key.get_value::<String, _>("") {
+                if std::path::Path::new(&reg_val) == manifest_path {
+                    registered = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        registered = manifest_exists;
+    }
+
+    fluxa_common::NativeHostStatus {
+        registered,
+        manifest_path: manifest_path.to_string_lossy().into_owned(),
+        host_exe_path: host_exe_path.to_string_lossy().into_owned(),
+        host_exists,
+        valid: valid && registered && host_exists,
+    }
+}
+
+pub fn resolve_native_host_paths(data_dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let manifest_dir = data_dir.join("native-messaging");
+    let manifest_path = manifest_dir.join(format!("{}.json", NATIVE_HOST_NAME));
+
+    let host_exe_path = if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            let candidate = dir.join("fluxa-host.exe");
+            if candidate.exists() {
+                candidate
+            } else {
+                dir.join("fluxa-host.exe")
+            }
+        } else {
+            data_dir.join("fluxa-host.exe")
+        }
+    } else {
+        data_dir.join("fluxa-host.exe")
+    };
+
+    (host_exe_path, manifest_path)
 }
 
 /// Parses a `fluxa://add?url=...&dir=...&referer=...` deep link or CLI invocation into an `AddDownloadRequest`.
@@ -243,5 +322,29 @@ mod tests {
         assert!(is_semver_newer("1.1.0", "1.0.0"));
         assert!(!is_semver_newer("1.0.0", "1.0.0"));
         assert!(!is_semver_newer("0.9.9", "1.0.0"));
+    }
+
+    #[test]
+    fn test_native_host_manifest_generator_no_bom_and_allowed_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest_path = tmp.path().join("com.fluxa.host.json");
+        let host_exe = tmp.path().join("fluxa-host.exe");
+
+        register_firefox_native_host(&host_exe, &manifest_path).unwrap();
+
+        let bytes = std::fs::read(&manifest_path).unwrap();
+        // UTF-8 BOM is 0xEF, 0xBB, 0xBF - must NOT be present
+        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "Manifest must not contain UTF-8 BOM");
+
+        let content = String::from_utf8(bytes).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(parsed["name"], "com.fluxa.host");
+        assert_eq!(parsed["type"], "stdio");
+        let extensions = parsed["allowed_extensions"].as_array().expect("allowed_extensions array");
+        assert!(
+            extensions.iter().any(|e| e.as_str() == Some("fluxa-extension@fluxa.app")),
+            "allowed_extensions must contain fluxa-extension@fluxa.app, found: {:?}",
+            extensions
+        );
     }
 }

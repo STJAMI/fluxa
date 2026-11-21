@@ -15,6 +15,8 @@ async fn main() {
                 let reply = match forward_to_core_over_pipe(&msg).await {
                     Ok(ack) => ack,
                     Err(err) => HostToExtensionMessage::Error {
+                        ok: false,
+                        error: "fluxa_not_running".into(),
                         message: err.to_string(),
                     },
                 };
@@ -27,6 +29,8 @@ async fn main() {
                 let _ = write_native_frame(
                     &mut stdout,
                     &HostToExtensionMessage::Error {
+                        ok: false,
+                        error: "invalid_frame".into(),
                         message: err.to_string(),
                     },
                 );

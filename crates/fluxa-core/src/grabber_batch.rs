@@ -320,7 +320,7 @@ pub async fn check_links_batch(
         if trimmed.is_empty() {
             continue;
         }
-        match probe_url(trimmed, &BTreeMap::new(), None, None, proxy).await {
+        match probe_url(trimmed, &BTreeMap::new(), None, None, None, proxy).await {
             Ok(p) => out.push(LinkCheckItem {
                 url: trimmed.to_string(),
                 alive: true,
