@@ -1,7 +1,7 @@
 //! Central `CoreManager` coordinating SQLite storage, the multi-connection engine,
 //! media/torrent workers, queues, site rules, and batched UI events.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -61,6 +61,8 @@ pub struct CoreManager {
     pub chunk_stall_timeout_override: Arc<parking_lot::RwLock<Option<Duration>>>,
     cancelled_ids: Arc<Mutex<HashSet<DownloadId>>>,
     stopped_queues: Arc<Mutex<HashSet<String>>>,
+    last_triggered_schedule: Arc<Mutex<HashMap<String, (u8, u8, u8)>>>,
+    active_schedule_windows: Arc<Mutex<HashSet<String>>>,
     in_flight_tasks: Arc<Mutex<HashSet<DownloadId>>>,
     pub duplicate_worker_spawns: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -157,6 +159,8 @@ impl CoreManager {
             chunk_stall_timeout_override: Arc::new(parking_lot::RwLock::new(None)),
             cancelled_ids: Arc::new(Mutex::new(HashSet::new())),
             stopped_queues: Arc::new(Mutex::new(HashSet::new())),
+            last_triggered_schedule: Arc::new(Mutex::new(HashMap::new())),
+            active_schedule_windows: Arc::new(Mutex::new(HashSet::new())),
             in_flight_tasks: Arc::new(Mutex::new(HashSet::new())),
             duplicate_worker_spawns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
@@ -193,6 +197,17 @@ impl CoreManager {
                 }
             }
         });
+
+        let mgr_sched = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(m) = mgr_sched.upgrade() else {
+                    break;
+                };
+                m.check_schedules();
+            }
+        });
     }
 
     /// Alias for `start_event_loop`.
@@ -216,6 +231,221 @@ impl CoreManager {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CoreEvent> {
         self.event_tx.subscribe()
+    }
+
+    pub fn check_schedules(self: &Arc<Self>) {
+        let Ok(queues) = self.db.list_queues() else {
+            return;
+        };
+        let Ok(schedules) = self.db.list_schedules() else {
+            return;
+        };
+        let clk = self.get_clock();
+        let day = clk.now_weekday_sun0();
+        let (hour, minute) = clk.now_hh_mm();
+
+        for q in queues {
+            let Some(ref sched_id) = q.schedule_id else {
+                continue;
+            };
+            let Some(sched) = schedules.iter().find(|s| &s.id == sched_id) else {
+                continue;
+            };
+            if !sched.enabled {
+                continue;
+            }
+
+            let has_stop = sched
+                .stop_time
+                .as_ref()
+                .map_or(false, |s| !s.trim().is_empty());
+
+            if has_stop {
+                let is_active = crate::scheduler::is_schedule_active(sched, clk.as_ref());
+                let was_active = self.active_schedule_windows.lock().contains(&q.id);
+
+                if is_active && !was_active {
+                    self.active_schedule_windows.lock().insert(q.id.clone());
+                    crate::log_info!(
+                        "Schedule '{}' window started ({:02}:{:02}) for queue '{}'",
+                        sched.name,
+                        hour,
+                        minute,
+                        q.id
+                    );
+                    self.set_queue_stopped(&q.id, false);
+                    self.start_queue_internal(&q.id);
+                } else if !is_active && was_active {
+                    self.active_schedule_windows.lock().remove(&q.id);
+                    crate::log_info!(
+                        "Schedule '{}' window ended ({:02}:{:02}) for queue '{}'. Stopping queue and pausing active downloads.",
+                        sched.name,
+                        hour,
+                        minute,
+                        q.id
+                    );
+                    self.stop_queue_internal(&q.id);
+                }
+            } else {
+                if crate::scheduler::is_schedule_active(sched, clk.as_ref()) {
+                    let mut last = self.last_triggered_schedule.lock();
+                    let key = sched.id.clone();
+                    if last.get(&key) != Some(&(day, hour, minute)) {
+                        last.insert(key, (day, hour, minute));
+                        drop(last);
+                        crate::log_info!(
+                            "Schedule '{}' triggered at {:02}:{:02} (day {}) for queue '{}'",
+                            sched.name,
+                            hour,
+                            minute,
+                            day,
+                            q.id
+                        );
+                        self.set_queue_stopped(&q.id, false);
+                        self.start_queue_internal(&q.id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn start_queue_internal(self: &Arc<Self>, queue_id: &str) {
+        self.set_queue_stopped(queue_id, false);
+        let Ok(queues) = self.db.list_queues() else {
+            return;
+        };
+        let Some(q) = queues.into_iter().find(|q| q.id == queue_id) else {
+            return;
+        };
+        if let Ok(all) = self.db.list_downloads() {
+            let mut to_spawn = Vec::new();
+            {
+                let mut controls = self.active_controls.lock();
+                let active_in_q = all
+                    .iter()
+                    .filter(|d| {
+                        d.queue_id.as_deref() == Some(queue_id)
+                            && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                                || (d.status == DownloadStatus::Downloading
+                                    && !controls.contains_key(&d.id)))
+                    })
+                    .count();
+
+                let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
+                let mut eligible: Vec<DownloadItem> = all
+                    .into_iter()
+                    .filter(|d| {
+                        d.queue_id.as_deref() == Some(queue_id)
+                            && (d.status == DownloadStatus::Paused
+                                || d.status == DownloadStatus::Queued)
+                    })
+                    .collect();
+
+                if let Some(ref sched_id) = q.schedule_id {
+                    if let Ok(schedules) = self.db.list_schedules() {
+                        if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
+                            if sched.enabled && sched.stop_time.as_ref().map_or(false, |s| !s.trim().is_empty()) {
+                                let clk = self.get_clock();
+                                if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
+                                    for d in eligible.iter_mut() {
+                                        if d.status == DownloadStatus::Paused {
+                                            d.status = DownloadStatus::Queued;
+                                            d.speed_bps = 0;
+                                            d.eta_secs = None;
+                                            let _ = self.db.upsert_download(d, None);
+                                            self.emit_upserted(d.clone());
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut spawned_count = 0;
+                for d in eligible.iter_mut() {
+                    if spawned_count < slots && !controls.contains_key(&d.id) {
+                        spawned_count += 1;
+                        let gen = self
+                            .next_worker_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let ctrl = JobControlHandle::new();
+                        controls.insert(
+                            d.id.clone(),
+                            ActiveWorker {
+                                generation: gen,
+                                ctrl: ctrl.clone(),
+                                stopping: false,
+                                relaunch_on_exit: false,
+                            },
+                        );
+                        d.status = DownloadStatus::Downloading;
+                        let _ = self.db.upsert_download(d, None);
+                        self.emit_upserted(d.clone());
+                        to_spawn.push((d.id.clone(), gen, ctrl));
+                    } else if d.status == DownloadStatus::Paused {
+                        d.status = DownloadStatus::Queued;
+                        d.speed_bps = 0;
+                        d.eta_secs = None;
+                        let _ = self.db.upsert_download(d, None);
+                        self.emit_upserted(d.clone());
+                    }
+                }
+            }
+
+            for (id, gen, ctrl) in to_spawn {
+                let mgr = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = mgr.execute_download_task(id, gen, ctrl).await;
+                });
+            }
+        }
+    }
+
+    pub fn stop_queue_internal(self: &Arc<Self>, queue_id: &str) {
+        self.set_queue_stopped(queue_id, true);
+        let all = self.db.list_downloads().unwrap_or_default();
+        let q_ids: HashSet<DownloadId> = all
+            .iter()
+            .filter(|d| d.queue_id.as_deref() == Some(queue_id))
+            .map(|d| d.id.clone())
+            .collect();
+
+        {
+            let mut controls = self.active_controls.lock();
+            for (id, worker) in controls.iter_mut() {
+                if q_ids.contains(id) {
+                    worker.stopping = true;
+                    worker.relaunch_on_exit = false;
+                    worker.ctrl.pause();
+                }
+            }
+        }
+
+        for mut d in all {
+            if d.queue_id.as_deref() == Some(queue_id)
+                && (d.status == DownloadStatus::Downloading
+                    || d.status == DownloadStatus::Retrying)
+            {
+                d.status = DownloadStatus::Paused;
+                d.speed_bps = 0;
+                d.eta_secs = None;
+                let _ = self.safe_upsert_download(&d, None);
+                self.emit_upserted(d.clone());
+                self.batcher.record_diff(ProgressDiff {
+                    id: d.id.clone(),
+                    revision: self.next_revision(&d.id),
+                    downloaded: d.downloaded,
+                    size: d.size,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    status: DownloadStatus::Paused,
+                    error: None,
+                    segments: Vec::new(),
+                });
+            }
+        }
     }
 
     pub fn get_effective_max_network_retries(&self) -> u8 {
@@ -1426,9 +1656,11 @@ impl CoreManager {
         if let Some(ref sched_id) = q.schedule_id {
             if let Ok(schedules) = self.db.list_schedules() {
                 if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
-                    let clk = self.get_clock();
-                    if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
-                        return;
+                    if sched.enabled && sched.stop_time.as_ref().map_or(false, |s| !s.trim().is_empty()) {
+                        let clk = self.get_clock();
+                        if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1524,15 +1756,28 @@ impl CoreManager {
         let Ok(all) = self.db.list_downloads() else {
             return;
         };
+        let in_queue: Vec<_> = all
+            .into_iter()
+            .filter(|d| d.queue_id.as_deref() == Some(queue_id))
+            .collect();
+        if in_queue.is_empty() {
+            return;
+        }
         let active_ctrls = self.active_controls.lock();
-        let remaining_in_queue = all.iter().any(|d| {
-            d.queue_id.as_deref() == Some(queue_id)
-                && (d.status == DownloadStatus::Queued
-                    || d.status == DownloadStatus::Downloading
-                    || active_ctrls.contains_key(&d.id))
+        let remaining_in_queue = in_queue.iter().any(|d| {
+            d.status == DownloadStatus::Queued
+                || d.status == DownloadStatus::Downloading
+                || active_ctrls.contains_key(&d.id)
         });
         if !remaining_in_queue {
-            self.start_finish_action_countdown(sched.action_on_finish, 60);
+            let handle_guard = self.countdown_handle.lock();
+            let already_active = handle_guard
+                .as_ref()
+                .map_or(false, |h| !h.is_cancelled());
+            if !already_active {
+                drop(handle_guard);
+                self.start_finish_action_countdown(sched.action_on_finish, 60);
+            }
         }
     }
 
@@ -2212,140 +2457,11 @@ impl CoreManager {
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::StartQueue { queue_id } => {
-                self.set_queue_stopped(&queue_id, false);
-                let Ok(queues) = self.db.list_queues() else {
-                    return Ok(serde_json::json!({ "ok": true }));
-                };
-                let Some(q) = queues.into_iter().find(|q| q.id == queue_id) else {
-                    return Ok(serde_json::json!({ "ok": true }));
-                };
-                if let Ok(all) = self.db.list_downloads() {
-                    let mut to_spawn = Vec::new();
-                    {
-                        let mut controls = self.active_controls.lock();
-                        let active_in_q = all
-                            .iter()
-                            .filter(|d| {
-                                d.queue_id.as_deref() == Some(&queue_id)
-                                    && (controls.get(&d.id).map_or(false, |w| !w.stopping)
-                                        || (d.status == DownloadStatus::Downloading
-                                            && !controls.contains_key(&d.id)))
-                            })
-                            .count();
-
-                        let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
-                        let mut eligible: Vec<DownloadItem> = all
-                            .into_iter()
-                            .filter(|d| {
-                                d.queue_id.as_deref() == Some(&queue_id)
-                                    && (d.status == DownloadStatus::Paused
-                                        || d.status == DownloadStatus::Queued)
-                            })
-                            .collect();
-
-                        if let Some(ref sched_id) = q.schedule_id {
-                            if let Ok(schedules) = self.db.list_schedules() {
-                                if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
-                                    let clk = self.get_clock();
-                                    if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
-                                        for d in eligible.iter_mut() {
-                                            if d.status == DownloadStatus::Paused {
-                                                d.status = DownloadStatus::Queued;
-                                                d.speed_bps = 0;
-                                                d.eta_secs = None;
-                                                let _ = self.db.upsert_download(d, None);
-                                                self.emit_upserted(d.clone());
-                                            }
-                                        }
-                                        return Ok(serde_json::json!({ "ok": true }));
-                                    }
-                                }
-                            }
-                        }
-
-                        let mut spawned_count = 0;
-                        for d in eligible.iter_mut() {
-                            if spawned_count < slots && !controls.contains_key(&d.id) {
-                                spawned_count += 1;
-                                let gen = self
-                                    .next_worker_generation
-                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                let ctrl = JobControlHandle::new();
-                                controls.insert(
-                                    d.id.clone(),
-                                    ActiveWorker {
-                                        generation: gen,
-                                        ctrl: ctrl.clone(),
-                                        stopping: false,
-                                        relaunch_on_exit: false,
-                                    },
-                                );
-                                d.status = DownloadStatus::Downloading;
-                                let _ = self.db.upsert_download(d, None);
-                                self.emit_upserted(d.clone());
-                                to_spawn.push((d.id.clone(), gen, ctrl));
-                            } else if d.status == DownloadStatus::Paused {
-                                d.status = DownloadStatus::Queued;
-                                d.speed_bps = 0;
-                                d.eta_secs = None;
-                                let _ = self.db.upsert_download(d, None);
-                                self.emit_upserted(d.clone());
-                            }
-                        }
-                    }
-
-                    for (id, gen, ctrl) in to_spawn {
-                        let mgr = Arc::clone(self);
-                        tokio::spawn(async move {
-                            let _ = mgr.execute_download_task(id, gen, ctrl).await;
-                        });
-                    }
-                }
+                self.start_queue_internal(&queue_id);
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::StopQueue { queue_id } => {
-                self.set_queue_stopped(&queue_id, true);
-                let all = self.db.list_downloads().unwrap_or_default();
-                let q_ids: HashSet<DownloadId> = all
-                    .iter()
-                    .filter(|d| d.queue_id.as_deref() == Some(&queue_id))
-                    .map(|d| d.id.clone())
-                    .collect();
-
-                {
-                    let mut controls = self.active_controls.lock();
-                    for (id, worker) in controls.iter_mut() {
-                        if q_ids.contains(id) {
-                            worker.stopping = true;
-                            worker.relaunch_on_exit = false;
-                            worker.ctrl.pause();
-                        }
-                    }
-                }
-
-                for mut d in all {
-                    if d.queue_id.as_deref() == Some(queue_id.as_str())
-                        && (d.status == DownloadStatus::Downloading
-                            || d.status == DownloadStatus::Retrying)
-                    {
-                        d.status = DownloadStatus::Paused;
-                        d.speed_bps = 0;
-                        d.eta_secs = None;
-                        let _ = self.safe_upsert_download(&d, None);
-                        self.emit_upserted(d.clone());
-                        self.batcher.record_diff(ProgressDiff {
-                            id: d.id.clone(),
-                            revision: self.next_revision(&d.id),
-                            downloaded: d.downloaded,
-                            size: d.size,
-                            speed_bps: 0,
-                            eta_secs: None,
-                            status: DownloadStatus::Paused,
-                            error: None,
-                            segments: Vec::new(),
-                        });
-                    }
-                }
+                self.stop_queue_internal(&queue_id);
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::UpsertSchedule(s) => {

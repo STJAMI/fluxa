@@ -127,20 +127,37 @@ pub fn is_schedule_active(sched: &ScheduleConfig, clock: &dyn Clock) -> bool {
         return false;
     }
     let day = clock.now_weekday_sun0();
-    if !sched.days_of_week.contains(&day) {
-        return false;
-    }
     let now = clock.now_hh_mm();
+    let Some(now_t) = NaiveTime::from_hms_opt(now.0 as u32, now.1 as u32, 0) else {
+        return false;
+    };
+    let Some(start_t) = parse_hh_mm(&sched.start_time) else {
+        return false;
+    };
+
     match &sched.stop_time {
-        Some(stop) if !stop.is_empty() => is_time_in_window(now, &sched.start_time, stop),
+        Some(stop) if !stop.trim().is_empty() => {
+            let Some(stop_t) = parse_hh_mm(stop) else {
+                return false;
+            };
+            if start_t <= stop_t {
+                sched.days_of_week.contains(&day) && now_t >= start_t && now_t < stop_t
+            } else {
+                // Overnight window (e.g., 22:00 to 06:00)
+                if now_t >= start_t {
+                    sched.days_of_week.contains(&day)
+                } else if now_t < stop_t {
+                    let prev_day = if day == 0 { 6 } else { day - 1 };
+                    sched.days_of_week.contains(&prev_day)
+                } else {
+                    false
+                }
+            }
+        }
         _ => {
-            let Some(start_t) = parse_hh_mm(&sched.start_time) else {
-                return false;
-            };
-            let Some(now_t) = NaiveTime::from_hms_opt(now.0 as u32, now.1 as u32, 0) else {
-                return false;
-            };
-            now_t == start_t
+            sched.days_of_week.contains(&day)
+                && now_t.hour() == start_t.hour()
+                && now_t.minute() == start_t.minute()
         }
     }
 }
@@ -202,6 +219,36 @@ impl PowerController for DryRunPower {
     fn set_prevent_sleep(&self, _prevent: bool) {}
 }
 
+#[derive(Debug, Clone)]
+pub struct MutableFakeClock {
+    pub day: Arc<parking_lot::RwLock<u8>>,
+    pub hh_mm: Arc<parking_lot::RwLock<(u8, u8)>>,
+}
+
+impl MutableFakeClock {
+    pub fn new(day: u8, hh_mm: (u8, u8)) -> Self {
+        Self {
+            day: Arc::new(parking_lot::RwLock::new(day)),
+            hh_mm: Arc::new(parking_lot::RwLock::new(hh_mm)),
+        }
+    }
+
+    pub fn set_time(&self, day: u8, hh_mm: (u8, u8)) {
+        *self.day.write() = day;
+        *self.hh_mm.write() = hh_mm;
+    }
+}
+
+impl Clock for MutableFakeClock {
+    fn now_weekday_sun0(&self) -> u8 {
+        *self.day.read()
+    }
+
+    fn now_hh_mm(&self) -> (u8, u8) {
+        *self.hh_mm.read()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +300,49 @@ mod tests {
             power.executed.lock().as_slice(),
             &[FinishScheduleAction::Sleep]
         );
+    }
+
+    #[test]
+    fn schedule_single_day_overnight_spans_midnight_correctly() {
+        // Monday night only (day 1), 22:00 to 06:00
+        let sched = ScheduleConfig {
+            id: "s_night".into(),
+            name: "Night Mon".into(),
+            start_time: "22:00".into(),
+            stop_time: Some("06:00".into()),
+            days_of_week: vec![1],
+            repeat: false,
+            action_on_finish: FinishScheduleAction::None,
+            speed_limit_during_bps: None,
+            enabled: true,
+        };
+
+        // Monday 23:00 -> Active (started tonight)
+        let clk_mon_night = FakeClock { day: 1, hh_mm: (23, 0) };
+        assert!(is_schedule_active(&sched, &clk_mon_night), "Monday 23:00 must be active");
+
+        // Tuesday 03:00 -> Active (spanned from Monday evening)
+        let clk_tue_morning = FakeClock { day: 2, hh_mm: (3, 0) };
+        assert!(is_schedule_active(&sched, &clk_tue_morning), "Tuesday 03:00 must be active from Monday night");
+
+        // Tuesday 07:00 -> Inactive (past 06:00 stop_time)
+        let clk_tue_after = FakeClock { day: 2, hh_mm: (7, 0) };
+        assert!(!is_schedule_active(&sched, &clk_tue_after), "Tuesday 07:00 must be inactive");
+
+        // Tuesday 23:00 -> Inactive (Tuesday night was not in days_of_week)
+        let clk_tue_night = FakeClock { day: 2, hh_mm: (23, 0) };
+        assert!(!is_schedule_active(&sched, &clk_tue_night), "Tuesday 23:00 must be inactive");
+    }
+
+    #[test]
+    fn test_chrono_weekday_sun0_parity() {
+        use chrono::Weekday;
+        assert_eq!(Weekday::Sun.num_days_from_sunday(), 0);
+        assert_eq!(Weekday::Mon.num_days_from_sunday(), 1);
+        assert_eq!(Weekday::Tue.num_days_from_sunday(), 2);
+        assert_eq!(Weekday::Wed.num_days_from_sunday(), 3);
+        assert_eq!(Weekday::Thu.num_days_from_sunday(), 4);
+        assert_eq!(Weekday::Fri.num_days_from_sunday(), 5);
+        assert_eq!(Weekday::Sat.num_days_from_sunday(), 6);
     }
 }

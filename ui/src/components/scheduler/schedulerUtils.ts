@@ -113,6 +113,10 @@ export function computeNextRunPreview(
         }
       }
     }
+  } else {
+    if (daysOfWeek.includes(currentDay) && currentMins === startMins) {
+      isActiveNow = true;
+    }
   }
 
   if (isActiveNow) {

@@ -1011,3 +1011,153 @@ async fn test_b8_delete_queue_moves_downloads_to_main_and_pumps_main() {
             .await;
     }
 }
+
+// ─── Test 9: Scheduled queue triggers at start time, unpauses, and triggers finish action ───
+//
+// All downloads in "Main Queue" with max_parallel = 2.
+// Schedule s_main configured: start_time = 15:30, stop_time = None, action_on_finish = ExitApp.
+// Downloads start as Paused (e.g. after PauseAll).
+// At 15:29: check_schedules() does nothing.
+// At 15:30: check_schedules() un-stops "main" and starts downloads up to max_parallel = 2.
+// When downloads finish, ScheduleCountdownStarted event is emitted for ExitApp.
+//
+// FAILS on old code because check_schedules() does nothing and downloads remain Paused.
+#[tokio::test]
+async fn test_b9_scheduled_queue_triggers_at_start_time_unpauses_and_executes_finish_action() {
+    use crate::scheduler::MutableFakeClock;
+    use fluxa_common::{CoreEvent, FinishScheduleAction, ScheduleConfig};
+
+    let server = TestServerHandle::start().await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = make_manager(&tmp);
+
+    // Set clock to Monday 15:29 (day 1 = Monday)
+    let fake_clock = Arc::new(MutableFakeClock::new(1, (15, 29)));
+    mgr.set_clock(fake_clock.clone());
+
+    // Schedule config: Monday only (day 1), start 15:30, no stop_time, finish action ExitApp
+    let sched_id = "s_main".to_string();
+    mgr.db
+        .upsert_schedule(&ScheduleConfig {
+            id: sched_id.clone(),
+            name: "Afternoon Schedule".into(),
+            start_time: "15:30".into(),
+            stop_time: None,
+            days_of_week: vec![1],
+            repeat: true,
+            action_on_finish: FinishScheduleAction::ExitApp,
+            speed_limit_during_bps: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    // Main queue with max_parallel = 2 and linked to schedule
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: "main".into(),
+        name: "Main Queue".into(),
+        max_parallel: 2,
+        schedule_id: Some(sched_id.clone()),
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+
+    let mut events = mgr.subscribe_events();
+
+    // Add 2 small downloads
+    let mut ids = Vec::new();
+    for i in 1..=2 {
+        let url = server.url(&format!("/range/1024?i={i}"));
+        let mut req = make_queued_req(&url, &format!("b9_{i}.bin"), &tmp);
+        req.queue_id = Some("main".into());
+        let item = mgr.add_download(req).await.unwrap();
+        ids.push(item.id);
+    }
+
+    // Make item 1 Paused and item 2 Queued, then call PauseAll to stop the queues
+    mgr.pause_download(&ids[0]).unwrap();
+    mgr.handle_command(CoreCommand::PauseAll).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let all_pre = mgr.db.list_downloads().unwrap();
+    let paused_count = all_pre
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some("main") && d.status == DownloadStatus::Paused)
+        .count();
+    let queued_count = all_pre
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some("main") && d.status == DownloadStatus::Queued)
+        .count();
+    assert_eq!((paused_count, queued_count), (1, 1), "Should have 1 Paused and 1 Queued download");
+
+    // Tick at 15:29: should NOT trigger
+    mgr.check_schedules();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (act_pre, _) = {
+        let all = mgr.db.list_downloads().unwrap();
+        let act = all
+            .iter()
+            .filter(|d| d.queue_id.as_deref() == Some("main") && d.status == DownloadStatus::Downloading)
+            .count();
+        let qd = all
+            .iter()
+            .filter(|d| d.queue_id.as_deref() == Some("main") && d.status == DownloadStatus::Queued)
+            .count();
+        (act, qd)
+    };
+    assert_eq!(act_pre, 0, "At 15:29 before start_time, 0 downloads should be active");
+
+    // Advance clock to 15:30 (start_time)
+    fake_clock.set_time(1, (15, 30));
+
+    // Tick schedule at 15:30
+    mgr.check_schedules();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Both downloads must have transitioned out of Paused (on old code, they are still Paused!)
+    let all_post = mgr.db.list_downloads().unwrap();
+    let still_paused = all_post
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some("main") && d.status == DownloadStatus::Paused)
+        .count();
+    assert_eq!(still_paused, 0, "Downloads must transition out of Paused when schedule triggers");
+
+    // Wait for completion and verify finish action event
+    let mut saw_finish_action = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(CoreEvent::ScheduleCountdownStarted { action, seconds_remaining })) => {
+                assert_eq!(action, FinishScheduleAction::ExitApp);
+                assert_eq!(seconds_remaining, 60);
+                saw_finish_action = true;
+                break;
+            }
+            _ => {
+                let all = mgr.db.list_downloads().unwrap();
+                let completed = all.iter().filter(|d| d.status == DownloadStatus::Completed).count();
+                if completed == 2 && !saw_finish_action {
+                    // Check if finish action triggered
+                    mgr.check_queue_finish_action("main");
+                }
+            }
+        }
+    }
+    assert!(saw_finish_action, "ScheduleCountdownStarted event must be emitted when scheduled queue finishes");
+
+    // Invariant: no duplicate worker tasks
+    let dups = mgr.duplicate_worker_spawns_detected();
+    assert_eq!(dups, 0, "No duplicate workers during scheduled execution");
+
+    // Cleanup
+    for id in ids {
+        let _ = mgr
+            .handle_command(CoreCommand::CancelDownload {
+                id,
+                delete_partial_file: false,
+            })
+            .await;
+    }
+}

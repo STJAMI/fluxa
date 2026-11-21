@@ -6,6 +6,7 @@ import {
   validateScheduleForm,
   computeNextRunPreview,
   isOvernightWindow,
+  DAY_NAMES,
 } from '../components/scheduler/schedulerUtils';
 import { coreClient } from '../lib/coreClient';
 
@@ -176,5 +177,16 @@ describe('SchedulerModal Component', () => {
     });
 
     dispatchSpy.mockRestore();
+  });
+
+  it('verifies days_of_week index mapping matches 0 = Sun .. 6 = Sat parity', () => {
+    expect(DAY_NAMES.map((d) => d.day)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(DAY_NAMES[0]).toEqual({ day: 0, label: 'Sun', full: 'Sunday' });
+    expect(DAY_NAMES[1]).toEqual({ day: 1, label: 'Mon', full: 'Monday' });
+    expect(DAY_NAMES[2]).toEqual({ day: 2, label: 'Tue', full: 'Tuesday' });
+    expect(DAY_NAMES[3]).toEqual({ day: 3, label: 'Wed', full: 'Wednesday' });
+    expect(DAY_NAMES[4]).toEqual({ day: 4, label: 'Thu', full: 'Thursday' });
+    expect(DAY_NAMES[5]).toEqual({ day: 5, label: 'Fri', full: 'Friday' });
+    expect(DAY_NAMES[6]).toEqual({ day: 6, label: 'Sat', full: 'Saturday' });
   });
 });
