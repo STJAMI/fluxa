@@ -18,3 +18,6 @@ pub use scheduler::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_queue_bugs;

@@ -51,6 +51,7 @@ pub struct CoreManager {
     pub retry_backoff_base_ms: Arc<parking_lot::RwLock<Option<u64>>>,
     pub chunk_stall_timeout_override: Arc<parking_lot::RwLock<Option<Duration>>>,
     cancelled_ids: Arc<Mutex<HashSet<DownloadId>>>,
+    stopped_queues: Arc<Mutex<HashSet<String>>>,
 }
 
 pub static TICKER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -132,6 +133,7 @@ impl CoreManager {
             retry_backoff_base_ms: Arc::new(parking_lot::RwLock::new(None)),
             chunk_stall_timeout_override: Arc::new(parking_lot::RwLock::new(None)),
             cancelled_ids: Arc::new(Mutex::new(HashSet::new())),
+            stopped_queues: Arc::new(Mutex::new(HashSet::new())),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -212,6 +214,18 @@ impl CoreManager {
 
     pub fn set_retry_backoff_base_ms(&self, ms: u64) {
         *self.retry_backoff_base_ms.write() = Some(ms);
+    }
+
+    pub fn is_queue_stopped(&self, queue_id: &str) -> bool {
+        self.stopped_queues.lock().contains(queue_id)
+    }
+
+    pub fn set_queue_stopped(&self, queue_id: &str, stopped: bool) {
+        if stopped {
+            self.stopped_queues.lock().insert(queue_id.to_string());
+        } else {
+            self.stopped_queues.lock().remove(queue_id);
+        }
     }
 
     /// Reconciles interrupted downloads on startup:
@@ -1221,6 +1235,9 @@ impl CoreManager {
     }
 
     pub fn pump_queue(self: &Arc<Self>, queue_id: &str) {
+        if self.is_queue_stopped(queue_id) {
+            return;
+        }
         let Ok(queues) = self.db.list_queues() else {
             return;
         };
@@ -1625,10 +1642,79 @@ impl CoreManager {
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::StartQueue { queue_id } => {
-                self.pump_queue(&queue_id);
+                self.set_queue_stopped(&queue_id, false);
+                let Ok(queues) = self.db.list_queues() else {
+                    return Ok(serde_json::json!({ "ok": true }));
+                };
+                let Some(q) = queues.into_iter().find(|q| q.id == queue_id) else {
+                    return Ok(serde_json::json!({ "ok": true }));
+                };
+                if let Ok(all) = self.db.list_downloads() {
+                    let active_ctrls = self.active_controls.lock();
+                    let active_in_q = all
+                        .iter()
+                        .filter(|d| {
+                            d.queue_id.as_deref() == Some(&queue_id)
+                                && (d.status == DownloadStatus::Downloading
+                                    || active_ctrls.contains_key(&d.id))
+                        })
+                        .count();
+                    drop(active_ctrls);
+
+                    let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
+                    let mut eligible: Vec<DownloadItem> = all
+                        .into_iter()
+                        .filter(|d| {
+                            d.queue_id.as_deref() == Some(&queue_id)
+                                && (d.status == DownloadStatus::Paused
+                                    || d.status == DownloadStatus::Queued)
+                        })
+                        .collect();
+
+                    if let Some(ref sched_id) = q.schedule_id {
+                        if let Ok(schedules) = self.db.list_schedules() {
+                            if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
+                                let clk = self.get_clock();
+                                if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
+                                    for d in eligible.iter_mut() {
+                                        if d.status == DownloadStatus::Paused {
+                                            d.status = DownloadStatus::Queued;
+                                            d.speed_bps = 0;
+                                            d.eta_secs = None;
+                                            let _ = self.db.upsert_download(d, None);
+                                            self.emit_upserted(d.clone());
+                                        }
+                                    }
+                                    return Ok(serde_json::json!({ "ok": true }));
+                                }
+                            }
+                        }
+                    }
+
+                    let mut to_spawn = Vec::new();
+                    for (idx, d) in eligible.iter_mut().enumerate() {
+                        if idx < slots {
+                            d.status = DownloadStatus::Downloading;
+                            let _ = self.db.upsert_download(d, None);
+                            self.emit_upserted(d.clone());
+                            to_spawn.push(d.id.clone());
+                        } else if d.status == DownloadStatus::Paused {
+                            d.status = DownloadStatus::Queued;
+                            d.speed_bps = 0;
+                            d.eta_secs = None;
+                            let _ = self.db.upsert_download(d, None);
+                            self.emit_upserted(d.clone());
+                        }
+                    }
+
+                    for id in to_spawn {
+                        self.spawn_download_worker(id);
+                    }
+                }
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::StopQueue { queue_id } => {
+                self.set_queue_stopped(&queue_id, true);
                 for d in self.db.list_downloads()? {
                     if d.queue_id.as_deref() == Some(queue_id.as_str())
                         && d.status == DownloadStatus::Downloading
