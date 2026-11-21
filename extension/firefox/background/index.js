@@ -1,0 +1,206 @@
+/**
+ * Fluxa WebExtension Background Service
+ * Coordinates with `fluxa-host.exe` via Native Messaging (`com.fluxa.host`).
+ */
+
+const NATIVE_HOST = 'com.fluxa.host';
+
+// In-memory state for Alt-key tracking
+let lastAltClickTimestamp = 0;
+let isAltKeyPressed = false;
+
+// Fallback compatibility for Firefox `browser` vs Chrome `chrome`
+const api = typeof browser !== 'undefined' ? browser : chrome;
+
+/**
+ * Loads extension configuration from local storage.
+ */
+async function getExtensionSettings() {
+  const defaults = {
+    autoCaptureEnabled: true,
+    minSizeBytes: 1024 * 1024, // 1 MB
+    capturedExtensions: (window.FluxaAutoCapture && window.FluxaAutoCapture.DEFAULT_EXTENSIONS) || [
+      '.zip', '.rar', '.7z', '.tar', '.gz', '.iso', '.exe', '.msi', '.bin',
+      '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.mp3', '.pdf'
+    ],
+    excludedDomains: [],
+    videoButtonEnabled: true,
+  };
+
+  try {
+    const stored = await api.storage.local.get(null);
+    return { ...defaults, ...stored };
+  } catch (err) {
+    return defaults;
+  }
+}
+
+/**
+ * Sends a typed frame to fluxa-host over Native Messaging.
+ */
+async function sendNativeHostMessage(message) {
+  try {
+    return await api.runtime.sendNativeMessage(NATIVE_HOST, message);
+  } catch (err) {
+    console.warn('[Fluxa] Native host messaging error:', err);
+    return { ok: false, error: 'host_unreachable', message: String(err) };
+  }
+}
+
+/**
+ * Handles incoming runtime messages from content scripts / popup.
+ */
+api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'ALT_KEY_STATE') {
+    isAltKeyPressed = Boolean(message.altKey);
+  } else if (message.type === 'ALT_CLICK_REGISTERED') {
+    lastAltClickTimestamp = message.timestamp || Date.now();
+  } else if (message.type === 'GET_STATUS') {
+    sendNativeHostMessage({ type: 'ping' }).then(sendResponse);
+    return true; // Keep message channel open for async response
+  }
+});
+
+/**
+ * Helper to fetch and serialize cookies for a given URL.
+ */
+async function getCookiesForUrl(url, cookieStoreId) {
+  try {
+    const query = { url };
+    if (cookieStoreId) {
+      query.storeId = cookieStoreId;
+    }
+    const cookies = await api.cookies.getAll(query);
+    if (window.FluxaAutoCapture && window.FluxaAutoCapture.serializeCookies) {
+      return window.FluxaAutoCapture.serializeCookies(cookies);
+    }
+    return cookies.map(c => `${c.name}=${c.value}`).join('; ');
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
+ * Auto-capture handler for browser.downloads.onCreated.
+ */
+api.downloads.onCreated.addListener(async (downloadItem) => {
+  const settings = await getExtensionSettings();
+
+  const altHeld = isAltKeyPressed || (Date.now() - lastAltClickTimestamp < 2500);
+
+  const captureOpts = {
+    enabled: settings.autoCaptureEnabled,
+    minSizeBytes: settings.minSizeBytes,
+    capturedExtensions: settings.capturedExtensions,
+    excludedDomains: settings.excludedDomains,
+    altKeyHeld: altHeld,
+  };
+
+  const shouldCapture = window.FluxaAutoCapture
+    ? window.FluxaAutoCapture.shouldCaptureDownload(downloadItem, captureOpts)
+    : false;
+
+  if (!shouldCapture) {
+    return;
+  }
+
+  // Fetch cookies for the download URL
+  const cookieHeader = await getCookiesForUrl(downloadItem.url, downloadItem.cookieStoreId);
+
+  // Extract filename safely
+  let fileName = downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : undefined;
+
+  const payload = {
+    type: 'add_download',
+    url: downloadItem.url,
+    filename: fileName,
+    referrer: downloadItem.referrer || undefined,
+    cookies: cookieHeader || undefined,
+    user_agent: navigator.userAgent,
+    size: downloadItem.fileSize > 0 ? downloadItem.fileSize : undefined,
+    auto_start: true,
+  };
+
+  // Forward to fluxa-host
+  const res = await sendNativeHostMessage(payload);
+
+  // SAFE FALLBACK: Only cancel browser download if host explicitly returns ok: true
+  if (res && res.ok) {
+    try {
+      await api.downloads.cancel(downloadItem.id);
+      await api.downloads.erase({ id: downloadItem.id });
+    } catch (err) {
+      // Ignored if download already finished or cancelled
+    }
+  } else {
+    console.warn('[Fluxa] Native host was unreachable or rejected capture; falling back to native browser download.', res);
+  }
+});
+
+/**
+ * Setup Context Menus.
+ */
+api.runtime.onInstalled.addListener(() => {
+  api.contextMenus.create({
+    id: 'fluxa-download-link',
+    title: 'Download with Fluxa',
+    contexts: ['link'],
+  });
+
+  api.contextMenus.create({
+    id: 'fluxa-download-media',
+    title: 'Download with Fluxa',
+    contexts: ['image', 'video', 'audio'],
+  });
+
+  api.contextMenus.create({
+    id: 'fluxa-download-page',
+    title: 'Download all links with Fluxa',
+    contexts: ['page', 'selection'],
+  });
+});
+
+/**
+ * Handle Context Menu clicks.
+ */
+api.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === 'fluxa-download-link' || info.menuItemId === 'fluxa-download-media') {
+    const targetUrl = info.linkUrl || info.srcUrl;
+    if (!targetUrl) return;
+
+    const cookieHeader = await getCookiesForUrl(targetUrl, tab ? tab.cookieStoreId : undefined);
+
+    await sendNativeHostMessage({
+      type: 'add_download',
+      url: targetUrl,
+      referrer: tab ? tab.url : undefined,
+      cookies: cookieHeader || undefined,
+      user_agent: navigator.userAgent,
+      show_dialog: true,
+    });
+  } else if (info.menuItemId === 'fluxa-download-page') {
+    if (!tab || !tab.id) return;
+
+    try {
+      // Collect all links from the page
+      const results = await api.tabs.executeScript(tab.id, {
+        code: `Array.from(document.querySelectorAll('a[href]')).map(a => a.href).filter(h => h.startsWith('http://') || h.startsWith('https://'))`,
+      });
+
+      const urls = results && results[0] ? Array.from(new Set(results[0])) : [];
+      if (urls.length === 0) return;
+
+      const cookieHeader = await getCookiesForUrl(tab.url, tab.cookieStoreId);
+
+      await sendNativeHostMessage({
+        type: 'batch_add_downloads',
+        urls: urls.slice(0, 500),
+        referrer: tab.url,
+        cookies: cookieHeader || undefined,
+        page_url: tab.url,
+      });
+    } catch (err) {
+      console.warn('[Fluxa] Error gathering page links for batch download:', err);
+    }
+  }
+});
