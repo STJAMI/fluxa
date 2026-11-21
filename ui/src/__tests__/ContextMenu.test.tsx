@@ -134,4 +134,67 @@ describe('ContextMenu multi-select operations', () => {
     // Assert context menu shows single-item label
     expect(screen.getByText('Move to Queue')).toBeInTheDocument();
   });
+
+  it('hovering Move to Queue opens submenu and moving pointer from trigger -> leave -> submenu within grace window keeps submenu open without clicking', async () => {
+    vi.useFakeTimers();
+
+    useFluxaStore.setState({ selectedIds: ['dl-1'] });
+    const item1 = useFluxaStore.getState().downloads['dl-1']!;
+    render(
+      <DownloadRow
+        item={item1}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    // Open context menu
+    const row = screen.getByTestId('download-row-dl-1');
+    fireEvent.contextMenu(row);
+
+    // 1. Hover Move to Queue trigger
+    const moveTrigger = screen.getByText('Move to Queue').closest('div[class*="relative"]')!;
+    fireEvent.mouseEnter(moveTrigger);
+
+    // Submenu is open
+    expect(screen.getByRole('button', { name: /Night Queue/i })).toBeInTheDocument();
+
+    // 2. Mouse leaves the trigger toward submenu
+    fireEvent.mouseLeave(moveTrigger);
+
+    // Within grace window (e.g. 50ms), submenu must STILL be open
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(screen.getByRole('button', { name: /Night Queue/i })).toBeInTheDocument();
+
+    // 3. Pointer enters submenu within grace window
+    const submenu = screen.getByTestId('queue-submenu');
+    fireEvent.mouseEnter(submenu);
+
+    // Advance beyond initial grace window (e.g. 250ms)
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+
+    // Submenu must still be open
+    expect(screen.getByRole('button', { name: /Night Queue/i })).toBeInTheDocument();
+
+    // 4. Mouse leaves submenu
+    fireEvent.mouseLeave(submenu);
+
+    // After grace window (200ms), submenu closes
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.queryByRole('button', { name: /Night Queue/i })).not.toBeInTheDocument();
+
+    vi.useRealTimers();
+  });
 });

@@ -43,8 +43,28 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onDelete,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
+  const submenuCloseTimerRef = useRef<NodeJS.Timeout | null>(null);
   const [copied, setCopied] = React.useState(false);
   const [showQueueSubmenu, setShowQueueSubmenu] = useState(false);
+
+  const clearCloseTimer = () => {
+    if (submenuCloseTimerRef.current) {
+      clearTimeout(submenuCloseTimerRef.current);
+      submenuCloseTimerRef.current = null;
+    }
+  };
+
+  const scheduleCloseSubmenu = () => {
+    clearCloseTimer();
+    submenuCloseTimerRef.current = setTimeout(() => {
+      setShowQueueSubmenu(false);
+    }, 180);
+  };
+
+  const openSubmenu = () => {
+    clearCloseTimer();
+    setShowQueueSubmenu(true);
+  };
 
   const queues = useFluxaStore((s) => s.queues);
   const activeFilter = useFluxaStore((s) => s.activeFilter);
@@ -114,6 +134,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     document.addEventListener('mousedown', handleClickOutside);
     document.addEventListener('keydown', handleKeyDown, true);
     return () => {
+      clearCloseTimer();
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
@@ -279,10 +300,15 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       {/* Move to Queue */}
       <div
         className="relative"
-        onMouseEnter={() => setShowQueueSubmenu(true)}
-        onMouseLeave={() => setShowQueueSubmenu(false)}
+        onMouseEnter={openSubmenu}
+        onMouseLeave={scheduleCloseSubmenu}
       >
         <button
+          onClick={(e) => {
+            e.stopPropagation();
+            clearCloseTimer();
+            setShowQueueSubmenu((prev) => !prev);
+          }}
           className="w-full flex items-center justify-between px-3 py-1.5 text-content-primary hover:bg-surface-hover hover:text-accent-primary transition-colors text-left"
         >
           <div className="flex items-center gap-2.5">
@@ -293,28 +319,37 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         </button>
 
         {showQueueSubmenu && (
-          <div className="absolute left-full top-0 ml-1 w-48 glass-panel shadow-glass rounded-control py-1 border border-border z-50">
-            {queues.map((q) => {
-              const allInQ = targetIds.every((id) => downloads[id]?.queue_id === q.id);
-              return (
-                <button
-                  key={q.id}
-                  disabled={allInQ}
-                  onClick={async () => {
-                    await Promise.all(targetIds.map((id) => moveDownloadToQueue(id, q.id)));
-                    onClose();
-                  }}
-                  className={`w-full flex items-center justify-between px-3 py-1.5 text-left text-xs transition-colors ${
-                    allInQ
-                      ? 'text-accent-primary font-semibold bg-accent-primary/10'
-                      : 'text-content-primary hover:bg-surface-hover hover:text-accent-primary'
-                  }`}
-                >
-                  <span className="truncate">{q.name}</span>
-                  {allInQ && <Check className="w-3 h-3 shrink-0" />}
-                </button>
-              );
-            })}
+          <div
+            data-testid="queue-submenu"
+            onMouseEnter={openSubmenu}
+            onMouseLeave={scheduleCloseSubmenu}
+            className="absolute left-full top-0 pl-1 -mt-1 w-48 z-50 pointer-events-auto"
+          >
+            {/* Seamless bridge preventing hover drop between parent and submenu */}
+            <div className="absolute -left-2 top-0 bottom-0 w-3 pointer-events-auto" />
+            <div className="glass-panel shadow-glass rounded-control py-1 border border-border">
+              {queues.map((q) => {
+                const allInQ = targetIds.every((id) => downloads[id]?.queue_id === q.id);
+                return (
+                  <button
+                    key={q.id}
+                    disabled={allInQ}
+                    onClick={async () => {
+                      await Promise.all(targetIds.map((id) => moveDownloadToQueue(id, q.id)));
+                      onClose();
+                    }}
+                    className={`w-full flex items-center justify-between px-3 py-1.5 text-left text-xs transition-colors ${
+                      allInQ
+                        ? 'text-accent-primary font-semibold bg-accent-primary/10'
+                        : 'text-content-primary hover:bg-surface-hover hover:text-accent-primary'
+                    }`}
+                  >
+                    <span className="truncate">{q.name}</span>
+                    {allInQ && <Check className="w-3 h-3 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
       </div>
