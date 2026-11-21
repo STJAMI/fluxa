@@ -379,7 +379,14 @@ impl CoreManager {
             );
             return Ok(());
         }
-        self.db.upsert_download(item, cookies)
+        let mut item = item.clone();
+        if let Ok(existing) = self.db.list_downloads() {
+            if let Some(cur) = existing.into_iter().find(|d| d.id == item.id) {
+                item.queue_id = cur.queue_id;
+                item.created_at = cur.created_at;
+            }
+        }
+        self.db.upsert_download(&item, cookies)
     }
 
     pub fn set_chunk_stall_timeout(&self, timeout: Option<Duration>) {
@@ -389,6 +396,12 @@ impl CoreManager {
     pub fn emit_upserted(&self, mut item: DownloadItem) {
         if self.is_cancelled_or_deleted(&item.id) {
             return;
+        }
+        if let Ok(existing) = self.db.list_downloads() {
+            if let Some(cur) = existing.into_iter().find(|d| d.id == item.id) {
+                item.queue_id = cur.queue_id;
+                item.created_at = cur.created_at;
+            }
         }
         item.revision = self.next_revision(&item.id);
         self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
@@ -862,6 +875,13 @@ impl CoreManager {
 
             self.active_controls.lock().remove(&id);
 
+            if let Ok(all) = self.db.list_downloads() {
+                if let Some(cur) = all.into_iter().find(|d| d.id == id) {
+                    item.queue_id = cur.queue_id;
+                    item.created_at = cur.created_at;
+                }
+            }
+
             if self.is_cancelled_or_deleted(&id)
                 || ctrl.is_cancelled()
                 || matches!(outcome_res, Err(FluxaError::Cancelled))
@@ -1087,6 +1107,12 @@ impl CoreManager {
     ) -> FluxaResult<()> {
         if self.is_cancelled_or_deleted(&item.id) {
             return Ok(());
+        }
+        if let Ok(all) = self.db.list_downloads() {
+            if let Some(cur) = all.into_iter().find(|d| d.id == item.id) {
+                item.queue_id = cur.queue_id;
+                item.created_at = cur.created_at;
+            }
         }
         let settings = self.db.load_settings()?;
 

@@ -365,3 +365,173 @@ async fn test_b3_update_queue_lower_max_parallel_reduces_active() {
             .await;
     }
 }
+
+// ─── Test 4: Preserves custom queue when lowering max_parallel ───────────────
+//
+// Add 3 downloads in "main", move all 3 to custom queue "new", run with
+// max_parallel=2, then lower max_parallel to 1. All 3 must remain in queue "new"
+// in DB and events (0 in "main"). Also moving an actively downloading item from
+// "main" to "new" and pausing it must keep queue_id = "new".
+//
+// FAILS on old code because the running worker has a stale DownloadItem with
+// queue_id="main" and overwrites SQLite / emits DownloadUpserted with "main"
+// when requeued or paused.
+
+#[tokio::test]
+async fn test_b4_move_to_queue_preserves_custom_queue_when_lowering_max_parallel() {
+    use std::sync::atomic::Ordering;
+
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(500, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = make_manager(&tmp);
+
+    let qid_new = "new".to_string();
+    mgr.db
+        .upsert_queue(&QueueConfig {
+            id: qid_new.clone(),
+            name: "New Queue".into(),
+            max_parallel: 2,
+            schedule_id: None,
+            speed_limit_bps: None,
+        })
+        .unwrap();
+
+    let mut event_rx = mgr.event_tx.subscribe();
+
+    // 1. Add 3 downloads in "main" with StartNow so workers start with queue_id="main"
+    let mut ids = Vec::new();
+    for i in 1..=3 {
+        let url = server.url(&format!("/range/1048576?i={i}"));
+        let mut req = make_queued_req(&url, &format!("b4_{i}.bin"), &tmp);
+        req.queue_id = Some("main".to_string());
+        req.start_mode = StartMode::StartNow;
+        let item = mgr.add_download(req).await.unwrap();
+        ids.push(item.id);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 2. Move all 3 actively downloading items to custom queue "new" via MoveDownloadToQueue
+    for id in &ids {
+        mgr.handle_command(CoreCommand::MoveDownloadToQueue {
+            id: id.clone(),
+            queue_id: qid_new.clone(),
+        })
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Drain events up to move
+    while event_rx.try_recv().is_ok() {}
+
+    // Assert in DB that all 3 are in "new"
+    for id in &ids {
+        let d = mgr.db.list_downloads().unwrap().into_iter().find(|x| &x.id == id).unwrap();
+        assert_eq!(d.queue_id.as_deref(), Some("new"));
+    }
+
+    // 3. Lower max_parallel from 2 to 1 on queue "new"
+    // This will requeue/pause excess running downloads.
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: qid_new.clone(),
+        name: "New Queue".into(),
+        max_parallel: 1,
+        schedule_id: None,
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Check DB: ALL 3 must remain in queue "new", 0 in "main"
+    let all_after = mgr.db.list_downloads().unwrap();
+    let in_main = all_after.iter().filter(|d| d.queue_id.as_deref() == Some("main")).count();
+    let in_new = all_after.iter().filter(|d| d.queue_id.as_deref() == Some("new")).count();
+    assert_eq!(in_main, 0, "No downloads should have reverted to 'main', found {in_main}");
+    assert_eq!(in_new, 3, "All 3 downloads must remain in 'new', found {in_new}");
+
+    // Also drain events and ensure no DownloadUpserted event emitted queue_id == "main"
+    while let Ok(evt) = event_rx.try_recv() {
+        if let fluxa_common::CoreEvent::DownloadUpserted(item) = evt {
+            if ids.contains(&item.id) {
+                assert_ne!(
+                    item.queue_id.as_deref(),
+                    Some("main"),
+                    "Emitted DownloadUpserted reverted to 'main' for id {}",
+                    item.id
+                );
+            }
+        }
+    }
+
+    // 4. Test moving actively downloading items from "main" to "new" and pausing/requeueing/completing:
+    // Case A: actively downloading item moved to "new" and paused
+    let url4 = server.url("/range/1048576?i=4");
+    let mut req4 = make_queued_req(&url4, "b4_4.bin", &tmp);
+    req4.queue_id = Some("main".to_string());
+    req4.start_mode = StartMode::StartNow;
+    let item4 = mgr.add_download(req4).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    mgr.handle_command(CoreCommand::MoveDownloadToQueue {
+        id: item4.id.clone(),
+        queue_id: qid_new.clone(),
+    })
+    .await
+    .unwrap();
+    mgr.handle_command(CoreCommand::PauseDownload { id: item4.id.clone() })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let d4 = mgr.db.list_downloads().unwrap().into_iter().find(|x| x.id == item4.id).unwrap();
+    assert_eq!(d4.queue_id.as_deref(), Some("new"), "item4 must still be in 'new' after pause");
+
+    // Case B: actively downloading item moved to "new" and requeued
+    let url5 = server.url("/range/1048576?i=5");
+    let mut req5 = make_queued_req(&url5, "b4_5.bin", &tmp);
+    req5.queue_id = Some("main".to_string());
+    req5.start_mode = StartMode::StartNow;
+    let item5 = mgr.add_download(req5).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    mgr.handle_command(CoreCommand::MoveDownloadToQueue {
+        id: item5.id.clone(),
+        queue_id: qid_new.clone(),
+    })
+    .await
+    .unwrap();
+    let _ = mgr.requeue_download(&item5.id);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let d5 = mgr.db.list_downloads().unwrap().into_iter().find(|x| x.id == item5.id).unwrap();
+    assert_eq!(d5.queue_id.as_deref(), Some("new"), "item5 must still be in 'new' after requeue");
+
+    // Case C: actively downloading item moved to "new" and allowed to complete
+    // Use smaller file (65536) with low throttle so it completes quickly
+    let url6 = server.url("/range/65536?i=6");
+    let mut req6 = make_queued_req(&url6, "b4_6.bin", &tmp);
+    req6.queue_id = Some("main".to_string());
+    req6.start_mode = StartMode::StartNow;
+    let item6 = mgr.add_download(req6).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    mgr.handle_command(CoreCommand::MoveDownloadToQueue {
+        id: item6.id.clone(),
+        queue_id: qid_new.clone(),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let d6 = mgr.db.list_downloads().unwrap().into_iter().find(|x| x.id == item6.id).unwrap();
+    assert_eq!(d6.queue_id.as_deref(), Some("new"), "item6 must still be in 'new' after completion");
+
+    // Cleanup
+    for id in ids {
+        let _ = mgr.handle_command(CoreCommand::CancelDownload { id, delete_partial_file: false }).await;
+    }
+    let _ = mgr.handle_command(CoreCommand::CancelDownload { id: item4.id, delete_partial_file: false }).await;
+    let _ = mgr.handle_command(CoreCommand::CancelDownload { id: item5.id, delete_partial_file: false }).await;
+    let _ = mgr.handle_command(CoreCommand::CancelDownload { id: item6.id, delete_partial_file: false }).await;
+}
