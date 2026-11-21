@@ -30,7 +30,7 @@ export const AddDownloadDialog: React.FC = () => {
   const [fileName, setFileName] = useState('');
   const [destinationDir, setDestinationDir] = useState(settings.default_download_dir);
   const [categoryId, setCategoryId] = useState('cat-other');
-  const [queueId, setQueueId] = useState<string | null>(null);
+  const [queueId, setQueueId] = useState<string | null>(settings.default_queue_id || 'main');
   const [connections, setConnections] = useState(settings.default_connections || 8);
   const [startMode, setStartMode] = useState<StartMode>('start_now');
   const [checksumAlgo, setChecksumAlgo] = useState<ChecksumAlgo>('sha256');
@@ -66,6 +66,7 @@ export const AddDownloadDialog: React.FC = () => {
 
     setDestinationDir(settings.default_download_dir);
     setConnections(settings.default_connections || 8);
+    setQueueId(settings.default_queue_id || 'main');
 
     const tryReadClipboard = async () => {
       try {

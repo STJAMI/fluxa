@@ -149,6 +149,10 @@ describe('DetailDrawer Post-Actions', () => {
     const dispatchSpy = vi.spyOn(coreClient, 'dispatch');
     render(<DetailDrawer />);
 
+    // Switch to meta tab where post-download action is configured
+    const metaTab = screen.getByTestId('tab-meta');
+    fireEvent.click(metaTab);
+
     const select = screen.getByTestId('drawer-post-action-select');
     expect(select).toBeInTheDocument();
     expect(select).toHaveValue('none');

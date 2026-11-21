@@ -199,6 +199,8 @@ export interface AppSettings {
   torrent_seeding_ratio_limit?: number | null;
   torrent_seeding_minutes_limit?: number | null;
   max_network_retries: number;
+  default_queue_id?: string;
+  default_post_queue_action?: FinishScheduleAction;
 }
 
 export interface DownloadItem {

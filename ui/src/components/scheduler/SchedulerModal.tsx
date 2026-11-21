@@ -48,6 +48,19 @@ export const SchedulerModal: React.FC = () => {
     }
   }, [open, activeQueueId, queues]);
 
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSchedulerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [open, setSchedulerOpen]);
+
   // When selected queue changes, populate form from its linked schedule
   useEffect(() => {
     const q = queues.find((item) => item.id === selectedQueueId);
@@ -202,6 +215,8 @@ export const SchedulerModal: React.FC = () => {
             </div>
             <label className="relative inline-flex items-center cursor-pointer">
               <input
+                id="schedule-enable-toggle"
+                aria-label="Enable queue schedule"
                 type="checkbox"
                 data-testid="schedule-enable-toggle"
                 checked={enabled}
@@ -241,6 +256,7 @@ export const SchedulerModal: React.FC = () => {
                 <label className="flex items-center gap-1 text-[11px] text-content-muted cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label="Limit schedule window"
                     checked={hasStopTime}
                     onChange={(e) => setHasStopTime(e.target.checked)}
                     className="rounded"
@@ -269,7 +285,7 @@ export const SchedulerModal: React.FC = () => {
           {hasStopTime && isOvernight && (
             <div
               data-testid="overnight-window-banner"
-              className="p-2.5 rounded-control bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 flex items-center gap-2"
+              className="p-2.5 rounded-control bg-indigo-500/10 border border-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center gap-2"
             >
               <Moon className="w-4 h-4 shrink-0" />
               <span>

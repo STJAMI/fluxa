@@ -481,6 +481,10 @@ fn default_max_network_retries() -> u8 {
     5
 }
 
+fn default_queue_id() -> String {
+    "main".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub default_download_dir: String,
@@ -511,6 +515,10 @@ pub struct AppSettings {
     pub torrent_seeding_minutes_limit: Option<u32>,
     #[serde(default = "default_max_network_retries")]
     pub max_network_retries: u8,
+    #[serde(default = "default_queue_id")]
+    pub default_queue_id: String,
+    #[serde(default)]
+    pub default_post_queue_action: FinishScheduleAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

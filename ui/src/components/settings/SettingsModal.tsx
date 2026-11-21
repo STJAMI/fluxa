@@ -19,6 +19,7 @@ import { APP_NAME, APP_VERSION } from '../../lib/brand.gen';
 
 export const SettingsModal: React.FC = () => {
   const settings = useFluxaStore((s) => s.settings);
+  const queues = useFluxaStore((s) => s.queues);
   const settingsOpen = useFluxaStore((s) => s.settingsOpen);
   const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
   const setTheme = useFluxaStore((s) => s.setTheme);
@@ -228,6 +229,54 @@ export const SettingsModal: React.FC = () => {
                     />
                     <span className="text-content-primary">Monitor clipboard for downloadable URLs</span>
                   </label>
+                </div>
+
+                {/* Default Queue & Default Post-Queue Action */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border">
+                  <div>
+                    <label htmlFor="settings-default-queue" className="block text-content-secondary font-medium mb-1">
+                      Default Queue
+                    </label>
+                    <select
+                      id="settings-default-queue"
+                      data-testid="settings-default-queue"
+                      value={localSettings.default_queue_id || 'main'}
+                      onChange={(e) => setLocalSettings({ ...localSettings, default_queue_id: e.target.value })}
+                      className="w-full glass-input text-xs bg-surface text-content-primary"
+                    >
+                      {queues.map((q) => (
+                        <option key={q.id} value={q.id} className="bg-base text-content-primary">
+                          {q.name}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="text-[10px] text-content-muted">Target queue for incoming downloads.</span>
+                  </div>
+
+                  <div>
+                    <label htmlFor="settings-default-post-action" className="block text-content-secondary font-medium mb-1">
+                      Default Post-Queue Action
+                    </label>
+                    <select
+                      id="settings-default-post-action"
+                      data-testid="settings-default-post-action"
+                      value={localSettings.default_post_queue_action?.type || 'none'}
+                      onChange={(e) =>
+                        setLocalSettings({
+                          ...localSettings,
+                          default_post_queue_action: { type: e.target.value as any },
+                        })
+                      }
+                      className="w-full glass-input text-xs bg-surface text-content-primary"
+                    >
+                      <option value="none" className="bg-base text-content-primary">None (Keep running)</option>
+                      <option value="exit_app" className="bg-base text-content-primary">Exit Fluxa</option>
+                      <option value="sleep" className="bg-base text-content-primary">Sleep PC</option>
+                      <option value="hibernate" className="bg-base text-content-primary">Hibernate PC</option>
+                      <option value="shutdown" className="bg-base text-content-primary">Shut down PC</option>
+                    </select>
+                    <span className="text-[10px] text-content-muted">Default power action for new queue schedules.</span>
+                  </div>
                 </div>
               </div>
             )}

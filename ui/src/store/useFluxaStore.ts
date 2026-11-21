@@ -215,6 +215,8 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     language: 'en',
     onboarding_completed: true,
     max_network_retries: 5,
+    default_queue_id: 'main',
+    default_post_queue_action: { type: 'none' },
   },
   stats: [],
   toasts: [],

@@ -194,11 +194,21 @@ export const DetailDrawer: React.FC = () => {
   };
 
   const handleSaveMeta = async () => {
+    const post_action: PostDownloadAction =
+      postActionType === 'open_file'
+        ? { type: 'open_file' }
+        : postActionType === 'open_folder'
+        ? { type: 'open_folder' }
+        : postActionType === 'rename_by_template'
+        ? { type: 'rename_by_template', value: renameTemplate.trim() || '{name}.{ext}' }
+        : { type: 'none' };
+
     await coreClient.dispatch('update_download_meta', {
       id: item.id,
       tags,
       rating,
       notes,
+      post_action,
     });
     setMetaSaved(true);
     setTimeout(() => setMetaSaved(false), 1500);
@@ -425,83 +435,6 @@ export const DetailDrawer: React.FC = () => {
                 </div>
               </div>
 
-              {/* Post-Download Action */}
-              <div className="pt-2 border-t border-border space-y-2">
-                <label htmlFor="drawer-post-action-select" className="block text-content-muted font-medium">
-                  On Completion
-                </label>
-                <select
-                  id="drawer-post-action-select"
-                  data-testid="drawer-post-action-select"
-                  value={postActionType}
-                  onChange={(e) => {
-                    const val = e.target.value as typeof postActionType;
-                    setPostActionType(val);
-                    handleSavePostAction(val);
-                  }}
-                  className="w-full glass-input text-xs bg-surface text-content-primary"
-                >
-                  <option value="none" className="bg-base text-content-primary">None (Keep in destination)</option>
-                  <option value="open_file" className="bg-base text-content-primary">Open file</option>
-                  <option value="open_folder" className="bg-base text-content-primary">Open folder</option>
-                  <option value="rename_by_template" className="bg-base text-content-primary">Rename with template</option>
-                </select>
-
-                {postActionType === 'rename_by_template' && (
-                  <div data-testid="drawer-rename-template-container" className="p-2.5 rounded-control bg-surface border border-border space-y-2 mt-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-semibold text-content-primary">Rename Template</span>
-                      <span className="text-[10px] text-content-muted">Click token to append</span>
-                    </div>
-                    <div className="flex gap-1.5">
-                      <input
-                        id="drawer-rename-template-input"
-                        data-testid="drawer-rename-template-input"
-                        type="text"
-                        value={renameTemplate}
-                        onChange={(e) => setRenameTemplate(e.target.value)}
-                        onBlur={() => handleSavePostAction()}
-                        placeholder="{name}_{date}.{ext}"
-                        className="flex-1 glass-input text-xs font-mono"
-                      />
-                      <button
-                        type="button"
-                        data-testid="drawer-save-template-btn"
-                        onClick={() => handleSavePostAction()}
-                        className="px-2 py-1 rounded bg-accent-primary text-white font-medium text-[11px] hover:bg-accent-primary/90"
-                      >
-                        Apply
-                      </button>
-                    </div>
-                    {/* Token Chips */}
-                    <div className="flex flex-wrap gap-1">
-                      {RENAME_TEMPLATE_TOKENS.map((t) => (
-                        <button
-                          key={t.token}
-                          type="button"
-                          title={t.description}
-                          onClick={() => {
-                            const updated = renameTemplate + t.token;
-                            setRenameTemplate(updated);
-                            handleSavePostAction(undefined, updated);
-                          }}
-                          className="px-1.5 py-0.5 rounded bg-surface-hover hover:bg-accent-primary/20 hover:text-accent-primary border border-border text-[10px] font-mono text-content-secondary transition-colors"
-                        >
-                          {t.token}
-                        </button>
-                      ))}
-                    </div>
-                    {/* Live Preview */}
-                    <div className="p-2 rounded bg-surface-active/50 border border-border/80 flex items-center justify-between text-[11px]">
-                      <span className="text-content-muted">Live Preview:</span>
-                      <span data-testid="drawer-rename-template-preview" className="font-mono font-medium text-accent-primary truncate max-w-[220px]">
-                        {expandRenameTemplate(renameTemplate, item.file_name, item.url, item.category_id)}
-                      </span>
-                    </div>
-                  </div>
-                )}
-              </div>
-
               <div className="grid grid-cols-2 gap-2 pt-1 border-t border-border">
                 <div>Created: <span className="text-content-primary">{formatDate(item.created_at)}</span></div>
                 <div>Mode: <span className="text-content-primary uppercase font-mono">{item.mode}</span></div>
@@ -679,6 +612,83 @@ export const DetailDrawer: React.FC = () => {
             <span className="text-[11px] font-semibold text-content-muted uppercase tracking-wider block">
               Organization & Notes
             </span>
+
+            {/* Post-Download Action */}
+            <div className="space-y-2">
+              <label htmlFor="drawer-post-action-select" className="block text-[11px] text-content-muted font-medium">
+                On Completion
+              </label>
+              <select
+                id="drawer-post-action-select"
+                data-testid="drawer-post-action-select"
+                value={postActionType}
+                onChange={(e) => {
+                  const val = e.target.value as typeof postActionType;
+                  setPostActionType(val);
+                  handleSavePostAction(val);
+                }}
+                className="w-full glass-input text-xs bg-surface text-content-primary"
+              >
+                <option value="none" className="bg-base text-content-primary">None (Keep in destination)</option>
+                <option value="open_file" className="bg-base text-content-primary">Open file</option>
+                <option value="open_folder" className="bg-base text-content-primary">Open folder</option>
+                <option value="rename_by_template" className="bg-base text-content-primary">Rename with template</option>
+              </select>
+
+              {postActionType === 'rename_by_template' && (
+                <div data-testid="drawer-rename-template-container" className="p-2.5 rounded-control bg-surface border border-border space-y-2 mt-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-content-primary">Rename Template</span>
+                    <span className="text-[10px] text-content-muted">Click token to append</span>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      id="drawer-rename-template-input"
+                      data-testid="drawer-rename-template-input"
+                      type="text"
+                      value={renameTemplate}
+                      onChange={(e) => setRenameTemplate(e.target.value)}
+                      onBlur={() => handleSavePostAction()}
+                      placeholder="{name}_{date}.{ext}"
+                      className="flex-1 glass-input text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      data-testid="drawer-save-template-btn"
+                      onClick={() => handleSavePostAction()}
+                      className="px-2 py-1 rounded bg-accent-primary text-white font-medium text-[11px] hover:bg-accent-primary/90"
+                    >
+                      Apply
+                    </button>
+                  </div>
+                  {/* Token Chips */}
+                  <div className="flex flex-wrap gap-1">
+                    {RENAME_TEMPLATE_TOKENS.map((t) => (
+                      <button
+                        key={t.token}
+                        type="button"
+                        title={t.description}
+                        onClick={() => {
+                          const updated = renameTemplate + t.token;
+                          setRenameTemplate(updated);
+                          handleSavePostAction(undefined, updated);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-surface-hover hover:bg-accent-primary/20 hover:text-accent-primary border border-border text-[10px] font-mono text-content-secondary transition-colors"
+                      >
+                        {t.token}
+                      </button>
+                    ))}
+                  </div>
+                  {/* Live Preview */}
+                  <div className="p-2 rounded bg-surface-active/50 border border-border/80 flex items-center justify-between text-[11px]">
+                    <span className="text-content-muted">Live Preview:</span>
+                    <span data-testid="drawer-rename-template-preview" className="font-mono font-medium text-accent-primary truncate max-w-[220px]">
+                      {expandRenameTemplate(renameTemplate, item.file_name, item.url, item.category_id)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Rating */}
             <div>

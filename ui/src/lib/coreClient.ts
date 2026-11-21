@@ -210,6 +210,8 @@ export class MockCoreClient implements CoreClient {
       torrent_seeding_ratio_limit: 1.5,
       torrent_seeding_minutes_limit: 60,
       max_network_retries: 5,
+      default_queue_id: 'main',
+      default_post_queue_action: { type: 'none' },
     };
 
     const mockDownloads: DownloadItem[] = [
