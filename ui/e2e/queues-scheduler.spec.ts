@@ -79,7 +79,9 @@ test.describe('Queues, Scheduler and Post-Actions (Phase C)', () => {
 
     // Enable schedule
     const toggle = page.locator('[data-testid="schedule-enable-toggle"]');
-    await toggle.check({ force: true });
+    if (!(await toggle.isChecked())) {
+      await page.locator('label:has([data-testid="schedule-enable-toggle"])').click();
+    }
     await expect(toggle).toBeChecked();
 
     // Enable stop time window
