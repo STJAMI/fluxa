@@ -1118,11 +1118,11 @@ export const coreClient: CoreClient = {
   subscribe(handler) {
     return getCoreClient().subscribe(handler);
   },
-  revealInFolder(path) {
-    return getCoreClient().revealInFolder(path);
+  async revealInFolder(path: string): Promise<void> {
+    await this.dispatch('open_folder', { path });
   },
-  openFile(path) {
-    return getCoreClient().openFile(path);
+  async openFile(path: string): Promise<void> {
+    await this.dispatch('open_file', { path });
   },
   pickDirectory() {
     return getCoreClient().pickDirectory();

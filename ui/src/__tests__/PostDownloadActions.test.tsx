@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { expandRenameTemplate } from '../lib/renameTemplate';
 import { AddDownloadDialog } from '../components/dialogs/AddDownloadDialog';
 import { DetailDrawer } from '../components/drawer/DetailDrawer';
+import { DownloadRow } from '../components/downloads/DownloadRow';
 import { useFluxaStore } from '../store/useFluxaStore';
 import { coreClient } from '../lib/coreClient';
 import { DownloadItem } from '../lib/types.gen';
@@ -149,10 +150,6 @@ describe('DetailDrawer Post-Actions', () => {
     const dispatchSpy = vi.spyOn(coreClient, 'dispatch');
     render(<DetailDrawer />);
 
-    // Switch to meta tab where post-download action is configured
-    const metaTab = screen.getByTestId('tab-meta');
-    fireEvent.click(metaTab);
-
     const select = screen.getByTestId('drawer-post-action-select');
     expect(select).toBeInTheDocument();
     expect(select).toHaveValue('none');
@@ -184,5 +181,70 @@ describe('DetailDrawer Post-Actions', () => {
     });
 
     dispatchSpy.mockRestore();
+  });
+
+  it('clicking Open Folder in DownloadRow and DetailDrawer dispatches core command open_folder', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch');
+
+    // 1. DownloadRow Open Folder
+    const completedItem: DownloadItem = {
+      ...dummyItem,
+      status: 'completed',
+      dir: 'C:\\Downloads',
+      file_name: 'test_file.iso',
+    };
+    render(
+      <DownloadRow
+        item={completedItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const rowFolderBtn = screen.getByTestId('folder-button');
+    fireEvent.click(rowFolderBtn);
+
+    expect(dispatchSpy).toHaveBeenCalledWith('open_folder', {
+      path: 'C:\\Downloads\\test_file.iso',
+    });
+
+    // 2. DetailDrawer Open Folder
+    render(<DetailDrawer />);
+    const drawerFolderBtn = screen.getByTestId('drawer-open-folder-btn');
+    fireEvent.click(drawerFolderBtn);
+
+    expect(dispatchSpy).toHaveBeenCalledWith('open_folder', {
+      path: 'C:\\Downloads\\ubuntu-24.04.iso',
+    });
+
+    dispatchSpy.mockRestore();
+  });
+
+  it('Post-Action selector is immediately visible on default Overview tab of DetailDrawer without switching tabs', async () => {
+    render(<DetailDrawer />);
+
+    // Default tab is Overview (do NOT click tab-meta)
+    expect(screen.getByTestId('tab-overview')).toHaveClass('border-accent-primary');
+
+    // Post-Action selector must be immediately visible on Overview tab
+    const select = screen.getByTestId('drawer-post-action-select');
+    expect(select).toBeInTheDocument();
+    expect(select).toHaveValue('none');
+
+    // Changing to rename_by_template reveals template input and preview directly on Overview tab
+    fireEvent.change(select, { target: { value: 'rename_by_template' } });
+
+    expect(screen.getByTestId('drawer-rename-template-container')).toBeInTheDocument();
+    expect(screen.getByTestId('drawer-rename-template-input')).toBeInTheDocument();
+    expect(screen.getByTestId('drawer-rename-template-preview')).toBeInTheDocument();
+
+    const preview = screen.getByTestId('drawer-rename-template-preview');
+    expect(preview.textContent).toContain('ubuntu-24.04');
   });
 });

@@ -476,7 +476,7 @@ export const AddDownloadDialog: React.FC = () => {
 
               <div>
                 <label htmlFor="add-post-action-select" className="block text-xs font-medium text-content-secondary mb-1">
-                  On Completion
+                  After Download / Post-Action
                 </label>
                 <select
                   id="add-post-action-select"
@@ -485,10 +485,10 @@ export const AddDownloadDialog: React.FC = () => {
                   onChange={(e) => setPostActionType(e.target.value as typeof postActionType)}
                   className="w-full glass-input text-xs bg-surface text-content-primary"
                 >
-                  <option value="none" className="bg-base text-content-primary">Notify only</option>
-                  <option value="open_file" className="bg-base text-content-primary">Open downloaded file</option>
-                  <option value="open_folder" className="bg-base text-content-primary">Open destination folder</option>
-                  <option value="rename_by_template" className="bg-base text-content-primary">Rename with template</option>
+                  <option value="none" className="bg-base text-content-primary">None</option>
+                  <option value="open_file" className="bg-base text-content-primary">Open File</option>
+                  <option value="open_folder" className="bg-base text-content-primary">Open Folder</option>
+                  <option value="rename_by_template" className="bg-base text-content-primary">Rename by template</option>
                 </select>
               </div>
             </div>
