@@ -33,6 +33,14 @@ use crate::ipc::check_github_release_if_newer;
 use crate::post_actions::{execute_post_download_action, run_antivirus_scan};
 use crate::scheduler::{FinishCountdownHandle, PowerController, WindowsPowerController};
 
+#[derive(Clone)]
+pub struct ActiveWorker {
+    pub generation: u64,
+    pub ctrl: JobControlHandle,
+    pub stopping: bool,
+    pub relaunch_on_exit: bool,
+}
+
 pub struct CoreManager {
     pub db: Arc<StorageDb>,
     pub data_dir: PathBuf,
@@ -40,7 +48,8 @@ pub struct CoreManager {
     pub global_limiter: TokenBucketLimiter,
     pub batcher: EventBatcher,
     pub event_tx: broadcast::Sender<CoreEvent>,
-    active_controls: Arc<Mutex<BTreeMap<DownloadId, JobControlHandle>>>,
+    active_controls: Arc<Mutex<BTreeMap<DownloadId, ActiveWorker>>>,
+    pub next_worker_generation: Arc<std::sync::atomic::AtomicU64>,
     sniffed_media: Arc<Mutex<Vec<SniffedMediaItem>>>,
     countdown_handle: Arc<Mutex<Option<FinishCountdownHandle>>>,
     power_controller: Arc<parking_lot::RwLock<Arc<dyn PowerController>>>,
@@ -52,6 +61,8 @@ pub struct CoreManager {
     pub chunk_stall_timeout_override: Arc<parking_lot::RwLock<Option<Duration>>>,
     cancelled_ids: Arc<Mutex<HashSet<DownloadId>>>,
     stopped_queues: Arc<Mutex<HashSet<String>>>,
+    in_flight_tasks: Arc<Mutex<HashSet<DownloadId>>>,
+    pub duplicate_worker_spawns: Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub static TICKER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -103,6 +114,17 @@ impl ProgressLogRateLimiter {
     }
 }
 
+struct InFlightGuard {
+    set: Arc<Mutex<HashSet<DownloadId>>>,
+    id: DownloadId,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.id);
+    }
+}
+
 impl CoreManager {
     pub fn new(db: Arc<StorageDb>, data_dir: PathBuf, portable_mode: bool) -> Arc<Self> {
         crate::logging::init_logging(&data_dir);
@@ -121,6 +143,7 @@ impl CoreManager {
             batcher: EventBatcher::new(),
             event_tx,
             active_controls: Arc::new(Mutex::new(BTreeMap::new())),
+            next_worker_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             sniffed_media: Arc::new(Mutex::new(Vec::new())),
             countdown_handle: Arc::new(Mutex::new(None)),
             power_controller: Arc::new(parking_lot::RwLock::new(Arc::new(WindowsPowerController))),
@@ -134,6 +157,8 @@ impl CoreManager {
             chunk_stall_timeout_override: Arc::new(parking_lot::RwLock::new(None)),
             cancelled_ids: Arc::new(Mutex::new(HashSet::new())),
             stopped_queues: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_tasks: Arc::new(Mutex::new(HashSet::new())),
+            duplicate_worker_spawns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -226,6 +251,14 @@ impl CoreManager {
         } else {
             self.stopped_queues.lock().remove(queue_id);
         }
+    }
+
+    pub fn active_worker_count(&self) -> usize {
+        self.active_controls.lock().len()
+    }
+
+    pub fn duplicate_worker_spawns_detected(&self) -> u64 {
+        self.duplicate_worker_spawns.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Reconciles interrupted downloads on startup:
@@ -633,8 +666,9 @@ impl CoreManager {
                             .filter(|d| {
                                 d.id != item.id
                                     && d.queue_id.as_deref() == Some(qid.as_str())
-                                    && (d.status == DownloadStatus::Downloading
-                                        || active_ctrls.contains_key(&d.id))
+                                    && (active_ctrls.get(&d.id).map_or(false, |w| !w.stopping)
+                                        || (d.status == DownloadStatus::Downloading
+                                            && !active_ctrls.contains_key(&d.id)))
                             })
                             .count();
                         drop(active_ctrls);
@@ -659,15 +693,85 @@ impl CoreManager {
         Ok(item)
     }
 
-    pub fn spawn_download_worker(self: &Arc<Self>, id: DownloadId) {
-        let mgr = Arc::clone(self);
-        tokio::spawn(async move {
-            let _ = mgr.execute_download_task(id).await;
-        });
+    fn cleanup_worker_on_exit(self: &Arc<Self>, id: &DownloadId, gen: u64, pump_if_freed: bool) {
+        let (was_authoritative, relaunch) = {
+            let mut controls = self.active_controls.lock();
+            if let Some(entry) = controls.get(id) {
+                if entry.generation == gen {
+                    let relaunch = entry.relaunch_on_exit;
+                    controls.remove(id);
+                    (true, relaunch)
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            }
+        };
+
+        if was_authoritative {
+            if relaunch {
+                self.spawn_download_worker(id.clone());
+            } else if pump_if_freed {
+                if let Ok(all) = self.db.list_downloads() {
+                    if let Some(cur) = all.into_iter().find(|d| &d.id == id) {
+                        if let Some(ref qid) = cur.queue_id {
+                            if !self.is_queue_stopped(qid) {
+                                self.pump_queue(qid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    async fn execute_download_task(self: &Arc<Self>, id: DownloadId) -> FluxaResult<()> {
-        if self.is_cancelled_or_deleted(&id) {
+    pub fn spawn_download_worker(self: &Arc<Self>, id: DownloadId) -> bool {
+        let (gen, ctrl) = {
+            let mut controls = self.active_controls.lock();
+            if controls.contains_key(&id) || self.is_cancelled_or_deleted(&id) {
+                return false;
+            }
+            let gen = self
+                .next_worker_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ctrl = JobControlHandle::new();
+            controls.insert(
+                id.clone(),
+                ActiveWorker {
+                    generation: gen,
+                    ctrl: ctrl.clone(),
+                    stopping: false,
+                    relaunch_on_exit: false,
+                },
+            );
+            (gen, ctrl)
+        };
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = mgr.execute_download_task(id, gen, ctrl).await;
+        });
+        true
+    }
+
+    async fn execute_download_task(
+        self: &Arc<Self>,
+        id: DownloadId,
+        gen: u64,
+        ctrl: JobControlHandle,
+    ) -> FluxaResult<()> {
+        if !self.in_flight_tasks.lock().insert(id.clone()) {
+            self.duplicate_worker_spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::log_error!("CRITICAL: Duplicate worker task spawned for id={}", id);
+        }
+        let _in_flight_guard = InFlightGuard {
+            set: Arc::clone(&self.in_flight_tasks),
+            id: id.clone(),
+        };
+
+        if self.is_cancelled_or_deleted(&id) || ctrl.is_cancelled() || ctrl.is_paused() {
+            self.cleanup_worker_on_exit(&id, gen, false);
             return Ok(());
         }
         let settings = self.db.load_settings()?;
@@ -679,18 +783,21 @@ impl CoreManager {
 
         loop {
             attempt += 1;
-            if self.is_cancelled_or_deleted(&id) {
+            if self.is_cancelled_or_deleted(&id) || ctrl.is_cancelled() || ctrl.is_paused() {
+                self.cleanup_worker_on_exit(&id, gen, false);
                 return Ok(());
             }
 
-            let mut item = self
-                .db
-                .list_downloads()?
-                .into_iter()
-                .find(|d| d.id == id)
-                .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
+            let mut item = match self.db.list_downloads()?.into_iter().find(|d| d.id == id) {
+                Some(it) => it,
+                None => {
+                    self.cleanup_worker_on_exit(&id, gen, false);
+                    return Err(FluxaError::NotFound(id.clone()));
+                }
+            };
 
-            if self.is_cancelled_or_deleted(&id) {
+            if self.is_cancelled_or_deleted(&id) || ctrl.is_cancelled() || ctrl.is_paused() {
+                self.cleanup_worker_on_exit(&id, gen, false);
                 return Ok(());
             }
 
@@ -711,11 +818,10 @@ impl CoreManager {
                 resolved_save_path.display()
             );
 
-            let ctrl = JobControlHandle::new();
-            if self.is_cancelled_or_deleted(&id) {
+            if self.is_cancelled_or_deleted(&id) || ctrl.is_cancelled() || ctrl.is_paused() {
+                self.cleanup_worker_on_exit(&id, gen, false);
                 return Ok(());
             }
-            self.active_controls.lock().insert(id.clone(), ctrl.clone());
 
             let limiter =
                 HierarchicalLimiter::new(self.global_limiter.clone(), item.speed_limit_bps);
@@ -873,8 +979,6 @@ impl CoreManager {
                 res.map(|o| (o.total_bytes, o.verified_checksum))
             };
 
-            self.active_controls.lock().remove(&id);
-
             if let Ok(all) = self.db.list_downloads() {
                 if let Some(cur) = all.into_iter().find(|d| d.id == id) {
                     item.queue_id = cur.queue_id;
@@ -887,14 +991,13 @@ impl CoreManager {
                 || matches!(outcome_res, Err(FluxaError::Cancelled))
             {
                 self.batcher.remove_download(&id);
-                if let Some(ref qid) = item.queue_id {
-                    self.pump_queue(qid);
-                }
+                self.cleanup_worker_on_exit(&id, gen, true);
                 return Ok(());
             }
 
             if ctrl.is_paused() {
                 if self.is_cancelled_or_deleted(&id) {
+                    self.cleanup_worker_on_exit(&id, gen, true);
                     return Ok(());
                 }
                 let segs = self.db.load_segments(&id).unwrap_or_default();
@@ -938,15 +1041,18 @@ impl CoreManager {
                     error: None,
                     segments: views,
                 });
+                self.cleanup_worker_on_exit(&id, gen, true);
                 return Ok(());
             }
 
             match outcome_res {
                 Ok(data) => {
+                    self.cleanup_worker_on_exit(&id, gen, false);
                     return self.finalize_item_after_run(item, Ok(data)).await;
                 }
                 Err(ref err) => {
                     if self.is_cancelled_or_deleted(&id) {
+                        self.cleanup_worker_on_exit(&id, gen, true);
                         return Ok(());
                     }
 
@@ -957,6 +1063,7 @@ impl CoreManager {
 
                     if !can_retry {
                         // Non-retryable error (403, 410, cert error, etc.) OR attempts exhausted / limit lowered to 0!
+                        self.cleanup_worker_on_exit(&id, gen, false);
                         return self.finalize_item_after_run(item, Err(err.clone())).await;
                     }
 
@@ -1016,9 +1123,6 @@ impl CoreManager {
                         effective_max_retries
                     );
 
-                    let retry_ctrl = JobControlHandle::new();
-                    self.active_controls.lock().insert(id.clone(), retry_ctrl.clone());
-
                     let sleep_fut = tokio::time::sleep(Duration::from_millis(backoff_ms));
                     tokio::pin!(sleep_fut);
 
@@ -1038,10 +1142,10 @@ impl CoreManager {
                                 break None;
                             }
                             _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                                if retry_ctrl.is_cancelled() || self.is_cancelled_or_deleted(&id) {
+                                if ctrl.is_cancelled() || self.is_cancelled_or_deleted(&id) {
                                     break Some(BackoffAbort::Cancelled);
                                 }
-                                if retry_ctrl.is_paused() {
+                                if ctrl.is_paused() {
                                     break Some(BackoffAbort::Paused);
                                 }
                                 let cur_limit = self.get_effective_max_network_retries();
@@ -1052,16 +1156,16 @@ impl CoreManager {
                         }
                     };
 
-                    self.active_controls.lock().remove(&id);
-
                     match abort_reason {
                         Some(BackoffAbort::Cancelled) => {
                             self.batcher.remove_download(&id);
+                            self.cleanup_worker_on_exit(&id, gen, true);
                             return Ok(());
                         }
                         Some(BackoffAbort::Paused) => {
                             if self.is_cancelled_or_deleted(&id) {
                                 self.batcher.remove_download(&id);
+                                self.cleanup_worker_on_exit(&id, gen, true);
                                 return Ok(());
                             }
                             let segs = self.db.load_segments(&id).unwrap_or_default();
@@ -1070,19 +1174,23 @@ impl CoreManager {
                             item.speed_bps = 0;
                             self.safe_upsert_download(&item, None)?;
                             self.emit_upserted(item);
+                            self.cleanup_worker_on_exit(&id, gen, true);
                             return Ok(());
                         }
                         Some(BackoffAbort::LimitExceeded) => {
+                            self.cleanup_worker_on_exit(&id, gen, false);
                             return self.finalize_item_after_run(item, Err(err.clone())).await;
                         }
                         None => {
-                            if retry_ctrl.is_cancelled() || self.is_cancelled_or_deleted(&id) {
+                            if ctrl.is_cancelled() || self.is_cancelled_or_deleted(&id) {
                                 self.batcher.remove_download(&id);
+                                self.cleanup_worker_on_exit(&id, gen, true);
                                 return Ok(());
                             }
-                            if retry_ctrl.is_paused() {
+                            if ctrl.is_paused() {
                                 if self.is_cancelled_or_deleted(&id) {
                                     self.batcher.remove_download(&id);
+                                    self.cleanup_worker_on_exit(&id, gen, true);
                                     return Ok(());
                                 }
                                 let segs = self.db.load_segments(&id).unwrap_or_default();
@@ -1091,6 +1199,7 @@ impl CoreManager {
                                 item.speed_bps = 0;
                                 self.safe_upsert_download(&item, None)?;
                                 self.emit_upserted(item);
+                                self.cleanup_worker_on_exit(&id, gen, true);
                                 return Ok(());
                             }
                         }
@@ -1330,13 +1439,14 @@ impl CoreManager {
 
         let mut to_spawn = Vec::new();
         {
-            let active_ctrls = self.active_controls.lock();
+            let mut controls = self.active_controls.lock();
             let active_in_q = all
                 .iter()
                 .filter(|d| {
                     d.queue_id.as_deref() == Some(queue_id)
-                        && (d.status == DownloadStatus::Downloading
-                            || active_ctrls.contains_key(&d.id))
+                        && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                            || (d.status == DownloadStatus::Downloading
+                                && !controls.contains_key(&d.id)))
                 })
                 .count();
 
@@ -1345,24 +1455,42 @@ impl CoreManager {
                 return;
             }
 
-            for mut d in all
+            let queued_items: Vec<DownloadItem> = all
                 .into_iter()
                 .filter(|d| {
                     d.queue_id.as_deref() == Some(queue_id)
                         && d.status == DownloadStatus::Queued
-                        && !active_ctrls.contains_key(&d.id)
+                        && !controls.contains_key(&d.id)
                 })
                 .take(slots)
-            {
+                .collect();
+
+            for mut d in queued_items {
+                let gen = self
+                    .next_worker_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let ctrl = JobControlHandle::new();
+                controls.insert(
+                    d.id.clone(),
+                    ActiveWorker {
+                        generation: gen,
+                        ctrl: ctrl.clone(),
+                        stopping: false,
+                        relaunch_on_exit: false,
+                    },
+                );
                 d.status = DownloadStatus::Downloading;
                 let _ = self.db.upsert_download(&d, None);
                 self.emit_upserted(d.clone());
-                to_spawn.push(d.id);
+                to_spawn.push((d.id, gen, ctrl));
             }
         }
 
-        for id in to_spawn {
-            self.spawn_download_worker(id);
+        for (id, gen, ctrl) in to_spawn {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = mgr.execute_download_task(id, gen, ctrl).await;
+            });
         }
     }
 
@@ -1405,8 +1533,12 @@ impl CoreManager {
         if self.is_cancelled_or_deleted(id) {
             return Ok(());
         }
-        if let Some(ctrl) = self.active_controls.lock().get(id) {
-            ctrl.pause();
+        {
+            let mut controls = self.active_controls.lock();
+            if let Some(w) = controls.get_mut(id) {
+                w.stopping = true;
+                w.ctrl.pause();
+            }
         }
         if let Some(mut item) = self
             .db
@@ -1453,8 +1585,12 @@ impl CoreManager {
         if self.is_cancelled_or_deleted(id) {
             return Ok(());
         }
-        if let Some(ctrl) = self.active_controls.lock().get(id) {
-            ctrl.pause();
+        {
+            let mut controls = self.active_controls.lock();
+            if let Some(w) = controls.get_mut(id) {
+                w.stopping = true;
+                w.ctrl.pause();
+            }
         }
         if let Some(mut item) = self
             .db
@@ -1498,11 +1634,28 @@ impl CoreManager {
     }
 
     pub fn resume_download(self: &Arc<Self>, id: &DownloadId) -> FluxaResult<()> {
-        if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|d| &d.id == id) {
+        if self.is_cancelled_or_deleted(id) {
+            return Ok(());
+        }
+        let Some(mut item) = self.db.list_downloads()?.into_iter().find(|d| &d.id == id) else {
+            return Ok(());
+        };
+
+        let maybe_spawn = {
+            let mut controls = self.active_controls.lock();
+            if let Some(worker) = controls.get_mut(id) {
+                if worker.stopping {
+                    worker.relaunch_on_exit = true;
+                }
+                item.status = DownloadStatus::Downloading;
+                self.safe_upsert_download(&item, None)?;
+                self.emit_upserted(item);
+                return Ok(());
+            }
+
             if let Some(ref qid) = item.queue_id {
                 let queues = self.db.list_queues()?;
                 if let Some(q) = queues.into_iter().find(|q| &q.id == qid) {
-                    let active_ctrls = self.active_controls.lock();
                     let active_in_q = self
                         .db
                         .list_downloads()?
@@ -1510,11 +1663,11 @@ impl CoreManager {
                         .filter(|d| {
                             &d.id != id
                                 && d.queue_id.as_deref() == Some(qid.as_str())
-                                && (d.status == DownloadStatus::Downloading
-                                    || active_ctrls.contains_key(&d.id))
+                                && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                                    || (d.status == DownloadStatus::Downloading
+                                        && !controls.contains_key(&d.id)))
                         })
                         .count();
-                    drop(active_ctrls);
 
                     if self.is_queue_stopped(qid) || active_in_q >= q.max_parallel as usize {
                         item.status = DownloadStatus::Queued;
@@ -1537,11 +1690,33 @@ impl CoreManager {
                     }
                 }
             }
+
+            let gen = self
+                .next_worker_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ctrl = JobControlHandle::new();
+            controls.insert(
+                id.clone(),
+                ActiveWorker {
+                    generation: gen,
+                    ctrl: ctrl.clone(),
+                    stopping: false,
+                    relaunch_on_exit: false,
+                },
+            );
             item.status = DownloadStatus::Downloading;
             self.safe_upsert_download(&item, None)?;
             self.emit_upserted(item);
+            Some((gen, ctrl))
+        };
+
+        if let Some((gen, ctrl)) = maybe_spawn {
+            let mgr = Arc::clone(self);
+            let id_cloned = id.clone();
+            tokio::spawn(async move {
+                let _ = mgr.execute_download_task(id_cloned, gen, ctrl).await;
+            });
         }
-        self.spawn_download_worker(id.clone());
         Ok(())
     }
 
@@ -1612,9 +1787,41 @@ impl CoreManager {
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::PauseAll => {
-                let ids: Vec<DownloadId> = self.active_controls.lock().keys().cloned().collect();
-                for id in ids {
-                    let _ = self.pause_download(&id);
+                if let Ok(queues) = self.db.list_queues() {
+                    for q in queues {
+                        self.set_queue_stopped(&q.id, true);
+                    }
+                }
+                {
+                    let mut controls = self.active_controls.lock();
+                    for worker in controls.values_mut() {
+                        worker.stopping = true;
+                        worker.ctrl.pause();
+                    }
+                }
+                if let Ok(all) = self.db.list_downloads() {
+                    for mut d in all {
+                        if d.status == DownloadStatus::Downloading
+                            || d.status == DownloadStatus::Retrying
+                        {
+                            d.status = DownloadStatus::Paused;
+                            d.speed_bps = 0;
+                            d.eta_secs = None;
+                            let _ = self.safe_upsert_download(&d, None);
+                            self.emit_upserted(d.clone());
+                            self.batcher.record_diff(ProgressDiff {
+                                id: d.id.clone(),
+                                revision: self.next_revision(&d.id),
+                                downloaded: d.downloaded,
+                                size: d.size,
+                                speed_bps: 0,
+                                eta_secs: None,
+                                status: DownloadStatus::Paused,
+                                error: None,
+                                segments: Vec::new(),
+                            });
+                        }
+                    }
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -1622,56 +1829,85 @@ impl CoreManager {
                 let queues = self.db.list_queues().unwrap_or_default();
                 let all = self.db.list_downloads()?;
 
-                let mut queue_slots: BTreeMap<String, usize> = BTreeMap::new();
-                for q in &queues {
-                    self.set_queue_stopped(&q.id, false);
-                    let active_ctrls = self.active_controls.lock();
-                    let active_in_q = all
-                        .iter()
-                        .filter(|d| {
-                            d.queue_id.as_deref() == Some(&q.id)
-                                && (d.status == DownloadStatus::Downloading
-                                    || active_ctrls.contains_key(&d.id))
-                        })
-                        .count();
-                    drop(active_ctrls);
-                    let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
-                    queue_slots.insert(q.id.clone(), slots);
-                }
-
                 let mut to_spawn = Vec::new();
-                for mut d in all {
-                    if d.status != DownloadStatus::Paused && d.status != DownloadStatus::Queued {
-                        continue;
+                {
+                    let mut controls = self.active_controls.lock();
+                    let mut queue_slots: BTreeMap<String, usize> = BTreeMap::new();
+                    for q in &queues {
+                        self.set_queue_stopped(&q.id, false);
+                        let active_in_q = all
+                            .iter()
+                            .filter(|d| {
+                                d.queue_id.as_deref() == Some(&q.id)
+                                    && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                                        || (d.status == DownloadStatus::Downloading
+                                            && !controls.contains_key(&d.id)))
+                            })
+                            .count();
+                        let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
+                        queue_slots.insert(q.id.clone(), slots);
                     }
 
-                    if let Some(ref qid) = d.queue_id {
-                        let slots = queue_slots.entry(qid.clone()).or_insert(0);
-                        if *slots > 0 {
-                            *slots -= 1;
-                            d.status = DownloadStatus::Downloading;
-                            let _ = self.db.upsert_download(&d, None);
-                            self.emit_upserted(d.clone());
-                            to_spawn.push(d.id);
-                        } else {
-                            if d.status == DownloadStatus::Paused {
+                    for mut d in all {
+                        if d.status != DownloadStatus::Paused && d.status != DownloadStatus::Queued {
+                            continue;
+                        }
+
+                        if let Some(ref qid) = d.queue_id {
+                            let slots = queue_slots.entry(qid.clone()).or_insert(0);
+                            if *slots > 0 && !controls.contains_key(&d.id) {
+                                *slots -= 1;
+                                let gen = self
+                                    .next_worker_generation
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let ctrl = JobControlHandle::new();
+                                controls.insert(
+                                    d.id.clone(),
+                                    ActiveWorker {
+                                        generation: gen,
+                                        ctrl: ctrl.clone(),
+                                        stopping: false,
+                                        relaunch_on_exit: false,
+                                    },
+                                );
+                                d.status = DownloadStatus::Downloading;
+                                let _ = self.db.upsert_download(&d, None);
+                                self.emit_upserted(d.clone());
+                                to_spawn.push((d.id, gen, ctrl));
+                            } else if d.status == DownloadStatus::Paused {
                                 d.status = DownloadStatus::Queued;
                                 d.speed_bps = 0;
                                 d.eta_secs = None;
                                 let _ = self.db.upsert_download(&d, None);
                                 self.emit_upserted(d.clone());
                             }
+                        } else if !controls.contains_key(&d.id) {
+                            let gen = self
+                                .next_worker_generation
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let ctrl = JobControlHandle::new();
+                            controls.insert(
+                                d.id.clone(),
+                                ActiveWorker {
+                                    generation: gen,
+                                    ctrl: ctrl.clone(),
+                                    stopping: false,
+                                    relaunch_on_exit: false,
+                                },
+                            );
+                            d.status = DownloadStatus::Downloading;
+                            let _ = self.db.upsert_download(&d, None);
+                            self.emit_upserted(d.clone());
+                            to_spawn.push((d.id, gen, ctrl));
                         }
-                    } else {
-                        d.status = DownloadStatus::Downloading;
-                        let _ = self.db.upsert_download(&d, None);
-                        self.emit_upserted(d.clone());
-                        to_spawn.push(d.id);
                     }
                 }
 
-                for id in to_spawn {
-                    self.spawn_download_worker(id);
+                for (id, gen, ctrl) in to_spawn {
+                    let mgr = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let _ = mgr.execute_download_task(id, gen, ctrl).await;
+                    });
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -1680,8 +1916,12 @@ impl CoreManager {
                 delete_partial_file,
             } => {
                 self.mark_cancelled_or_deleted(&id);
-                if let Some(ctrl) = self.active_controls.lock().remove(&id) {
-                    ctrl.cancel();
+                {
+                    let mut controls = self.active_controls.lock();
+                    if let Some(w) = controls.get_mut(&id) {
+                        w.stopping = true;
+                        w.ctrl.cancel();
+                    }
                 }
                 self.batcher.remove_download(&id);
                 if delete_partial_file {
@@ -1700,8 +1940,12 @@ impl CoreManager {
                 delete_file_on_disk,
             } => {
                 self.mark_cancelled_or_deleted(&id);
-                if let Some(ctrl) = self.active_controls.lock().remove(&id) {
-                    ctrl.cancel();
+                {
+                    let mut controls = self.active_controls.lock();
+                    if let Some(w) = controls.get_mut(&id) {
+                        w.stopping = true;
+                        w.ctrl.cancel();
+                    }
                 }
                 self.batcher.remove_download(&id);
                 if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
@@ -1824,29 +2068,48 @@ impl CoreManager {
             CoreCommand::UpsertQueue(q) => {
                 self.db.upsert_queue(&q)?;
                 let all = self.db.list_downloads()?;
-                let active_ctrls = self.active_controls.lock();
-                let active_items: Vec<DownloadItem> = all
-                    .into_iter()
-                    .filter(|d| {
-                        d.queue_id.as_deref() == Some(q.id.as_str())
-                            && (d.status == DownloadStatus::Downloading
-                                || active_ctrls.contains_key(&d.id))
-                    })
-                    .collect();
-                drop(active_ctrls);
+                let target_limit = q.max_parallel as usize;
 
-                let has_active = !active_items.is_empty();
+                let (active_count, to_requeue) = {
+                    let mut controls = self.active_controls.lock();
+                    let mut q_active_ids = Vec::new();
+                    for d in &all {
+                        if d.queue_id.as_deref() == Some(q.id.as_str()) {
+                            if let Some(worker) = controls.get_mut(&d.id) {
+                                if !worker.stopping {
+                                    q_active_ids.push(d.id.clone());
+                                }
+                            } else if d.status == DownloadStatus::Downloading {
+                                q_active_ids.push(d.id.clone());
+                            }
+                        }
+                    }
+                    let count = q_active_ids.len();
+                    let mut requeue = Vec::new();
+
+                    if count > target_limit {
+                        let excess = count - target_limit;
+                        for id in q_active_ids.into_iter().rev().take(excess) {
+                            if let Some(worker) = controls.get_mut(&id) {
+                                worker.stopping = true;
+                                worker.ctrl.pause();
+                            }
+                            requeue.push(id);
+                        }
+                    }
+                    (count, requeue)
+                };
+
+                let has_active = active_count > 0;
                 if has_active {
                     self.set_queue_stopped(&q.id, false);
                 }
 
-                let target_limit = q.max_parallel as usize;
-                if active_items.len() > target_limit {
-                    let excess_count = active_items.len() - target_limit;
-                    for d in active_items.iter().rev().take(excess_count) {
-                        let _ = self.requeue_download(&d.id);
+                if !to_requeue.is_empty() {
+                    for id in to_requeue {
+                        let _ = self.requeue_download(&id);
                     }
-                } else if active_items.len() < target_limit && (!self.is_queue_stopped(&q.id) || has_active) {
+                } else if active_count < target_limit && (!self.is_queue_stopped(&q.id) || has_active) {
                     self.pump_queue(&q.id);
                 }
 
@@ -1885,8 +2148,9 @@ impl CoreManager {
                                 .filter(|d| {
                                     d.id != id
                                         && d.queue_id.as_deref() == Some(queue_id.as_str())
-                                        && (d.status == DownloadStatus::Downloading
-                                            || active_ctrls.contains_key(&d.id))
+                                        && (active_ctrls.get(&d.id).map_or(false, |w| !w.stopping)
+                                            || (d.status == DownloadStatus::Downloading
+                                                && !active_ctrls.contains_key(&d.id)))
                                 })
                                 .count();
                             drop(active_ctrls);
@@ -1933,76 +2197,129 @@ impl CoreManager {
                     return Ok(serde_json::json!({ "ok": true }));
                 };
                 if let Ok(all) = self.db.list_downloads() {
-                    let active_ctrls = self.active_controls.lock();
-                    let active_in_q = all
-                        .iter()
-                        .filter(|d| {
-                            d.queue_id.as_deref() == Some(&queue_id)
-                                && (d.status == DownloadStatus::Downloading
-                                    || active_ctrls.contains_key(&d.id))
-                        })
-                        .count();
-                    drop(active_ctrls);
+                    let mut to_spawn = Vec::new();
+                    {
+                        let mut controls = self.active_controls.lock();
+                        let active_in_q = all
+                            .iter()
+                            .filter(|d| {
+                                d.queue_id.as_deref() == Some(&queue_id)
+                                    && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                                        || (d.status == DownloadStatus::Downloading
+                                            && !controls.contains_key(&d.id)))
+                            })
+                            .count();
 
-                    let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
-                    let mut eligible: Vec<DownloadItem> = all
-                        .into_iter()
-                        .filter(|d| {
-                            d.queue_id.as_deref() == Some(&queue_id)
-                                && (d.status == DownloadStatus::Paused
-                                    || d.status == DownloadStatus::Queued)
-                        })
-                        .collect();
+                        let slots = (q.max_parallel as usize).saturating_sub(active_in_q);
+                        let mut eligible: Vec<DownloadItem> = all
+                            .into_iter()
+                            .filter(|d| {
+                                d.queue_id.as_deref() == Some(&queue_id)
+                                    && (d.status == DownloadStatus::Paused
+                                        || d.status == DownloadStatus::Queued)
+                            })
+                            .collect();
 
-                    if let Some(ref sched_id) = q.schedule_id {
-                        if let Ok(schedules) = self.db.list_schedules() {
-                            if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
-                                let clk = self.get_clock();
-                                if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
-                                    for d in eligible.iter_mut() {
-                                        if d.status == DownloadStatus::Paused {
-                                            d.status = DownloadStatus::Queued;
-                                            d.speed_bps = 0;
-                                            d.eta_secs = None;
-                                            let _ = self.db.upsert_download(d, None);
-                                            self.emit_upserted(d.clone());
+                        if let Some(ref sched_id) = q.schedule_id {
+                            if let Ok(schedules) = self.db.list_schedules() {
+                                if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
+                                    let clk = self.get_clock();
+                                    if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
+                                        for d in eligible.iter_mut() {
+                                            if d.status == DownloadStatus::Paused {
+                                                d.status = DownloadStatus::Queued;
+                                                d.speed_bps = 0;
+                                                d.eta_secs = None;
+                                                let _ = self.db.upsert_download(d, None);
+                                                self.emit_upserted(d.clone());
+                                            }
                                         }
+                                        return Ok(serde_json::json!({ "ok": true }));
                                     }
-                                    return Ok(serde_json::json!({ "ok": true }));
                                 }
+                            }
+                        }
+
+                        let mut spawned_count = 0;
+                        for d in eligible.iter_mut() {
+                            if spawned_count < slots && !controls.contains_key(&d.id) {
+                                spawned_count += 1;
+                                let gen = self
+                                    .next_worker_generation
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let ctrl = JobControlHandle::new();
+                                controls.insert(
+                                    d.id.clone(),
+                                    ActiveWorker {
+                                        generation: gen,
+                                        ctrl: ctrl.clone(),
+                                        stopping: false,
+                                        relaunch_on_exit: false,
+                                    },
+                                );
+                                d.status = DownloadStatus::Downloading;
+                                let _ = self.db.upsert_download(d, None);
+                                self.emit_upserted(d.clone());
+                                to_spawn.push((d.id.clone(), gen, ctrl));
+                            } else if d.status == DownloadStatus::Paused {
+                                d.status = DownloadStatus::Queued;
+                                d.speed_bps = 0;
+                                d.eta_secs = None;
+                                let _ = self.db.upsert_download(d, None);
+                                self.emit_upserted(d.clone());
                             }
                         }
                     }
 
-                    let mut to_spawn = Vec::new();
-                    for (idx, d) in eligible.iter_mut().enumerate() {
-                        if idx < slots {
-                            d.status = DownloadStatus::Downloading;
-                            let _ = self.db.upsert_download(d, None);
-                            self.emit_upserted(d.clone());
-                            to_spawn.push(d.id.clone());
-                        } else if d.status == DownloadStatus::Paused {
-                            d.status = DownloadStatus::Queued;
-                            d.speed_bps = 0;
-                            d.eta_secs = None;
-                            let _ = self.db.upsert_download(d, None);
-                            self.emit_upserted(d.clone());
-                        }
-                    }
-
-                    for id in to_spawn {
-                        self.spawn_download_worker(id);
+                    for (id, gen, ctrl) in to_spawn {
+                        let mgr = Arc::clone(self);
+                        tokio::spawn(async move {
+                            let _ = mgr.execute_download_task(id, gen, ctrl).await;
+                        });
                     }
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::StopQueue { queue_id } => {
                 self.set_queue_stopped(&queue_id, true);
-                for d in self.db.list_downloads()? {
+                let all = self.db.list_downloads().unwrap_or_default();
+                let q_ids: HashSet<DownloadId> = all
+                    .iter()
+                    .filter(|d| d.queue_id.as_deref() == Some(&queue_id))
+                    .map(|d| d.id.clone())
+                    .collect();
+
+                {
+                    let mut controls = self.active_controls.lock();
+                    for (id, worker) in controls.iter_mut() {
+                        if q_ids.contains(id) {
+                            worker.stopping = true;
+                            worker.ctrl.pause();
+                        }
+                    }
+                }
+
+                for mut d in all {
                     if d.queue_id.as_deref() == Some(queue_id.as_str())
-                        && d.status == DownloadStatus::Downloading
+                        && (d.status == DownloadStatus::Downloading
+                            || d.status == DownloadStatus::Retrying)
                     {
-                        let _ = self.pause_download(&d.id);
+                        d.status = DownloadStatus::Paused;
+                        d.speed_bps = 0;
+                        d.eta_secs = None;
+                        let _ = self.safe_upsert_download(&d, None);
+                        self.emit_upserted(d.clone());
+                        self.batcher.record_diff(ProgressDiff {
+                            id: d.id.clone(),
+                            revision: self.next_revision(&d.id),
+                            downloaded: d.downloaded,
+                            size: d.size,
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::Paused,
+                            error: None,
+                            segments: Vec::new(),
+                        });
                     }
                 }
                 Ok(serde_json::json!({ "ok": true }))

@@ -628,3 +628,286 @@ async fn test_b5_raising_max_parallel_immediately_pumps_queued_items() {
         let _ = mgr.handle_command(CoreCommand::CancelDownload { id, delete_partial_file: false }).await;
     }
 }
+
+// ─── Test 6: Concurrent StartQueue / pump_queue / ResumeAll has NO duplicate workers and PauseAll leaves 0 active ───
+
+#[tokio::test]
+async fn test_b6_no_duplicate_workers_on_concurrent_start_pump_resume() {
+    use std::sync::atomic::Ordering;
+
+    let server = TestServerHandle::start().await;
+    // Heavy throttle so downloads remain in-flight throughout the concurrent calls
+    server.control.throttle_chunk_delay_ms.store(300, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = make_manager(&tmp);
+
+    let qid = "q_race".to_string();
+    mgr.db
+        .upsert_queue(&QueueConfig {
+            id: qid.clone(),
+            name: "Race Queue".into(),
+            max_parallel: 2,
+            schedule_id: None,
+            speed_limit_bps: None,
+        })
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for i in 1..=4 {
+        let url = server.url(&format!("/range/52428800?i={i}"));
+        let mut req = make_queued_req(&url, &format!("b6_{i}.bin"), &tmp);
+        req.queue_id = Some(qid.clone());
+        let item = mgr.add_download(req).await.unwrap();
+        ids.push(item.id);
+    }
+
+    // Subscribe to events before issuing commands to track progress events
+    let mut rx = mgr.event_tx.subscribe();
+
+    // Fire StartQueue, pump_queue, and ResumeAll concurrently
+    let m1 = Arc::clone(&mgr);
+    let q1 = qid.clone();
+    let t1 = tokio::spawn(async move {
+        m1.handle_command(CoreCommand::StartQueue { queue_id: q1 }).await
+    });
+
+    let m2 = Arc::clone(&mgr);
+    let q2 = qid.clone();
+    let t2 = tokio::spawn(async move {
+        m2.pump_queue(&q2);
+        Ok::<_, fluxa_common::FluxaError>(serde_json::json!({ "ok": true }))
+    });
+
+    let m3 = Arc::clone(&mgr);
+    let t3 = tokio::spawn(async move {
+        m3.handle_command(CoreCommand::ResumeAll).await
+    });
+
+    let (r1, r2, r3) = tokio::join!(t1, t2, t3);
+    r1.unwrap().unwrap();
+    r2.unwrap().unwrap();
+    r3.unwrap().unwrap();
+
+    // Allow workers a short moment to spin up
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Invariant 1: No download ID may have spawned duplicate workers
+    let dups = mgr.duplicate_worker_spawns_detected();
+    assert_eq!(
+        dups, 0,
+        "Duplicate worker tasks spawned concurrently for the same DownloadId! dups={dups}"
+    );
+
+    // Invariant 2: Active count must be strictly <= max_parallel (2)
+    let all = mgr.db.list_downloads().unwrap();
+    let active_in_db = all
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Downloading)
+        .count();
+    let active_workers = mgr.active_worker_count();
+
+    assert!(
+        active_in_db <= 2,
+        "active_in_db={active_in_db} exceeded max_parallel=2"
+    );
+    assert!(
+        active_workers <= 2,
+        "active_workers={active_workers} exceeded max_parallel=2"
+    );
+
+    // Now call PauseAll
+    mgr.handle_command(CoreCommand::PauseAll).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Invariant 3: PauseAll must bring active workers to 0 and all downloads to non-active state
+    let active_after_pause = mgr.active_worker_count();
+    let all_after_pause = mgr.db.list_downloads().unwrap();
+    let downloading_after_pause = all_after_pause
+        .iter()
+        .filter(|d| d.status == DownloadStatus::Downloading)
+        .count();
+
+    assert_eq!(
+        active_after_pause, 0,
+        "active_worker_count must be 0 after PauseAll, found {active_after_pause}"
+    );
+    assert_eq!(
+        downloading_after_pause, 0,
+        "downloading items in DB must be 0 after PauseAll, found {downloading_after_pause}"
+    );
+
+    // Invariant 4: No leaked progress events with speed > 0 after PauseAll has settled
+    // Drain events emitted prior to PauseAll settling
+    while rx.try_recv().is_ok() {}
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    while let Ok(evt) = rx.try_recv() {
+        if let fluxa_common::CoreEvent::ProgressBatch(batch) = evt {
+            for diff in batch.diffs {
+                if diff.status == DownloadStatus::Downloading || diff.speed_bps > 0 {
+                    panic!(
+                        "Leaked active progress event detected after PauseAll: id={}, status={:?}, speed={}",
+                        diff.id, diff.status, diff.speed_bps
+                    );
+                }
+            }
+        }
+    }
+
+    // Cleanup
+    for id in ids {
+        let _ = mgr
+            .handle_command(CoreCommand::CancelDownload {
+                id,
+                delete_partial_file: false,
+            })
+            .await;
+    }
+}
+
+// ─── Test 7: Rapid max_parallel changes (2 -> 1 -> 5 -> 2 -> 1) with PauseAll and StartQueue ───
+
+#[tokio::test]
+async fn test_b7_rapid_upsert_queue_max_parallel_changes_no_duplicate_or_leaked_workers() {
+    use std::sync::atomic::Ordering;
+
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(300, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = make_manager(&tmp);
+
+    let qid = "q_churn".to_string();
+    mgr.db
+        .upsert_queue(&QueueConfig {
+            id: qid.clone(),
+            name: "Churn Queue".into(),
+            max_parallel: 2,
+            schedule_id: None,
+            speed_limit_bps: None,
+        })
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for i in 1..=4 {
+        let url = server.url(&format!("/range/52428800?i={i}"));
+        let mut req = make_queued_req(&url, &format!("b7_{i}.bin"), &tmp);
+        req.queue_id = Some(qid.clone());
+        let item = mgr.add_download(req).await.unwrap();
+        ids.push(item.id);
+    }
+
+    // Start queue -> 2 active, 2 queued
+    mgr.handle_command(CoreCommand::StartQueue {
+        queue_id: qid.clone(),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let count_state = |m: &Arc<CoreManager>| {
+        let all = m.db.list_downloads().unwrap();
+        let act = all
+            .iter()
+            .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Downloading)
+            .count();
+        let qd = all
+            .iter()
+            .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Queued)
+            .count();
+        (act, qd)
+    };
+
+    let (act0, qd0) = count_state(&mgr);
+    assert_eq!((act0, qd0), (2, 2), "Initial StartQueue: 2 active, 2 queued");
+
+    // Rapid change sequence: 2 -> 1 -> 5 -> 2 -> 1
+    // Step A: 2 -> 1
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: qid.clone(),
+        name: "Churn Queue".into(),
+        max_parallel: 1,
+        schedule_id: None,
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (act1, qd1) = count_state(&mgr);
+    assert_eq!((act1, qd1), (1, 3), "UpsertQueue(1): 1 active, 3 queued");
+
+    // Step B: 1 -> 5 (all 4 should start)
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: qid.clone(),
+        name: "Churn Queue".into(),
+        max_parallel: 5,
+        schedule_id: None,
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (act5, qd5) = count_state(&mgr);
+    assert_eq!((act5, qd5), (4, 0), "UpsertQueue(5): 4 active, 0 queued");
+
+    // Step C: 5 -> 2
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: qid.clone(),
+        name: "Churn Queue".into(),
+        max_parallel: 2,
+        schedule_id: None,
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (act2, qd2) = count_state(&mgr);
+    assert_eq!((act2, qd2), (2, 2), "UpsertQueue(2): 2 active, 2 queued");
+
+    // Step D: 2 -> 1
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: qid.clone(),
+        name: "Churn Queue".into(),
+        max_parallel: 1,
+        schedule_id: None,
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (act1_again, qd1_again) = count_state(&mgr);
+    assert_eq!((act1_again, qd1_again), (1, 3), "UpsertQueue(1) again: 1 active, 3 queued");
+
+    // Step E: Call PauseAll -> active must be 0
+    mgr.handle_command(CoreCommand::PauseAll).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (act_paused, _) = count_state(&mgr);
+    assert_eq!(act_paused, 0, "After PauseAll: 0 active");
+    assert_eq!(mgr.active_worker_count(), 0, "After PauseAll: active_worker_count == 0");
+
+    // Step F: Call StartQueue -> active 1, queued 3 (since max_parallel=1)
+    mgr.handle_command(CoreCommand::StartQueue {
+        queue_id: qid.clone(),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (act_final, qd_final) = count_state(&mgr);
+    assert_eq!((act_final, qd_final), (1, 3), "After StartQueue: 1 active, 3 queued");
+    assert_eq!(mgr.active_worker_count(), 1, "active_worker_count == 1");
+
+    // Invariant: 0 duplicate worker tasks throughout all transitions
+    let dups = mgr.duplicate_worker_spawns_detected();
+    assert_eq!(dups, 0, "0 duplicate workers must be spawned during churn, found {dups}");
+
+    // Cleanup
+    for id in ids {
+        let _ = mgr
+            .handle_command(CoreCommand::CancelDownload {
+                id,
+                delete_partial_file: false,
+            })
+            .await;
+    }
+}
