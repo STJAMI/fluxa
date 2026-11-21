@@ -48,7 +48,7 @@ pub struct CoreManager {
     pub global_limiter: TokenBucketLimiter,
     pub batcher: EventBatcher,
     pub event_tx: broadcast::Sender<CoreEvent>,
-    active_controls: Arc<Mutex<BTreeMap<DownloadId, ActiveWorker>>>,
+    pub(crate) active_controls: Arc<Mutex<BTreeMap<DownloadId, ActiveWorker>>>,
     pub next_worker_generation: Arc<std::sync::atomic::AtomicU64>,
     sniffed_media: Arc<Mutex<Vec<SniffedMediaItem>>>,
     countdown_handle: Arc<Mutex<Option<FinishCountdownHandle>>>,
@@ -771,7 +771,7 @@ impl CoreManager {
         };
 
         if self.is_cancelled_or_deleted(&id) || ctrl.is_cancelled() || ctrl.is_paused() {
-            self.cleanup_worker_on_exit(&id, gen, false);
+            self.cleanup_worker_on_exit(&id, gen, true);
             return Ok(());
         }
         let settings = self.db.load_settings()?;
@@ -784,20 +784,20 @@ impl CoreManager {
         loop {
             attempt += 1;
             if self.is_cancelled_or_deleted(&id) || ctrl.is_cancelled() || ctrl.is_paused() {
-                self.cleanup_worker_on_exit(&id, gen, false);
+                self.cleanup_worker_on_exit(&id, gen, true);
                 return Ok(());
             }
 
             let mut item = match self.db.list_downloads()?.into_iter().find(|d| d.id == id) {
                 Some(it) => it,
                 None => {
-                    self.cleanup_worker_on_exit(&id, gen, false);
+                    self.cleanup_worker_on_exit(&id, gen, true);
                     return Err(FluxaError::NotFound(id.clone()));
                 }
             };
 
             if self.is_cancelled_or_deleted(&id) || ctrl.is_cancelled() || ctrl.is_paused() {
-                self.cleanup_worker_on_exit(&id, gen, false);
+                self.cleanup_worker_on_exit(&id, gen, true);
                 return Ok(());
             }
 
@@ -819,7 +819,7 @@ impl CoreManager {
             );
 
             if self.is_cancelled_or_deleted(&id) || ctrl.is_cancelled() || ctrl.is_paused() {
-                self.cleanup_worker_on_exit(&id, gen, false);
+                self.cleanup_worker_on_exit(&id, gen, true);
                 return Ok(());
             }
 
@@ -1444,7 +1444,7 @@ impl CoreManager {
                 .iter()
                 .filter(|d| {
                     d.queue_id.as_deref() == Some(queue_id)
-                        && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                        && (controls.get(&d.id).map_or(false, |w| !w.stopping || w.relaunch_on_exit)
                             || (d.status == DownloadStatus::Downloading
                                 && !controls.contains_key(&d.id)))
                 })
@@ -1455,34 +1455,41 @@ impl CoreManager {
                 return;
             }
 
-            let queued_items: Vec<DownloadItem> = all
-                .into_iter()
-                .filter(|d| {
-                    d.queue_id.as_deref() == Some(queue_id)
-                        && d.status == DownloadStatus::Queued
-                        && !controls.contains_key(&d.id)
-                })
-                .take(slots)
-                .collect();
-
-            for mut d in queued_items {
-                let gen = self
-                    .next_worker_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let ctrl = JobControlHandle::new();
-                controls.insert(
-                    d.id.clone(),
-                    ActiveWorker {
-                        generation: gen,
-                        ctrl: ctrl.clone(),
-                        stopping: false,
-                        relaunch_on_exit: false,
-                    },
-                );
-                d.status = DownloadStatus::Downloading;
-                let _ = self.db.upsert_download(&d, None);
-                self.emit_upserted(d.clone());
-                to_spawn.push((d.id, gen, ctrl));
+            let mut filled = 0;
+            for mut d in all.into_iter().filter(|d| {
+                d.queue_id.as_deref() == Some(queue_id) && d.status == DownloadStatus::Queued
+            }) {
+                if filled >= slots {
+                    break;
+                }
+                if let Some(worker) = controls.get_mut(&d.id) {
+                    if worker.stopping {
+                        worker.relaunch_on_exit = true;
+                        d.status = DownloadStatus::Downloading;
+                        let _ = self.db.upsert_download(&d, None);
+                        self.emit_upserted(d.clone());
+                        filled += 1;
+                    }
+                } else {
+                    let gen = self
+                        .next_worker_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let ctrl = JobControlHandle::new();
+                    controls.insert(
+                        d.id.clone(),
+                        ActiveWorker {
+                            generation: gen,
+                            ctrl: ctrl.clone(),
+                            stopping: false,
+                            relaunch_on_exit: false,
+                        },
+                    );
+                    d.status = DownloadStatus::Downloading;
+                    let _ = self.db.upsert_download(&d, None);
+                    self.emit_upserted(d.clone());
+                    to_spawn.push((d.id, gen, ctrl));
+                    filled += 1;
+                }
             }
         }
 
@@ -1537,6 +1544,7 @@ impl CoreManager {
             let mut controls = self.active_controls.lock();
             if let Some(w) = controls.get_mut(id) {
                 w.stopping = true;
+                w.relaunch_on_exit = false;
                 w.ctrl.pause();
             }
         }
@@ -1589,6 +1597,7 @@ impl CoreManager {
             let mut controls = self.active_controls.lock();
             if let Some(w) = controls.get_mut(id) {
                 w.stopping = true;
+                w.relaunch_on_exit = false;
                 w.ctrl.pause();
             }
         }
@@ -1796,6 +1805,7 @@ impl CoreManager {
                     let mut controls = self.active_controls.lock();
                     for worker in controls.values_mut() {
                         worker.stopping = true;
+                        worker.relaunch_on_exit = false;
                         worker.ctrl.pause();
                     }
                 }
@@ -2076,7 +2086,7 @@ impl CoreManager {
                     for d in &all {
                         if d.queue_id.as_deref() == Some(q.id.as_str()) {
                             if let Some(worker) = controls.get_mut(&d.id) {
-                                if !worker.stopping {
+                                if !worker.stopping || worker.relaunch_on_exit {
                                     q_active_ids.push(d.id.clone());
                                 }
                             } else if d.status == DownloadStatus::Downloading {
@@ -2092,6 +2102,7 @@ impl CoreManager {
                         for id in q_active_ids.into_iter().rev().take(excess) {
                             if let Some(worker) = controls.get_mut(&id) {
                                 worker.stopping = true;
+                                worker.relaunch_on_exit = false;
                                 worker.ctrl.pause();
                             }
                             requeue.push(id);
@@ -2294,6 +2305,7 @@ impl CoreManager {
                     for (id, worker) in controls.iter_mut() {
                         if q_ids.contains(id) {
                             worker.stopping = true;
+                            worker.relaunch_on_exit = false;
                             worker.ctrl.pause();
                         }
                     }

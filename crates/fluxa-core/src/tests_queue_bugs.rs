@@ -633,11 +633,7 @@ async fn test_b5_raising_max_parallel_immediately_pumps_queued_items() {
 
 #[tokio::test]
 async fn test_b6_no_duplicate_workers_on_concurrent_start_pump_resume() {
-    use std::sync::atomic::Ordering;
-
     let server = TestServerHandle::start().await;
-    // Heavy throttle so downloads remain in-flight throughout the concurrent calls
-    server.control.throttle_chunk_delay_ms.store(300, Ordering::SeqCst);
 
     let tmp = tempfile::tempdir().unwrap();
     let mgr = make_manager(&tmp);
@@ -655,7 +651,7 @@ async fn test_b6_no_duplicate_workers_on_concurrent_start_pump_resume() {
 
     let mut ids = Vec::new();
     for i in 1..=4 {
-        let url = server.url(&format!("/range/52428800?i={i}"));
+        let url = server.url(&format!("/range/209715200?i={i}"));
         let mut req = make_queued_req(&url, &format!("b6_{i}.bin"), &tmp);
         req.queue_id = Some(qid.clone());
         let item = mgr.add_download(req).await.unwrap();
@@ -770,10 +766,7 @@ async fn test_b6_no_duplicate_workers_on_concurrent_start_pump_resume() {
 
 #[tokio::test]
 async fn test_b7_rapid_upsert_queue_max_parallel_changes_no_duplicate_or_leaked_workers() {
-    use std::sync::atomic::Ordering;
-
     let server = TestServerHandle::start().await;
-    server.control.throttle_chunk_delay_ms.store(300, Ordering::SeqCst);
 
     let tmp = tempfile::tempdir().unwrap();
     let mgr = make_manager(&tmp);
@@ -791,7 +784,7 @@ async fn test_b7_rapid_upsert_queue_max_parallel_changes_no_duplicate_or_leaked_
 
     let mut ids = Vec::new();
     for i in 1..=4 {
-        let url = server.url(&format!("/range/52428800?i={i}"));
+        let url = server.url(&format!("/range/209715200?i={i}"));
         let mut req = make_queued_req(&url, &format!("b7_{i}.bin"), &tmp);
         req.queue_id = Some(qid.clone());
         let item = mgr.add_download(req).await.unwrap();
