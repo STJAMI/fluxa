@@ -535,3 +535,96 @@ async fn test_b4_move_to_queue_preserves_custom_queue_when_lowering_max_parallel
     let _ = mgr.handle_command(CoreCommand::CancelDownload { id: item5.id, delete_partial_file: false }).await;
     let _ = mgr.handle_command(CoreCommand::CancelDownload { id: item6.id, delete_partial_file: false }).await;
 }
+
+// ─── Test 5: Raising max_parallel immediately pumps queued items ──────────────
+//
+// Queue "new" running with max_parallel=2 and 3 downloads (2 Downloading, 1 Queued).
+// Call UpsertQueue raising max_parallel to 5.
+// Assert the 3rd download transitions to Downloading immediately without needing ResumeAll.
+
+#[tokio::test]
+async fn test_b5_raising_max_parallel_immediately_pumps_queued_items() {
+    use std::sync::atomic::Ordering;
+
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(500, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = make_manager(&tmp);
+
+    let qid = "new".to_string();
+    mgr.db
+        .upsert_queue(&QueueConfig {
+            id: qid.clone(),
+            name: "New Queue".into(),
+            max_parallel: 2,
+            schedule_id: None,
+            speed_limit_bps: None,
+        })
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for i in 1..=3 {
+        let url = server.url(&format!("/range/1048576?i={i}"));
+        let mut req = make_queued_req(&url, &format!("b5_{i}.bin"), &tmp);
+        req.queue_id = Some(qid.clone());
+        let item = mgr.add_download(req).await.unwrap();
+        ids.push(item.id);
+    }
+
+    // Start queue "new" -> 2 Downloading, 1 Queued
+    mgr.handle_command(CoreCommand::StartQueue { queue_id: qid.clone() })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let all_before = mgr.db.list_downloads().unwrap();
+    let active_before = all_before
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Downloading)
+        .count();
+    let queued_before = all_before
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Queued)
+        .count();
+    assert_eq!(active_before, 2, "setup: 2 active");
+    assert_eq!(queued_before, 1, "setup: 1 queued");
+
+    // Simulate the real-window state: queue was previously stopped or had stopped flag set,
+    // but has active downloads running.
+    mgr.set_queue_stopped(&qid, true);
+
+    // Raise max_parallel to 5 via UpsertQueue
+    mgr.handle_command(CoreCommand::UpsertQueue(QueueConfig {
+        id: qid.clone(),
+        name: "New Queue".into(),
+        max_parallel: 5,
+        schedule_id: None,
+        speed_limit_bps: None,
+    }))
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Assert the 3rd download transitioned to Downloading immediately
+    let all_after = mgr.db.list_downloads().unwrap();
+    let active_after = all_after
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Downloading)
+        .count();
+    let queued_after = all_after
+        .iter()
+        .filter(|d| d.queue_id.as_deref() == Some(&qid) && d.status == DownloadStatus::Queued)
+        .count();
+    assert_eq!(
+        active_after, 3,
+        "Raising max_parallel to 5 must immediately start 3rd download, but active={active_after}, queued={queued_after}"
+    );
+    assert_eq!(queued_after, 0);
+
+    // Cleanup
+    for id in ids {
+        let _ = mgr.handle_command(CoreCommand::CancelDownload { id, delete_partial_file: false }).await;
+    }
+}

@@ -1835,13 +1835,18 @@ impl CoreManager {
                     .collect();
                 drop(active_ctrls);
 
+                let has_active = !active_items.is_empty();
+                if has_active {
+                    self.set_queue_stopped(&q.id, false);
+                }
+
                 let target_limit = q.max_parallel as usize;
                 if active_items.len() > target_limit {
                     let excess_count = active_items.len() - target_limit;
                     for d in active_items.iter().rev().take(excess_count) {
                         let _ = self.requeue_download(&d.id);
                     }
-                } else if active_items.len() < target_limit && !self.is_queue_stopped(&q.id) {
+                } else if active_items.len() < target_limit && (!self.is_queue_stopped(&q.id) || has_active) {
                     self.pump_queue(&q.id);
                 }
 
