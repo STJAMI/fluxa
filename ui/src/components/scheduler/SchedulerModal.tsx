@@ -8,9 +8,10 @@ import {
   Check,
   AlertCircle,
   ListOrdered,
+  Power,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
-import { ScheduleConfig } from '../../lib/types.gen';
+import { ScheduleConfig, FinishScheduleAction } from '../../lib/types.gen';
 import {
   DAY_NAMES,
   validateScheduleForm,
@@ -32,6 +33,7 @@ export const SchedulerModal: React.FC = () => {
   const [stopTime, setStopTime] = useState('06:00');
   const [hasStopTime, setHasStopTime] = useState(true);
   const [daysOfWeek, setDaysOfWeek] = useState<number[]>([1, 2, 3, 4, 5]);
+  const [actionOnFinish, setActionOnFinish] = useState<'none' | 'exit_app' | 'sleep' | 'hibernate' | 'shutdown'>('none');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [successNotice, setSuccessNotice] = useState(false);
@@ -66,6 +68,8 @@ export const SchedulerModal: React.FC = () => {
         setHasStopTime(false);
       }
       setDaysOfWeek(linkedSchedule.days_of_week || [0, 1, 2, 3, 4, 5, 6]);
+      const actType = (linkedSchedule.action_on_finish as any)?.type || 'none';
+      setActionOnFinish(actType);
     } else {
       // Default template for unconfigured queue
       setEnabled(false);
@@ -73,6 +77,7 @@ export const SchedulerModal: React.FC = () => {
       setStopTime('06:00');
       setHasStopTime(true);
       setDaysOfWeek([0, 1, 2, 3, 4, 5, 6]);
+      setActionOnFinish('none');
     }
     setError(null);
   }, [selectedQueueId, queues, schedules]);
@@ -114,7 +119,7 @@ export const SchedulerModal: React.FC = () => {
         stop_time: effectiveStopTime,
         days_of_week: daysOfWeek,
         repeat: true,
-        action_on_finish: { type: 'none' },
+        action_on_finish: { type: actionOnFinish } as FinishScheduleAction,
         speed_limit_during_bps: null,
         enabled,
       };
@@ -328,6 +333,36 @@ export const SchedulerModal: React.FC = () => {
               <span>End of Window Behavior</span>
             </div>
             When the schedule window ends, currently active downloads finish their current task, but no new queued downloads will start.
+          </div>
+
+          {/* Post-Queue Finish Action */}
+          <div className="p-3 rounded-control bg-surface border border-border space-y-2">
+            <label htmlFor="post-queue-action-select" className="text-[11px] font-semibold text-content-primary flex items-center justify-between">
+              <span className="flex items-center gap-1.5">
+                <Power className="w-3.5 h-3.5 text-accent-primary" />
+                <span>When All Downloads Finish</span>
+              </span>
+              <span className="text-content-muted text-[10px]">
+                {actionOnFinish === 'none' ? 'No action' : '60s countdown dialog'}
+              </span>
+            </label>
+            <select
+              id="post-queue-action-select"
+              aria-label="When all downloads finish"
+              data-testid="post-queue-action-select"
+              value={actionOnFinish}
+              onChange={(e) => setActionOnFinish(e.target.value as any)}
+              className="w-full h-8 px-2.5 rounded-control bg-surface-base border border-border text-content-primary focus:outline-none focus:border-accent-primary text-xs"
+            >
+              <option value="none">None (keep Fluxa running)</option>
+              <option value="exit_app">Exit Fluxa</option>
+              <option value="sleep">Put computer to sleep</option>
+              <option value="hibernate">Hibernate computer</option>
+              <option value="shutdown">Shut down computer</option>
+            </select>
+            <p className="text-[10px] text-content-muted leading-tight">
+              Sleep, hibernate, and shut down actions will show a 60-second countdown with an immediate Cancel button before executing.
+            </p>
           </div>
 
           {/* Error & Success Notices */}

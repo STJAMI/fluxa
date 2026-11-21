@@ -1110,6 +1110,7 @@ impl CoreManager {
                 // If item belonged to a queue, start the next queued item in that queue!
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
+                    self.check_queue_finish_action(qid);
                 }
                 Ok(())
             }
@@ -1275,6 +1276,41 @@ impl CoreManager {
 
         for id in to_spawn {
             self.spawn_download_worker(id);
+        }
+    }
+
+    pub fn check_queue_finish_action(self: &Arc<Self>, queue_id: &str) {
+        let Ok(queues) = self.db.list_queues() else {
+            return;
+        };
+        let Some(q) = queues.into_iter().find(|q| q.id == queue_id) else {
+            return;
+        };
+        let Some(ref sched_id) = q.schedule_id else {
+            return;
+        };
+        let Ok(schedules) = self.db.list_schedules() else {
+            return;
+        };
+        let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) else {
+            return;
+        };
+        if !sched.enabled || matches!(sched.action_on_finish, FinishScheduleAction::None) {
+            return;
+        }
+
+        let Ok(all) = self.db.list_downloads() else {
+            return;
+        };
+        let active_ctrls = self.active_controls.lock();
+        let remaining_in_queue = all.iter().any(|d| {
+            d.queue_id.as_deref() == Some(queue_id)
+                && (d.status == DownloadStatus::Queued
+                    || d.status == DownloadStatus::Downloading
+                    || active_ctrls.contains_key(&d.id))
+        });
+        if !remaining_in_queue {
+            self.start_finish_action_countdown(sched.action_on_finish, 60);
         }
     }
 

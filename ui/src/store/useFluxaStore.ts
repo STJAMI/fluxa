@@ -6,6 +6,7 @@ import {
   Category,
   QueueConfig,
   ScheduleConfig,
+  FinishScheduleAction,
   AppSettings,
   DailyStats,
   ThemeMode,
@@ -127,6 +128,9 @@ interface FluxaState {
   settingsOpen: boolean;
   schedulerOpen: boolean;
   activeSchedulerQueueId: string | null;
+  countdownActive: boolean;
+  countdownAction: FinishScheduleAction | null;
+  countdownSecondsRemaining: number;
   theme: ThemeMode;
   compactDensity: boolean;
   initialized: boolean;
@@ -152,6 +156,8 @@ interface FluxaState {
   // Schedule Operations
   upsertSchedule: (schedule: ScheduleConfig, queueId?: string) => Promise<void>;
   deleteSchedule: (id: string) => Promise<void>;
+  cancelCountdown: () => Promise<void>;
+  triggerFinishAction: (action: FinishScheduleAction, seconds?: number) => Promise<void>;
 
   // Core Commands
   pauseDownload: (id: DownloadId) => Promise<void>;
@@ -225,6 +231,9 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   settingsOpen: false,
   schedulerOpen: false,
   activeSchedulerQueueId: null,
+  countdownActive: false,
+  countdownAction: null,
+  countdownSecondsRemaining: 0,
   theme: 'dark',
   compactDensity: false,
   initialized: false,
@@ -493,6 +502,28 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
             break;
           }
 
+          case 'schedule_countdown_started': {
+            const countdownPayload = event.payload as {
+              action: FinishScheduleAction;
+              seconds_remaining: number;
+            };
+            set({
+              countdownActive: true,
+              countdownAction: countdownPayload.action,
+              countdownSecondsRemaining: countdownPayload.seconds_remaining,
+            });
+            break;
+          }
+
+          case 'schedule_countdown_cancelled': {
+            set({
+              countdownActive: false,
+              countdownAction: null,
+              countdownSecondsRemaining: 0,
+            });
+            break;
+          }
+
           default:
             break;
         }
@@ -574,6 +605,23 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     const { queues } = get();
     const updatedQueues = queues.map((q) => (q.schedule_id === id ? { ...q, schedule_id: null } : q));
     set({ schedules: updatedSchedules, queues: updatedQueues });
+  },
+
+  cancelCountdown: async () => {
+    set({
+      countdownActive: false,
+      countdownAction: null,
+      countdownSecondsRemaining: 0,
+    });
+    try {
+      await coreClient.dispatch('cancel_finish_action_countdown');
+    } catch (err) {
+      console.error('Failed to cancel finish action countdown:', err);
+    }
+  },
+
+  triggerFinishAction: async (action: FinishScheduleAction, seconds = 60) => {
+    await coreClient.dispatch('trigger_finish_action', { action, countdown_seconds: seconds });
   },
 
   setTheme: (theme: ThemeMode) => {

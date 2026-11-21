@@ -40,6 +40,10 @@ pub struct WindowsPowerController;
 
 impl PowerController for WindowsPowerController {
     fn execute_finish_action(&self, action: &FinishScheduleAction) -> FluxaResult<()> {
+        if cfg!(debug_assertions) || cfg!(test) || std::env::var("FLUXA_DRY_RUN_POWER").is_ok() {
+            crate::log_info!("Dry-run power controller executed: {:?}", action);
+            return Ok(());
+        }
         match action {
             FinishScheduleAction::None => Ok(()),
             FinishScheduleAction::ExitApp => {

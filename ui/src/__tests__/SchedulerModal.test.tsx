@@ -153,4 +153,28 @@ describe('SchedulerModal Component', () => {
       'Start time and stop time cannot be identical'
     );
   });
+
+  it('allows selecting and saving post-queue finish action', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch');
+    render(<SchedulerModal />);
+
+    // Select sleep action
+    const actionSelect = screen.getByTestId('post-queue-action-select');
+    fireEvent.change(actionSelect, { target: { value: 'sleep' } });
+
+    // Save schedule
+    const saveBtn = screen.getByTestId('save-schedule-btn');
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        'upsert_schedule',
+        expect.objectContaining({
+          action_on_finish: { type: 'sleep' },
+        })
+      );
+    });
+
+    dispatchSpy.mockRestore();
+  });
 });

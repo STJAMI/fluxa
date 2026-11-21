@@ -5,6 +5,7 @@ import { DetailDrawer } from './components/drawer/DetailDrawer';
 import { AddDownloadDialog } from './components/dialogs/AddDownloadDialog';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { SchedulerModal } from './components/scheduler/SchedulerModal';
+import { CountdownDialog } from './components/dialogs/CountdownDialog';
 import { ToastContainer } from './components/toast/ToastContainer';
 
 export default function App() {
@@ -20,6 +21,7 @@ export default function App() {
       <AddDownloadDialog />
       <SettingsModal />
       <SchedulerModal />
+      <CountdownDialog />
       <ToastContainer />
     </Shell>
   );
