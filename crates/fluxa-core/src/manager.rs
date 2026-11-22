@@ -732,6 +732,68 @@ impl CoreManager {
         self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
     }
 
+    pub(crate) fn on_ytdlp_progress_update(
+        &self,
+        id: &DownloadId,
+        prog: fluxa_media::YtDlpProgress,
+        item_total: &std::sync::atomic::AtomicU64,
+        item_for_upsert: &parking_lot::Mutex<DownloadItem>,
+    ) {
+        if self.is_cancelled_or_deleted(id) {
+            return;
+        }
+
+        // When total_bytes transitions from 0/None to > 0, update item and emit DownloadUpserted
+        if let Some(total) = prog.total_bytes.filter(|&t| t > 0) {
+            if item_total.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                item_total.store(total, std::sync::atomic::Ordering::Relaxed);
+                let mut cur = item_for_upsert.lock().clone();
+                cur.size = Some(total);
+                *item_for_upsert.lock() = cur.clone();
+                let _ = self.db.upsert_download(&cur, None);
+                self.emit_upserted(cur);
+            }
+        }
+
+        let total_for_diff = match prog.total_bytes {
+            Some(t) if t > 0 => Some(t),
+            _ => {
+                let cur = item_total.load(std::sync::atomic::Ordering::Relaxed);
+                if cur > 0 {
+                    Some(cur)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let eta = prog.eta_secs.or_else(|| match (total_for_diff, prog.speed_bps) {
+            (Some(total), spd) if spd > 0 && total > prog.downloaded_bytes => {
+                Some((total - prog.downloaded_bytes) / spd)
+            }
+            _ => None,
+        });
+
+        self.batcher.record_diff(ProgressDiff {
+            id: id.clone(),
+            revision: self.next_revision(id),
+            downloaded: prog.downloaded_bytes,
+            size: total_for_diff,
+            speed_bps: prog.speed_bps,
+            eta_secs: eta,
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: vec![fluxa_common::SegmentView {
+                idx: 0,
+                start: 0,
+                end: total_for_diff.unwrap_or(prog.downloaded_bytes),
+                downloaded: prog.downloaded_bytes,
+                active: true,
+                speed_bps: prog.speed_bps,
+            }],
+        });
+    }
+
     pub fn set_clock(&self, clock: Arc<dyn crate::scheduler::Clock>) {
         *self.clock.write() = clock;
     }
@@ -1178,10 +1240,13 @@ impl CoreManager {
                     Some(ytdlp_bin) => {
                         let ffmpeg_bin = fluxa_media::resolve_sidecar("ffmpeg", settings.ffmpeg_path.as_deref(), &self.data_dir);
                         let cookies = self.db.load_decrypted_cookies(&id);
-                        let batcher = self.batcher.clone();
                         let id_for_prog = id.clone();
                         let mgr_ytdlp = Arc::clone(self);
                         let ctrl_ytdlp = ctrl.clone();
+                        let item_total = Arc::new(std::sync::atomic::AtomicU64::new(item.size.unwrap_or(0)));
+                        let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
+                        let item_total_cb = Arc::clone(&item_total);
+                        let item_upsert_cb = Arc::clone(&item_for_upsert);
 
                         let res = fluxa_media::run_supervised_ytdlp_download(
                             &ytdlp_bin,
@@ -1205,32 +1270,11 @@ impl CoreManager {
                                 let cid = id.clone();
                                 move || c.is_cancelled() || m.is_cancelled_or_deleted(&cid)
                             },
-                            move |dl_bytes, total_bytes_opt, speed| {
+                            move |prog| {
                                 if ctrl_ytdlp.is_paused() || ctrl_ytdlp.is_cancelled() {
                                     return;
                                 }
-                                let eta = match (total_bytes_opt, speed) {
-                                    (Some(total), spd) if spd > 0 && total > dl_bytes => Some((total - dl_bytes) / spd),
-                                    _ => None,
-                                };
-                                batcher.record_diff(ProgressDiff {
-                                    id: id_for_prog.clone(),
-                                    revision: mgr_ytdlp.next_revision(&id_for_prog),
-                                    downloaded: dl_bytes,
-                                    size: total_bytes_opt,
-                                    speed_bps: speed,
-                                    eta_secs: eta,
-                                    status: DownloadStatus::Downloading,
-                                    error: None,
-                                    segments: vec![fluxa_common::SegmentView {
-                                        idx: 0,
-                                        start: 0,
-                                        end: total_bytes_opt.unwrap_or(dl_bytes),
-                                        downloaded: dl_bytes,
-                                        active: true,
-                                        speed_bps: speed,
-                                    }],
-                                });
+                                mgr_ytdlp.on_ytdlp_progress_update(&id_for_prog, prog, &item_total_cb, &item_upsert_cb);
                             },
                         ).await;
 
@@ -1244,6 +1288,7 @@ impl CoreManager {
                                         item.dir = new_dir.to_string();
                                     }
                                 }
+                                item.size = Some(total_bytes);
                                 Ok((total_bytes, None))
                             }
                             Err(e) => Err(e),

@@ -825,9 +825,18 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
 
     // Assert line was written to fluxa.log with id, name, and bytes kept
     let log_file = tmp.path().join("logs").join("fluxa.log");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut log_contents = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(c) = std::fs::read_to_string(&log_file) {
+            if c.contains("Startup reconciliation: id=dl-orphaned-reconcile, name=\"orphaned.bin\", bytes kept=16384") {
+                log_contents = c;
+                break;
+            }
+            log_contents = c;
+        }
+    }
     assert!(log_file.exists(), "fluxa.log must exist at {}", log_file.display());
-    let log_contents = std::fs::read_to_string(&log_file).unwrap();
     assert!(
         log_contents.contains("Startup reconciliation: id=dl-orphaned-reconcile, name=\"orphaned.bin\", bytes kept=16384"),
         "fluxa.log must log one line per reconciled row (id, name, bytes kept). Contents:\n{log_contents}"
@@ -2192,9 +2201,17 @@ async fn test_startup_logging_outputs_per_row_summary_and_reconciliation() {
     let _mgr = CoreManager::new(db2, data_dir, false);
 
     // Let log messages flush to disk
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let mut log_content = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(c) = std::fs::read_to_string(&log_path) {
+            if c.contains("Startup download: id=dl-startup-4") {
+                log_content = c;
+                break;
+            }
+            log_content = c;
+        }
+    }
 
     // (a) One line per loaded row (id, name, status, created_at; no full URLs, no credentials)
     for i in 1..=4 {
@@ -2780,6 +2797,68 @@ async fn test_ytdlp_download_worker_dispatch_and_missing_binary() {
         }
     }
     assert!(failed, "Download should transition to Failed status when yt-dlp binary is missing");
+}
+
+#[tokio::test]
+async fn test_ytdlp_progress_callback_updates_total_bytes_and_emits_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(StorageDb::open_in_memory().unwrap());
+    let mgr = CoreManager::new(db, tmp.path().to_path_buf(), false);
+
+    let mut req = sample_request("https://www.youtube.com/watch?v=aqz-KE-bpKQ", "watch", &tmp);
+    req.media_type = Some("ytdlp".into());
+    req.start_mode = StartMode::SaveForLater; // prevent worker from auto-running
+    req.known_size = None;
+
+    let item = mgr.add_download(req).await.unwrap();
+    assert!(item.size == None || item.size == Some(0));
+
+    let mut rx = mgr.event_tx.subscribe();
+
+    let item_total = std::sync::atomic::AtomicU64::new(0);
+    let item_lock = parking_lot::Mutex::new(item.clone());
+
+    // Progress update with total_bytes = 52428800, downloaded = 10485760, speed = 2097152
+    let prog = fluxa_media::YtDlpProgress {
+        downloaded_bytes: 10485760,
+        total_bytes: Some(52428800),
+        speed_bps: 2097152,
+        eta_secs: Some(20),
+        percent: Some(20.0),
+    };
+
+    mgr.on_ytdlp_progress_update(&item.id, prog, &item_total, &item_lock);
+
+    // Verify item_total was updated
+    assert_eq!(item_total.load(std::sync::atomic::Ordering::Relaxed), 52428800);
+
+    // Verify item in DB was updated with new total_bytes (size)
+    let updated_item = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
+    assert_eq!(updated_item.size, Some(52428800));
+
+    // Verify DownloadUpserted event was emitted
+    let mut upserted_received = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let CoreEvent::DownloadUpserted(upserted) = evt {
+            if upserted.id == item.id && upserted.size == Some(52428800) {
+                upserted_received = true;
+                break;
+            }
+        }
+    }
+    assert!(upserted_received, "Must emit DownloadUpserted with updated size");
+
+    // Flush batcher and verify ProgressDiff contains the progress
+    let evt = mgr.batcher.flush_batch().expect("EventBatcher must produce progress batch event");
+    if let CoreEvent::ProgressBatch(payload) = evt {
+        let diff = payload.diffs.into_iter().find(|d| d.id == item.id).unwrap();
+        assert_eq!(diff.downloaded, 10485760);
+        assert_eq!(diff.size, Some(52428800));
+        assert_eq!(diff.speed_bps, 2097152);
+        assert_eq!(diff.eta_secs, Some(20));
+    } else {
+        panic!("Expected ProgressBatch event");
+    }
 }
 
 

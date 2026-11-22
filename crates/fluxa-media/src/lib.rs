@@ -892,6 +892,275 @@ pub async fn kill_process_tree(pid: u32) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct YtDlpProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+    pub eta_secs: Option<u64>,
+    pub percent: Option<f64>,
+}
+
+fn parse_human_bytes(s: &str) -> Option<u64> {
+    let clean = s.trim().trim_start_matches('~').trim();
+    let mut num_end = 0;
+    for (i, c) in clean.char_indices() {
+        if c.is_ascii_digit() || c == '.' {
+            num_end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if num_end == 0 {
+        return None;
+    }
+    let num: f64 = clean[..num_end].parse().ok()?;
+    let unit = clean[num_end..].trim().to_ascii_lowercase();
+    let multiplier: f64 = match unit.as_str() {
+        "b" | "" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => 1.0,
+    };
+    Some((num * multiplier) as u64)
+}
+
+fn parse_human_speed(s: &str) -> u64 {
+    let clean = s.trim();
+    let without_s = clean.strip_suffix("/s").unwrap_or(clean);
+    parse_human_bytes(without_s).unwrap_or(0)
+}
+
+fn parse_eta_secs(s: &str) -> Option<u64> {
+    let clean = s.trim();
+    if let Ok(v) = clean.parse::<f64>() {
+        return Some(v as u64);
+    }
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.len() {
+        2 => {
+            let m: u64 = parts[0].parse().ok()?;
+            let s: u64 = parts[1].parse().ok()?;
+            Some(m * 60 + s)
+        }
+        3 => {
+            let h: u64 = parts[0].parse().ok()?;
+            let m: u64 = parts[1].parse().ok()?;
+            let s: u64 = parts[2].parse().ok()?;
+            Some(h * 3600 + m * 60 + s)
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtDlpProgress> {
+    let trimmed = line.trim();
+
+    // 1. FLUXA_PROG format
+    if let Some(pos) = trimmed.find("FLUXA_PROG|") {
+        let rest = &trimmed[pos + 11..];
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() >= 6 {
+            let downloaded_bytes = parts[0].trim().parse::<f64>().unwrap_or(0.0) as u64;
+
+            let total_bytes = parts[1]
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|&v| v > 0.0)
+                .map(|v| v as u64)
+                .or_else(|| {
+                    parts[2]
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|&v| v > 0.0)
+                        .map(|v| v as u64)
+                });
+
+            let speed_bps = parts[3].trim().parse::<f64>().unwrap_or(0.0) as u64;
+            let eta_secs = parse_eta_secs(parts[4]);
+            let percent = parts[5]
+                .trim()
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .ok();
+
+            return Some(YtDlpProgress {
+                downloaded_bytes,
+                total_bytes,
+                speed_bps,
+                eta_secs,
+                percent,
+            });
+        }
+    }
+
+    // 2. Legacy fluxa: format (download:fluxa:1000:5000:200)
+    if let Some(pos) = trimmed.find("fluxa:") {
+        let rest = &trimmed[pos + 6..];
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() >= 3 {
+            let downloaded_bytes = parts[0].trim().parse::<f64>().unwrap_or(0.0) as u64;
+            let total_bytes = parts[1]
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|&v| v > 0.0)
+                .map(|v| v as u64);
+            let speed_bps = parts[2].trim().parse::<f64>().unwrap_or(0.0) as u64;
+            let percent = match total_bytes {
+                Some(total) if total > 0 => Some((downloaded_bytes as f64 / total as f64) * 100.0),
+                _ => None,
+            };
+            return Some(YtDlpProgress {
+                downloaded_bytes,
+                total_bytes,
+                speed_bps,
+                eta_secs: None,
+                percent,
+            });
+        }
+    }
+
+    // 3. Standard [download] line fallback
+    // e.g. "[download]  12.3% of ~ 45.20MiB at  2.34MiB/s ETA 00:15 (frag 12/120)"
+    if trimmed.starts_with("[download]") {
+        let content = trimmed.strip_prefix("[download]").unwrap_or(trimmed).trim();
+        let mut percent = None;
+        let mut total_bytes = None;
+        let mut speed_bps = 0;
+        let mut eta_secs = None;
+
+        if let Some(pct_pos) = content.find('%') {
+            let before_pct = content[..pct_pos].trim();
+            if let Some(token) = before_pct.split_whitespace().last() {
+                percent = token.parse::<f64>().ok();
+            }
+        }
+
+        if let Some(of_pos) = content.find(" of ") {
+            let after_of = &content[of_pos + 4..];
+            let end_pos = after_of.find(" at ").unwrap_or(after_of.len());
+            total_bytes = parse_human_bytes(&after_of[..end_pos]);
+        }
+
+        if let Some(at_pos) = content.find(" at ") {
+            let after_at = &content[at_pos + 4..];
+            let end_pos = after_at.find(" ETA ").unwrap_or(after_at.len());
+            speed_bps = parse_human_speed(&after_at[..end_pos]);
+        }
+
+        if let Some(eta_pos) = content.find(" ETA ") {
+            let after_eta = &content[eta_pos + 5..].trim();
+            let eta_token = after_eta.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+            eta_secs = parse_eta_secs(eta_token);
+        }
+
+        let downloaded_bytes = match (total_bytes, percent) {
+            (Some(tot), Some(pct)) => ((tot as f64 * pct) / 100.0) as u64,
+            _ => 0,
+        };
+
+        if percent.is_some() || total_bytes.is_some() || speed_bps > 0 {
+            return Some(YtDlpProgress {
+                downloaded_bytes,
+                total_bytes,
+                speed_bps,
+                eta_secs,
+                percent,
+            });
+        }
+    }
+
+    None
+}
+
+pub fn build_ytdlp_download_args(
+    url: &str,
+    format_id: Option<&str>,
+    output_template: &str,
+    cookie_file_path: Option<&Path>,
+    referrer: Option<&str>,
+    user_agent: Option<&str>,
+    ffmpeg_location: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--no-playlist".to_string(),
+        "--newline".to_string(),
+        "--continue".to_string(),
+        "--no-warnings".to_string(),
+        "--progress".to_string(),
+        "--progress-template".to_string(),
+        "download:FLUXA_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s".to_string(),
+        "--print".to_string(),
+        "after_move:filepath".to_string(),
+    ];
+
+    if let Some(ffmpeg) = ffmpeg_location {
+        args.push("--ffmpeg-location".to_string());
+        args.push(ffmpeg.to_string_lossy().to_string());
+        args.push("--merge-output-format".to_string());
+        args.push("mp4".to_string());
+    }
+
+    if let Some(fmt) = format_id.filter(|s| !s.trim().is_empty()) {
+        args.push("-f".to_string());
+        if fmt.contains('+') || fmt.starts_with("best") || fmt.starts_with("ba") || fmt.starts_with("bv") {
+            args.push(fmt.to_string());
+        } else {
+            args.push(format!("{fmt}+ba/best/{fmt}"));
+        }
+    } else {
+        args.push("-f".to_string());
+        args.push("bv*+ba/b".to_string());
+    }
+
+    if let Some(cookies_path) = cookie_file_path {
+        args.push("--cookies".to_string());
+        args.push(cookies_path.to_string_lossy().to_string());
+    }
+
+    if let Some(ref r) = referrer.filter(|s| !s.trim().is_empty()) {
+        args.push("--referer".to_string());
+        args.push(r.to_string());
+    }
+
+    if let Some(ref ua) = user_agent.filter(|s| !s.trim().is_empty()) {
+        args.push("--user-agent".to_string());
+        args.push(ua.to_string());
+    }
+
+    args.push("-o".to_string());
+    args.push(output_template.to_string());
+
+    args.push(url.to_string());
+
+    args
+}
+
+fn sanitize_cmd_args_for_logging(args: &[String]) -> String {
+    let mut sanitized = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            sanitized.push("[REDACTED]".to_string());
+            skip_next = false;
+            continue;
+        }
+        if arg == "--cookies" {
+            sanitized.push(arg.clone());
+            skip_next = true;
+            continue;
+        }
+        sanitized.push(arg.clone());
+    }
+    sanitized.join(" ")
+}
+
 /// Runs a supervised `yt-dlp` download with live progress parsing, child process tree termination
 /// on pause/cancel, and final output filepath capture.
 pub async fn run_supervised_ytdlp_download<F1, F2, F3>(
@@ -911,48 +1180,13 @@ pub async fn run_supervised_ytdlp_download<F1, F2, F3>(
 where
     F1: Fn() -> bool + Send + 'static,
     F2: Fn() -> bool + Send + 'static,
-    F3: FnMut(u64, Option<u64>, u64) + Send,
+    F3: FnMut(YtDlpProgress) + Send,
 {
     let _cookie_guard = if let Some(cookie_str) = cookies.filter(|s| !s.trim().is_empty()) {
         Some(create_netscape_cookie_file(cookie_str, url)?)
     } else {
         None
     };
-
-    let mut cmd = Command::new(ytdlp_bin);
-    cmd.args([
-        "--newline",
-        "--continue",
-        "--no-warnings",
-        "--progress-template",
-        "download:fluxa:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.speed)s",
-        "--print",
-        "after_move:filepath",
-    ]);
-
-    if let Some(ffmpeg) = ffmpeg_bin {
-        cmd.arg("--ffmpeg-location").arg(ffmpeg);
-    }
-
-    if let Some(fmt) = format_id.filter(|s| !s.trim().is_empty()) {
-        if fmt.contains('+') || fmt.starts_with("best") || fmt.starts_with("ba") || fmt.starts_with("bv") {
-            cmd.arg("-f").arg(fmt);
-        } else {
-            cmd.arg("-f").arg(format!("{fmt}+ba/best/{fmt}"));
-        }
-    } else {
-        cmd.arg("-f").arg("bv*+ba/b");
-    }
-
-    if let Some(ref guard) = _cookie_guard {
-        cmd.arg("--cookies").arg(guard.path());
-    }
-    if let Some(ref r) = referrer.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--referer").arg(r);
-    }
-    if let Some(ref ua) = user_agent.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--user-agent").arg(ua);
-    }
 
     let out_template = if file_name.is_empty()
         || file_name.eq_ignore_ascii_case("watch")
@@ -964,9 +1198,24 @@ where
     } else {
         output_dir.join(format!("{file_name}.%(ext)s"))
     };
-    cmd.arg("-o").arg(&out_template);
-    cmd.arg(url);
 
+    let cmd_args = build_ytdlp_download_args(
+        url,
+        format_id,
+        &out_template.to_string_lossy(),
+        _cookie_guard.as_ref().map(|g| g.path()),
+        referrer,
+        user_agent,
+        ffmpeg_bin,
+    );
+
+    let sanitized_args = sanitize_cmd_args_for_logging(&cmd_args);
+    tracing::info!("[yt-dlp] Spawning: {} {}", ytdlp_bin.display(), sanitized_args);
+
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args(&cmd_args);
+    cmd.stdin(Stdio::null());
+    cmd.env("PYTHONUNBUFFERED", "1");
     configure_no_window(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -978,8 +1227,28 @@ where
         .stdout
         .take()
         .ok_or_else(|| FluxaError::Protocol("Child stdout missing".into()))?;
-    let mut reader = BufReader::new(stdout).lines();
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| FluxaError::Protocol("Child stderr missing".into()))?;
 
+    // Drain stderr concurrently in a separate tokio task to prevent Windows pipe deadlocks
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut last_error: Option<String> = None;
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                tracing::warn!("[yt-dlp stderr] {trimmed}");
+                if trimmed.starts_with("ERROR:") || trimmed.contains("ERROR") {
+                    last_error = Some(trimmed.to_string());
+                }
+            }
+        }
+        last_error
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
     let mut last_dl_bytes = 0u64;
     let mut captured_filepath: Option<PathBuf> = None;
 
@@ -991,6 +1260,7 @@ where
                         kill_process_tree(pid).await;
                     }
                     let _ = child.kill().await;
+                    stderr_task.abort();
                     return Err(FluxaError::Cancelled);
                 }
             }
@@ -998,16 +1268,9 @@ where
                 match line_res {
                     Ok(Some(line)) => {
                         let trimmed = line.trim();
-                        if let Some(pos) = trimmed.find("fluxa:") {
-                            let rest = &trimmed[pos + 6..];
-                            let parts: Vec<&str> = rest.split(':').collect();
-                            if parts.len() >= 3 {
-                                let dl = parts[0].parse::<f64>().unwrap_or(0.0) as u64;
-                                let total = parts[1].parse::<f64>().ok().map(|v| v as u64);
-                                let speed = parts[2].parse::<f64>().unwrap_or(0.0) as u64;
-                                last_dl_bytes = dl;
-                                on_progress(dl, total, speed);
-                            }
+                        if let Some(prog) = parse_ytdlp_progress_line(trimmed) {
+                            last_dl_bytes = prog.downloaded_bytes;
+                            on_progress(prog);
                         } else if !trimmed.is_empty() && !trimmed.starts_with('[') && !trimmed.starts_with("download:") {
                             let p = PathBuf::from(trimmed);
                             if p.is_file() || p.parent().map(|dir| dir.exists()).unwrap_or(false) {
@@ -1023,11 +1286,14 @@ where
     }
 
     let status = child.wait().await.map_err(|e| FluxaError::Io(e.to_string()))?;
+    let last_err_msg = stderr_task.await.ok().flatten();
+
     if !status.success() {
         if is_paused() || is_cancelled() {
             return Err(FluxaError::Cancelled);
         }
-        return Err(FluxaError::Protocol("yt-dlp download failed".into()));
+        let err_detail = last_err_msg.unwrap_or_else(|| "yt-dlp download failed".into());
+        return Err(FluxaError::Protocol(format!("yt-dlp error: {err_detail}")));
     }
 
     let final_size = if let Some(ref path) = captured_filepath {
@@ -1315,5 +1581,40 @@ mod tests {
         let audio_formats: Vec<_> = result.formats.iter().filter(|f| f.is_audio_only).collect();
         assert_eq!(audio_formats.len(), 2);
         assert!(!audio_formats[0].needs_ffmpeg_merge);
+    }
+
+    #[test]
+    fn test_ytdlp_download_args_and_progress_parser() {
+        let args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=RD123&start_radio=1",
+            Some("137"),
+            "C:\\Downloads\\%(title)s.%(ext)s",
+            None,
+            None,
+            None,
+            Some(Path::new("C:\\bin\\ffmpeg.exe")),
+        );
+
+        assert!(args.contains(&"--no-playlist".to_string()));
+        assert!(args.contains(&"--newline".to_string()));
+        assert!(args.contains(&"--progress".to_string()));
+        assert!(args.iter().any(|a| a.contains("FLUXA_PROG|")));
+
+        // Parse FLUXA_PROG line with NA total_bytes, float speed, and estimate fallback
+        let prog_line = "download:FLUXA_PROG|10485760|NA|52428800|2097152.5|20| 20.0%";
+        let p1 = parse_ytdlp_progress_line(prog_line).expect("Must parse FLUXA_PROG line");
+        assert_eq!(p1.downloaded_bytes, 10485760);
+        assert_eq!(p1.total_bytes, Some(52428800));
+        assert_eq!(p1.speed_bps, 2097152);
+        assert_eq!(p1.eta_secs, Some(20));
+
+        // Parse standard [download] line with ~ estimate and fragments
+        let standard_line = "[download]  12.3% of ~ 45.20MiB at  2.34MiB/s ETA 00:15 (frag 12/120)";
+        let p2 = parse_ytdlp_progress_line(standard_line).expect("Must parse standard [download] line");
+        assert_eq!(p2.percent, Some(12.3));
+        assert!(p2.total_bytes.unwrap() > 40_000_000);
+        assert!(p2.downloaded_bytes > 5_000_000);
+        assert!(p2.speed_bps > 2_000_000);
+        assert_eq!(p2.eta_secs, Some(15));
     }
 }
