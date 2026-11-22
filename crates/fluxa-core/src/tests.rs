@@ -2861,6 +2861,61 @@ async fn test_ytdlp_progress_callback_updates_total_bytes_and_emits_diff() {
     }
 }
 
+#[tokio::test]
+async fn test_ytdlp_pause_preserves_downloaded_and_size_and_never_resets_to_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(StorageDb::open_in_memory().unwrap());
+    let mgr = CoreManager::new(db, tmp.path().to_path_buf(), false);
+
+    let mut req = sample_request("https://www.youtube.com/watch?v=aqz-KE-bpKQ", "watch", &tmp);
+    req.media_type = Some("ytdlp".into());
+    req.start_mode = StartMode::SaveForLater;
+    req.known_size = None;
+
+    let item = mgr.add_download(req).await.unwrap();
+
+    let item_total = std::sync::atomic::AtomicU64::new(0);
+    let item_lock = parking_lot::Mutex::new(item.clone());
+
+    // Progress update with 42 MB of 100 MB
+    let prog = fluxa_media::YtDlpProgress {
+        downloaded_bytes: 42_000_000,
+        total_bytes: Some(100_000_000),
+        speed_bps: 2_000_000,
+        eta_secs: Some(29),
+        percent: Some(42.0),
+    };
+
+    mgr.on_ytdlp_progress_update(&item.id, prog, &item_total, &item_lock);
+
+    // Subscribe to events before pause
+    let mut rx = mgr.event_tx.subscribe();
+
+    // Pause the download
+    mgr.pause_download(&item.id).unwrap();
+
+    // DB must preserve downloaded and size
+    let paused_item = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
+    assert_eq!(paused_item.status, DownloadStatus::Paused);
+    assert_eq!(paused_item.downloaded, 42_000_000, "Pausing yt-dlp download must preserve downloaded bytes (never reset to 0)");
+    assert_eq!(paused_item.size, Some(100_000_000), "Pausing yt-dlp download must preserve size");
+
+    // DownloadUpserted event must also have preserved downloaded and size
+    let mut paused_upsert_event = None;
+    while let Ok(evt) = rx.try_recv() {
+        if let CoreEvent::DownloadUpserted(upserted) = evt {
+            if upserted.id == item.id && upserted.status == DownloadStatus::Paused {
+                paused_upsert_event = Some(upserted);
+                break;
+            }
+        }
+    }
+
+    let upserted = paused_upsert_event.expect("Must emit DownloadUpserted with Paused status");
+    assert_eq!(upserted.downloaded, 42_000_000, "DownloadUpserted event must preserve downloaded bytes (never reset to 0)");
+    assert_eq!(upserted.size, Some(100_000_000), "DownloadUpserted event must preserve size");
+}
+
 
 
 

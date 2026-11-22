@@ -1131,6 +1131,7 @@ pub fn build_ytdlp_download_args(
 ) -> Vec<String> {
     let mut args = vec![
         "--no-playlist".to_string(),
+        "--no-quiet".to_string(),
         "--newline".to_string(),
         "--continue".to_string(),
         "--no-warnings".to_string(),
@@ -1253,27 +1254,18 @@ where
         .take()
         .ok_or_else(|| FluxaError::Protocol("Child stderr missing".into()))?;
 
-    // Drain stderr concurrently in a separate tokio task to prevent Windows pipe deadlocks
-    let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        let mut last_error: Option<String> = None;
-        while let Ok(Some(line)) = reader.next_line().await {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                tracing::warn!("[yt-dlp stderr] {trimmed}");
-                if trimmed.starts_with("ERROR:") || trimmed.contains("ERROR") {
-                    last_error = Some(trimmed.to_string());
-                }
-            }
-        }
-        last_error
-    });
-
-    let mut reader = BufReader::new(stdout).lines();
+    let mut reader_stdout = BufReader::new(stdout).lines();
+    let mut reader_stderr = BufReader::new(stderr).lines();
+    let mut stdout_done = false;
+    let mut stderr_done = false;
     let mut last_dl_bytes = 0u64;
     let mut captured_filepath: Option<PathBuf> = None;
+    let mut last_error: Option<String> = None;
 
     loop {
+        if stdout_done && stderr_done {
+            break;
+        }
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
                 if is_paused() || is_cancelled() {
@@ -1281,39 +1273,61 @@ where
                         kill_process_tree(pid).await;
                     }
                     let _ = child.kill().await;
-                    stderr_task.abort();
                     return Err(FluxaError::Cancelled);
                 }
             }
-            line_res = reader.next_line() => {
-                match line_res {
+            res = reader_stdout.next_line(), if !stdout_done => {
+                match res {
                     Ok(Some(line)) => {
-                        let trimmed = line.trim();
-                        if let Some(prog) = parse_ytdlp_progress_line(trimmed) {
-                            last_dl_bytes = prog.downloaded_bytes;
-                            on_progress(prog);
-                        } else if !trimmed.is_empty() && !trimmed.starts_with('[') && !trimmed.starts_with("download:") {
-                            let p = PathBuf::from(trimmed);
-                            if p.is_file() || p.parent().map(|dir| dir.exists()).unwrap_or(false) {
-                                captured_filepath = Some(p);
-                            }
+                        let maybe_path = process_ytdlp_stream_line(
+                            false,
+                            &line,
+                            |p| {
+                                last_dl_bytes = p.downloaded_bytes;
+                                on_progress(p);
+                            },
+                            &mut last_error,
+                        );
+                        if let Some(p) = maybe_path {
+                            captured_filepath = Some(p);
                         }
                     }
-                    Ok(None) => break,
-                    Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        stdout_done = true;
+                    }
+                }
+            }
+            res = reader_stderr.next_line(), if !stderr_done => {
+                match res {
+                    Ok(Some(line)) => {
+                        let maybe_path = process_ytdlp_stream_line(
+                            true,
+                            &line,
+                            |p| {
+                                last_dl_bytes = p.downloaded_bytes;
+                                on_progress(p);
+                            },
+                            &mut last_error,
+                        );
+                        if let Some(p) = maybe_path {
+                            captured_filepath = Some(p);
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        stderr_done = true;
+                    }
                 }
             }
         }
     }
 
     let status = child.wait().await.map_err(|e| FluxaError::Io(e.to_string()))?;
-    let last_err_msg = stderr_task.await.ok().flatten();
 
     if !status.success() {
         if is_paused() || is_cancelled() {
             return Err(FluxaError::Cancelled);
         }
-        let err_detail = last_err_msg.unwrap_or_else(|| "yt-dlp download failed".into());
+        let err_detail = last_error.unwrap_or_else(|| "yt-dlp download failed".into());
         return Err(FluxaError::Protocol(format!("yt-dlp error: {err_detail}")));
     }
 
@@ -1518,6 +1532,42 @@ pub fn verify_ytdlp_release_bytes(binary_bytes: &[u8], sha256sums_text: &str) ->
         });
     }
     Ok(actual)
+}
+
+pub fn process_ytdlp_stream_line<F>(
+    is_stderr: bool,
+    line: &str,
+    mut on_progress: F,
+    last_error: &mut Option<String>,
+) -> Option<PathBuf>
+where
+    F: FnMut(YtDlpProgress),
+{
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(prog) = parse_ytdlp_progress_line(trimmed) {
+        on_progress(prog);
+        return None;
+    }
+
+    if is_stderr {
+        tracing::warn!("[yt-dlp stderr] {trimmed}");
+        if trimmed.starts_with("ERROR:") || trimmed.contains("ERROR") {
+            *last_error = Some(trimmed.to_string());
+        }
+        None
+    } else {
+        if !trimmed.starts_with('[') && !trimmed.starts_with("download:") {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() || p.parent().map(|dir| dir.exists()).unwrap_or(false) {
+                return Some(p);
+            }
+        }
+        None
+    }
 }
 
 /// Determines if yt-dlp should initially skip cookies for a given URL (e.g. YouTube).
@@ -1766,6 +1816,7 @@ mod tests {
         );
 
         assert!(args.contains(&"--no-playlist".to_string()));
+        assert!(args.contains(&"--no-quiet".to_string()));
         assert!(args.contains(&"--newline".to_string()));
         assert!(args.contains(&"--progress".to_string()));
         assert!(args.iter().any(|a| a.contains("FLUXA_PROG|")));
@@ -1809,5 +1860,26 @@ mod tests {
         assert!(ytdlp_error_should_retry_without_cookies("ERROR: [youtube] YzT9U2PZaUI: The page needs to be reloaded."));
         assert!(!ytdlp_error_should_retry_without_cookies("ERROR: [youtube] xyz: Sign in to confirm your age"));
         assert!(!ytdlp_error_should_retry_without_cookies("ERROR: [generic] HTTP Error 503: Service Unavailable"));
+    }
+
+    #[test]
+    fn test_ytdlp_stderr_progress_parsed_and_not_error() {
+        let stderr_prog_line = "download:FLUXA_PROG|10485760|52428800|NA|2097152|20| 20.0%";
+        let mut progress_received = None;
+        let mut last_error = None;
+
+        let res = process_ytdlp_stream_line(
+            true, // is_stderr
+            stderr_prog_line,
+            |p| progress_received = Some(p),
+            &mut last_error,
+        );
+
+        assert!(res.is_none());
+        assert!(last_error.is_none(), "Progress line on stderr must not be treated as an error");
+        let p = progress_received.expect("Progress on stderr must be parsed and delivered to callback");
+        assert_eq!(p.downloaded_bytes, 10485760);
+        assert_eq!(p.total_bytes, Some(52428800));
+        assert_eq!(p.speed_bps, 2097152);
     }
 }

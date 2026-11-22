@@ -743,33 +743,34 @@ impl CoreManager {
             return;
         }
 
-        // When total_bytes transitions from 0/None to > 0, update item and emit DownloadUpserted
-        if let Some(total) = prog.total_bytes.filter(|&t| t > 0) {
-            if item_total.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                item_total.store(total, std::sync::atomic::Ordering::Relaxed);
-                let mut cur = item_for_upsert.lock().clone();
-                cur.size = Some(total);
-                *item_for_upsert.lock() = cur.clone();
-                let _ = self.db.upsert_download(&cur, None);
-                self.emit_upserted(cur);
+        let mut emit_upsert = false;
+        let cur = {
+            let mut guard = item_for_upsert.lock();
+            if prog.downloaded_bytes > 0 || guard.downloaded == 0 {
+                guard.downloaded = prog.downloaded_bytes;
             }
-        }
-
-        let total_for_diff = match prog.total_bytes {
-            Some(t) if t > 0 => Some(t),
-            _ => {
-                let cur = item_total.load(std::sync::atomic::Ordering::Relaxed);
-                if cur > 0 {
-                    Some(cur)
-                } else {
-                    None
+            if let Some(total) = prog.total_bytes.filter(|&t| t > 0) {
+                if guard.size != Some(total) {
+                    guard.size = Some(total);
+                }
+                if item_total.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    item_total.store(total, std::sync::atomic::Ordering::Relaxed);
+                    emit_upsert = true;
                 }
             }
+            guard.clone()
         };
 
+        let _ = self.db.upsert_download(&cur, None);
+        if emit_upsert {
+            self.emit_upserted(cur.clone());
+        }
+
+        let total_for_diff = cur.size;
+
         let eta = prog.eta_secs.or_else(|| match (total_for_diff, prog.speed_bps) {
-            (Some(total), spd) if spd > 0 && total > prog.downloaded_bytes => {
-                Some((total - prog.downloaded_bytes) / spd)
+            (Some(total), spd) if spd > 0 && total > cur.downloaded => {
+                Some((total - cur.downloaded) / spd)
             }
             _ => None,
         });
@@ -777,7 +778,7 @@ impl CoreManager {
         self.batcher.record_diff(ProgressDiff {
             id: id.clone(),
             revision: self.next_revision(id),
-            downloaded: prog.downloaded_bytes,
+            downloaded: cur.downloaded,
             size: total_for_diff,
             speed_bps: prog.speed_bps,
             eta_secs: eta,
@@ -786,8 +787,8 @@ impl CoreManager {
             segments: vec![fluxa_common::SegmentView {
                 idx: 0,
                 start: 0,
-                end: total_for_diff.unwrap_or(prog.downloaded_bytes),
-                downloaded: prog.downloaded_bytes,
+                end: total_for_diff.unwrap_or(cur.downloaded),
+                downloaded: cur.downloaded,
                 active: true,
                 speed_bps: prog.speed_bps,
             }],
@@ -1291,7 +1292,12 @@ impl CoreManager {
                                 item.size = Some(total_bytes);
                                 Ok((total_bytes, None))
                             }
-                            Err(e) => Err(e),
+                            Err(e) => {
+                                let u = item_for_upsert.lock();
+                                item.downloaded = u.downloaded;
+                                item.size = u.size.or(item.size);
+                                Err(e)
+                            }
                         }
                     }
                 }
@@ -1418,7 +1424,7 @@ impl CoreManager {
 
             if self.is_cancelled_or_deleted(&id)
                 || ctrl.is_cancelled()
-                || matches!(outcome_res, Err(FluxaError::Cancelled))
+                || (matches!(outcome_res, Err(FluxaError::Cancelled)) && !ctrl.is_paused())
             {
                 self.batcher.remove_download(&id);
                 self.cleanup_worker_on_exit(&id, gen, true);
@@ -1431,7 +1437,9 @@ impl CoreManager {
                     return Ok(());
                 }
                 let segs = self.db.load_segments(&id).unwrap_or_default();
-                item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                if !segs.is_empty() {
+                    item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                }
                 let current_status = self
                     .db
                     .list_downloads()
@@ -1449,17 +1457,27 @@ impl CoreManager {
                 item.eta_secs = None;
                 self.safe_upsert_download(&item, None)?;
                 self.emit_upserted(item.clone());
-                let views: Vec<SegmentView> = segs
-                    .iter()
-                    .map(|s| SegmentView {
-                        idx: s.idx,
-                        start: s.start,
-                        end: s.end,
-                        downloaded: s.downloaded,
+                let views: Vec<SegmentView> = if !segs.is_empty() {
+                    segs.iter()
+                        .map(|s| SegmentView {
+                            idx: s.idx,
+                            start: s.start,
+                            end: s.end,
+                            downloaded: s.downloaded,
+                            active: false,
+                            speed_bps: 0,
+                        })
+                        .collect()
+                } else {
+                    vec![fluxa_common::SegmentView {
+                        idx: 0,
+                        start: 0,
+                        end: item.size.unwrap_or(item.downloaded),
+                        downloaded: item.downloaded,
                         active: false,
                         speed_bps: 0,
-                    })
-                    .collect();
+                    }]
+                };
                 self.batcher.record_diff(ProgressDiff {
                     id: id.clone(),
                     revision: self.next_revision(&id),
@@ -2019,22 +2037,35 @@ impl CoreManager {
                 return Ok(());
             }
             let segs = self.db.load_segments(id).unwrap_or_default();
+            if !segs.is_empty() {
+                item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+            }
             item.status = DownloadStatus::Paused;
             item.speed_bps = 0;
             item.eta_secs = None;
             self.safe_upsert_download(&item, None)?;
             self.emit_upserted(item.clone());
-            let views: Vec<SegmentView> = segs
-                .iter()
-                .map(|s| SegmentView {
-                    idx: s.idx,
-                    start: s.start,
-                    end: s.end,
-                    downloaded: s.downloaded,
+            let views: Vec<SegmentView> = if !segs.is_empty() {
+                segs.iter()
+                    .map(|s| SegmentView {
+                        idx: s.idx,
+                        start: s.start,
+                        end: s.end,
+                        downloaded: s.downloaded,
+                        active: false,
+                        speed_bps: 0,
+                    })
+                    .collect()
+            } else {
+                vec![fluxa_common::SegmentView {
+                    idx: 0,
+                    start: 0,
+                    end: item.size.unwrap_or(item.downloaded),
+                    downloaded: item.downloaded,
                     active: false,
                     speed_bps: 0,
-                })
-                .collect();
+                }]
+            };
             self.batcher.record_diff(ProgressDiff {
                 id: id.clone(),
                 revision: self.next_revision(id),
@@ -2072,22 +2103,35 @@ impl CoreManager {
                 return Ok(());
             }
             let segs = self.db.load_segments(id).unwrap_or_default();
+            if !segs.is_empty() {
+                item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+            }
             item.status = DownloadStatus::Queued;
             item.speed_bps = 0;
             item.eta_secs = None;
             self.safe_upsert_download(&item, None)?;
             self.emit_upserted(item.clone());
-            let views: Vec<SegmentView> = segs
-                .iter()
-                .map(|s| SegmentView {
-                    idx: s.idx,
-                    start: s.start,
-                    end: s.end,
-                    downloaded: s.downloaded,
+            let views: Vec<SegmentView> = if !segs.is_empty() {
+                segs.iter()
+                    .map(|s| SegmentView {
+                        idx: s.idx,
+                        start: s.start,
+                        end: s.end,
+                        downloaded: s.downloaded,
+                        active: false,
+                        speed_bps: 0,
+                    })
+                    .collect()
+            } else {
+                vec![fluxa_common::SegmentView {
+                    idx: 0,
+                    start: 0,
+                    end: item.size.unwrap_or(item.downloaded),
+                    downloaded: item.downloaded,
                     active: false,
                     speed_bps: 0,
-                })
-                .collect();
+                }]
+            };
             self.batcher.record_diff(ProgressDiff {
                 id: id.clone(),
                 revision: self.next_revision(id),
