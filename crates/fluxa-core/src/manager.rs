@@ -947,6 +947,10 @@ impl CoreManager {
         self.emit_upserted(item.clone());
 
         if req.start_mode == StartMode::StartNow {
+            if let Some(ref qid) = item.queue_id {
+                // Explicit StartNow clears stopped_queues for that queue
+                self.set_queue_stopped(qid, false);
+            }
             let mut can_start = true;
             if let Some(ref qid) = item.queue_id {
                 if let Ok(queues) = self.db.list_queues() {

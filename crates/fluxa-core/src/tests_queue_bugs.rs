@@ -1161,3 +1161,109 @@ async fn test_b9_scheduled_queue_triggers_at_start_time_unpauses_and_executes_fi
             .await;
     }
 }
+
+// ─── Test B4: AddDownload with StartNow on a stopped queue must start immediately ─────────────────
+//
+// FAILS on old code because add_download() checks `is_queue_stopped(qid)` and returns Queued
+// even when the user explicitly submitted StartMode::StartNow.
+// After the fix, `add_download` must clear `stopped_queues` for that queue when start_mode=StartNow.
+#[tokio::test]
+async fn test_b4_add_download_start_now_on_stopped_queue_starts_immediately() {
+    let tmp = TempDir::new().unwrap();
+    let server = fluxa_testserver::TestServerHandle::start().await;
+    let url = server.url("/range/32768");
+
+    let mgr = make_manager(&tmp);
+
+    // Create a queue and immediately stop it
+    let q = QueueConfig {
+        id: "b4-queue".to_string(),
+        name: "B4 Queue".to_string(),
+        max_parallel: 4,
+        schedule_id: None,
+        speed_limit_bps: None,
+    };
+    mgr.handle_command(CoreCommand::UpsertQueue(q.clone()))
+        .await
+        .expect("upsert queue");
+    mgr.handle_command(CoreCommand::StopQueue {
+        queue_id: "b4-queue".to_string(),
+    })
+    .await
+    .expect("stop queue");
+    assert!(mgr.is_queue_stopped("b4-queue"), "Queue must be stopped");
+
+    mgr.start_event_loop();
+
+    // Now add a download with StartNow into the stopped queue —
+    // the user explicitly clicked "Start Download"
+    let req = AddDownloadRequest {
+        url: url.clone(),
+        mirrors: vec![],
+        file_name: Some("b4-test.bin".to_string()),
+        dir: Some(tmp.path().to_string_lossy().to_string()),
+        category_id: None,
+        queue_id: Some("b4-queue".to_string()),
+        max_connections: Some(2),
+        speed_limit_bps: None,
+        referer: None,
+        user_agent: None,
+        headers: BTreeMap::new(),
+        cookies: None,
+        auth: None,
+        proxy: Some(ProxyConfig::none()),
+        ignore_tls_errors: Some(false),
+        checksum_algo: None,
+        expected_checksum: None,
+        conflict_policy: ConflictPolicy::Rename,
+        start_mode: StartMode::StartNow, // User explicitly said "Start Now"
+        post_action: Default::default(),
+        media_format_id: None,
+        subtitle_langs: None,
+        audio_only_format: None,
+        selected_file_indices: None,
+        sequential_torrent: None,
+        tags: vec![],
+        notes: None,
+        page_url: None,
+        known_size: None,
+    };
+
+    let item = mgr
+        .handle_command(CoreCommand::AddDownload(Box::new(req)))
+        .await
+        .expect("add_download must succeed");
+
+    let item: fluxa_common::DownloadItem =
+        serde_json::from_value(item).expect("parse DownloadItem");
+
+    // The queue must have been un-stopped
+    assert!(
+        !mgr.is_queue_stopped("b4-queue"),
+        "Stopped queue must be cleared when user explicitly starts with StartNow"
+    );
+
+    // The download must NOT be Queued — it must be Downloading or Completed
+    assert_ne!(
+        item.status,
+        DownloadStatus::Queued,
+        "StartNow on a stopped queue must not leave download as Queued; got {:?}",
+        item.status
+    );
+
+    // Wait for it to complete
+    let mut done = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(all) = mgr.db.list_downloads() {
+            if all
+                .iter()
+                .any(|d| d.id == item.id && d.status == DownloadStatus::Completed)
+            {
+                done = true;
+                break;
+            }
+        }
+    }
+    assert!(done, "Download must complete after StartNow on stopped queue");
+}

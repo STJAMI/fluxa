@@ -74,6 +74,7 @@ export const AddDownloadDialog: React.FC = () => {
     setDestinationDir(settings.default_download_dir);
     setConnections(settings.default_connections || 8);
     setQueueId(settings.default_queue_id || 'main');
+    setStartMode('start_now');
 
     const pending = useFluxaStore.getState().pendingCaptureRequest;
     if (pending) {
@@ -90,9 +91,8 @@ export const AddDownloadDialog: React.FC = () => {
       if (pending.max_connections) {
         setConnections(pending.max_connections);
       }
-      if (pending.start_mode) {
-        setStartMode(pending.start_mode);
-      }
+      // Always default to 'start_now' for the primary submit action when prefilling from capture
+      setStartMode('start_now');
       setCapturedMeta({
         headers: pending.headers,
         cookies: pending.cookies,
