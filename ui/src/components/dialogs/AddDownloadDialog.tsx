@@ -12,9 +12,48 @@ import {
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
-import { ProbeResult, AddDownloadRequest, StartMode, ChecksumAlgo, PostDownloadAction } from '../../lib/types.gen';
+import {
+  ProbeResult,
+  AddDownloadRequest,
+  StartMode,
+  ChecksumAlgo,
+  PostDownloadAction,
+  MediaProbeResult,
+} from '../../lib/types.gen';
 import { formatBytes } from '../../lib/formatters';
 import { RENAME_TEMPLATE_TOKENS, expandRenameTemplate } from '../../lib/renameTemplate';
+
+export function isVideoDomainOrYtdlp(url: string, mediaType?: string | null): boolean {
+  if (mediaType === 'ytdlp') return true;
+  try {
+    const u = new URL(url);
+    const h = u.hostname.toLowerCase();
+    return (
+      h.includes('youtube.com') ||
+      h.includes('youtu.be') ||
+      h.includes('vimeo.com') ||
+      h.includes('twitch.tv') ||
+      h.includes('tiktok.com') ||
+      h.includes('twitter.com') ||
+      h.includes('x.com') ||
+      h.includes('dailymotion.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function formatDuration(secs?: number | null): string {
+  if (!secs) return '';
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  if (m < 60) {
+    return `${m}:${s.toString().padStart(2, '0')}`;
+  }
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return `${h}:${remM.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+}
 
 export const AddDownloadDialog: React.FC = () => {
   const addDialogOpen = useFluxaStore((s) => s.addDialogOpen);
@@ -49,6 +88,9 @@ export const AddDownloadDialog: React.FC = () => {
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [mediaProbeResult, setMediaProbeResult] = useState<MediaProbeResult | null>(null);
+  const [selectedFormatId, setSelectedFormatId] = useState<string | null>(null);
+  const [mediaType, setMediaType] = useState<string | null>(null);
 
   // Batch pattern state
   const [batchPattern, setBatchPattern] = useState('');
@@ -91,6 +133,9 @@ export const AddDownloadDialog: React.FC = () => {
       if (pending.max_connections) {
         setConnections(pending.max_connections);
       }
+      if (pending.media_type) {
+        setMediaType(pending.media_type);
+      }
       // Always default to 'start_now' for the primary submit action when prefilling from capture
       setStartMode('start_now');
       setCapturedMeta({
@@ -99,7 +144,7 @@ export const AddDownloadDialog: React.FC = () => {
         referer: pending.referer,
         user_agent: pending.user_agent,
       });
-      handleProbe(pending.url);
+      handleProbe(pending.url, pending.media_type);
       clearPendingCaptureRequest();
     } else {
       const tryReadClipboard = async () => {
@@ -122,12 +167,47 @@ export const AddDownloadDialog: React.FC = () => {
     };
   }, [addDialogOpen, settings.default_download_dir, settings.default_connections]);
 
-  const handleProbe = async (targetUrl?: string) => {
+  const handleProbe = async (targetUrl?: string, overrideMediaType?: string | null) => {
     const probeTarget = targetUrl || url;
     if (!probeTarget.trim()) return;
 
     setProbing(true);
     setProbeError(null);
+
+    const effectiveMediaType = overrideMediaType !== undefined ? overrideMediaType : mediaType;
+    const isVideo = isVideoDomainOrYtdlp(probeTarget, effectiveMediaType);
+
+    if (isVideo) {
+      try {
+        const mediaRes = await coreClient.dispatch('probe_media_url', {
+          url: probeTarget.trim(),
+          cookies: capturedMeta.cookies || undefined,
+          referrer: capturedMeta.referer || undefined,
+          user_agent: capturedMeta.user_agent || undefined,
+        });
+        setMediaProbeResult(mediaRes);
+        setMediaType('ytdlp');
+        if (mediaRes.formats && mediaRes.formats.length > 0) {
+          const first = mediaRes.formats[0];
+          setSelectedFormatId(first.format_id);
+          setFileName(`${mediaRes.title}.${first.ext}`);
+        } else {
+          setFileName(mediaRes.title);
+        }
+        setCategoryId('cat-video');
+        return;
+      } catch (err: any) {
+        const errMsg = err?.message || String(err);
+        if (errMsg.includes('yt-dlp') || errMsg.includes('not found')) {
+          setProbeError('yt-dlp not detected. Please install or configure yt-dlp in Settings > Media Tools.');
+        } else {
+          setProbeError('Failed to probe media with yt-dlp: ' + errMsg);
+        }
+        return;
+      } finally {
+        setProbing(false);
+      }
+    }
 
     try {
       const res = await coreClient.dispatch('probe_url', {
@@ -143,6 +223,16 @@ export const AddDownloadDialog: React.FC = () => {
       setProbeError('Failed to inspect remote URL. Server may be unreachable.');
     } finally {
       setProbing(false);
+    }
+  };
+
+  const handleSelectFormat = (formatId: string) => {
+    setSelectedFormatId(formatId);
+    if (mediaProbeResult) {
+      const fmt = mediaProbeResult.formats.find((f) => f.format_id === formatId);
+      if (fmt) {
+        setFileName(`${mediaProbeResult.title}.${fmt.ext}`);
+      }
     }
   };
 
@@ -183,6 +273,9 @@ export const AddDownloadDialog: React.FC = () => {
           ? { type: 'rename_by_template', value: renameTemplate.trim() || '{name}.{ext}' }
           : { type: 'none' };
 
+      const isVideo = isVideoDomainOrYtdlp(url, mediaType);
+      const chosenFmt = mediaProbeResult?.formats.find((f) => f.format_id === selectedFormatId);
+
       const req: AddDownloadRequest = {
         url: url.trim(),
         file_name: fileName.trim() || undefined,
@@ -194,11 +287,13 @@ export const AddDownloadDialog: React.FC = () => {
         checksum_algo: expectedChecksum.trim() ? checksumAlgo : undefined,
         expected_checksum: expectedChecksum.trim() || undefined,
         post_action: postAction,
-        known_size: probeResult?.size ?? undefined,
+        known_size: chosenFmt?.filesize_approx ?? probeResult?.size ?? undefined,
         headers: capturedMeta.headers,
         cookies: capturedMeta.cookies || undefined,
         referer: capturedMeta.referer || undefined,
         user_agent: capturedMeta.user_agent || undefined,
+        media_type: mediaType || (isVideo ? 'ytdlp' : undefined),
+        media_format_id: selectedFormatId || undefined,
       };
 
       await coreClient.dispatch('add_download', req);
@@ -241,6 +336,9 @@ export const AddDownloadDialog: React.FC = () => {
     setFileName('');
     setProbeResult(null);
     setProbeError(null);
+    setMediaProbeResult(null);
+    setSelectedFormatId(null);
+    setMediaType(null);
     setBatchPattern('');
     setExpandedUrls([]);
     setExpectedChecksum('');
@@ -336,8 +434,70 @@ export const AddDownloadDialog: React.FC = () => {
               )}
             </div>
 
+            {/* Media Quality Picker Card */}
+            {mediaProbeResult && (
+              <div className="glass-card p-3 bg-surface/70 border border-accent-primary/20 text-xs flex flex-col gap-3">
+                <div className="flex gap-3">
+                  {mediaProbeResult.thumbnail_url && (
+                    <img
+                      src={mediaProbeResult.thumbnail_url}
+                      alt={mediaProbeResult.title}
+                      className="w-24 h-16 object-cover rounded border border-border shrink-0"
+                    />
+                  )}
+                  <div className="flex-1 min-w-0 flex flex-col justify-center">
+                    <span className="font-semibold text-content-primary truncate" title={mediaProbeResult.title}>
+                      {mediaProbeResult.title}
+                    </span>
+                    <div className="flex items-center gap-2 text-[11px] text-content-muted mt-0.5">
+                      {mediaProbeResult.uploader && <span>{mediaProbeResult.uploader}</span>}
+                      {mediaProbeResult.uploader && mediaProbeResult.duration_secs && <span>•</span>}
+                      {mediaProbeResult.duration_secs && <span>{formatDuration(mediaProbeResult.duration_secs)}</span>}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-content-secondary mb-1.5">
+                    Select Quality / Stream
+                  </label>
+                  <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto pr-1">
+                    {mediaProbeResult.formats.map((fmt) => {
+                      const isSelected = selectedFormatId === fmt.format_id;
+                      return (
+                        <button
+                          key={fmt.format_id}
+                          type="button"
+                          onClick={() => handleSelectFormat(fmt.format_id)}
+                          className={`flex items-center justify-between p-2 rounded-control border text-left transition-all ${
+                            isSelected
+                              ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                              : 'border-border text-content-secondary hover:text-content-primary hover:bg-surface-hover'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-medium text-xs truncate">{fmt.label}</span>
+                            {fmt.needs_ffmpeg_merge && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-active text-content-muted border border-border shrink-0">
+                                Requires ffmpeg merge
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono">
+                            {fmt.filesize_approx ? (
+                              <span>~{formatBytes(fmt.filesize_approx)}</span>
+                            ) : null}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Probe info banner */}
-            {probeResult && (
+            {!mediaProbeResult && probeResult && (
               <div className="glass-card p-3 bg-surface/70 border border-accent-primary/20 text-xs flex flex-col gap-1.5">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-content-primary">{probeResult.file_name}</span>

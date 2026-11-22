@@ -148,4 +148,67 @@ describe('SettingsModal', () => {
 
     dispatchSpy.mockRestore();
   });
+
+  it('renders Media Tools section with sidecar status badges, versions, and saves custom paths', async () => {
+    const mockSidecars = {
+      yt_dlp: {
+        available: true,
+        path: 'C:\\bin\\yt-dlp.exe',
+        version: '2024.11.04',
+      },
+      ffmpeg: {
+        available: false,
+        path: null,
+        version: null,
+      },
+    };
+
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockImplementation(async (cmd, _payload) => {
+      if (cmd === 'get_sidecar_status') {
+        return mockSidecars as any;
+      }
+      if (cmd === 'update_settings') {
+        return { ok: true } as any;
+      }
+      return undefined as any;
+    });
+
+    render(<SettingsModal />);
+
+    // Click Media Tools navigation button
+    const mediaNav = screen.getByRole('button', { name: /Media Tools/i });
+    fireEvent.click(mediaNav);
+
+    // Verify sidecar status fetched
+    expect(dispatchSpy).toHaveBeenCalledWith('get_sidecar_status');
+
+    // yt-dlp should show Found badge and version
+    expect(await screen.findByText(/2024\.11\.04/)).toBeInTheDocument();
+    expect(screen.getByText('C:\\bin\\yt-dlp.exe')).toBeInTheDocument();
+
+    // ffmpeg should show Not Found badge
+    expect(screen.getByText(/Not Detected/i)).toBeInTheDocument();
+
+    // Edit custom ffmpeg path
+    const ffmpegInput = screen.getByLabelText(/Custom ffmpeg Path/i) as HTMLInputElement;
+    act(() => {
+      fireEvent.change(ffmpegInput, { target: { value: 'D:\\tools\\ffmpeg.exe' } });
+    });
+    expect(ffmpegInput.value).toBe('D:\\tools\\ffmpeg.exe');
+
+    // Save changes
+    const saveBtn = screen.getByRole('button', { name: 'Save Changes' });
+    await act(async () => {
+      fireEvent.click(saveBtn);
+    });
+
+    expect(dispatchSpy).toHaveBeenCalledWith(
+      'update_settings',
+      expect.objectContaining({
+        ffmpeg_path: 'D:\\tools\\ffmpeg.exe',
+      })
+    );
+
+    dispatchSpy.mockRestore();
+  });
 });

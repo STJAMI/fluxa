@@ -12,10 +12,12 @@ import {
   FolderOpen,
   Check,
   Globe,
+  Film,
+  AlertCircle,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
-import { AppSettings, ConflictPolicy, NativeHostStatus, ThemeMode } from '../../lib/types.gen';
+import { AppSettings, ConflictPolicy, NativeHostStatus, SidecarsStatus, ThemeMode } from '../../lib/types.gen';
 import { APP_NAME, APP_VERSION } from '../../lib/brand.gen';
 
 export const SettingsModal: React.FC = () => {
@@ -26,13 +28,15 @@ export const SettingsModal: React.FC = () => {
   const setTheme = useFluxaStore((s) => s.setTheme);
   const setCompactDensity = useFluxaStore((s) => s.setCompactDensity);
 
-  const [activeSection, setActiveSection] = useState<'general' | 'connection' | 'appearance' | 'browser' | 'notifications' | 'advanced' | 'about'>('general');
+  const [activeSection, setActiveSection] = useState<'general' | 'connection' | 'appearance' | 'browser' | 'media' | 'notifications' | 'advanced' | 'about'>('general');
   const [searchQuery, setSearchQuery] = useState('');
   const [localSettings, setLocalSettings] = useState<AppSettings>(settings);
   const [saved, setSaved] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [nativeHostStatus, setNativeHostStatus] = useState<NativeHostStatus | null>(null);
+  const [sidecarStatus, setSidecarStatus] = useState<SidecarsStatus | null>(null);
+  const [refreshingSidecars, setRefreshingSidecars] = useState(false);
   const [installingHost, setInstallingHost] = useState(false);
   const [hostActionMessage, setHostActionMessage] = useState<string | null>(null);
 
@@ -57,7 +61,22 @@ export const SettingsModal: React.FC = () => {
     if (activeSection === 'browser' && settingsOpen) {
       coreClient.dispatch('get_native_host_status').then(setNativeHostStatus).catch(() => {});
     }
+    if (activeSection === 'media' && settingsOpen) {
+      coreClient.dispatch('get_sidecar_status').then(setSidecarStatus).catch(() => {});
+    }
   }, [activeSection, settingsOpen]);
+
+  const handleRefreshSidecars = async () => {
+    setRefreshingSidecars(true);
+    try {
+      const res = await coreClient.dispatch('get_sidecar_status');
+      setSidecarStatus(res);
+    } catch {
+      // ignore
+    } finally {
+      setRefreshingSidecars(false);
+    }
+  };
 
   if (!settingsOpen) return null;
 
@@ -107,6 +126,7 @@ export const SettingsModal: React.FC = () => {
     { id: 'connection', label: 'Connection', icon: Network },
     { id: 'appearance', label: 'Appearance', icon: Palette },
     { id: 'browser', label: 'Browser Integration', icon: Globe },
+    { id: 'media', label: 'Media Tools', icon: Film },
     { id: 'notifications', label: 'Notifications', icon: Bell },
     { id: 'advanced', label: 'Advanced', icon: Shield },
     { id: 'about', label: 'About', icon: Info },
@@ -543,6 +563,113 @@ export const SettingsModal: React.FC = () => {
                   <p className="text-[11px] text-content-muted pt-1">
                     Once loaded, the Fluxa icon appears in the Firefox toolbar, enabling auto-capture, context menus, and video sniffing.
                   </p>
+                </div>
+              </div>
+            )}
+
+            {/* Media Tools Section */}
+            {activeSection === 'media' && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-content-muted">
+                    Media Tools (yt-dlp & ffmpeg)
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={handleRefreshSidecars}
+                    disabled={refreshingSidecars}
+                    className="glass-btn h-7 px-2.5 text-[11px] text-content-secondary hover:text-content-primary"
+                  >
+                    <span>{refreshingSidecars ? 'Checking...' : 'Check Status'}</span>
+                  </button>
+                </div>
+
+                <p className="text-xs text-content-secondary">
+                  Fluxa integrates with yt-dlp and ffmpeg for high-quality video downloads, stream selection, and automated audio/video merging.
+                </p>
+
+                {/* yt-dlp Card */}
+                <div className="glass-card p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-content-primary">yt-dlp</span>
+                    {sidecarStatus?.yt_dlp.available ? (
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded-control bg-status-success/15 text-status-success border border-status-success/30 flex items-center gap-1">
+                        <Check className="w-3 h-3" /> Found
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded-control bg-status-error/15 text-status-error border border-status-error/30 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3" /> Not Detected
+                      </span>
+                    )}
+                  </div>
+
+                  {sidecarStatus?.yt_dlp.version && (
+                    <div className="text-[11px] text-content-muted">
+                      Version: <span className="font-mono text-content-primary">{sidecarStatus.yt_dlp.version}</span>
+                    </div>
+                  )}
+
+                  {sidecarStatus?.yt_dlp.path && (
+                    <div className="text-[11px] text-content-muted">
+                      Detected: <span className="font-mono text-content-primary">{sidecarStatus.yt_dlp.path}</span>
+                    </div>
+                  )}
+
+                  <div>
+                    <label htmlFor="custom-ytdlp-path" className="block text-content-secondary font-medium mb-1">
+                      Custom yt-dlp Path
+                    </label>
+                    <input
+                      id="custom-ytdlp-path"
+                      type="text"
+                      value={localSettings.yt_dlp_path || ''}
+                      onChange={(e) => setLocalSettings({ ...localSettings, yt_dlp_path: e.target.value || null })}
+                      placeholder="Auto-detect (PATH or binaries/)"
+                      className="w-full glass-input text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                {/* ffmpeg Card */}
+                <div className="glass-card p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-content-primary">ffmpeg</span>
+                    {sidecarStatus?.ffmpeg.available ? (
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded-control bg-status-success/15 text-status-success border border-status-success/30 flex items-center gap-1">
+                        <Check className="w-3 h-3" /> Found
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded-control bg-status-error/15 text-status-error border border-status-error/30 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3" /> Not Detected
+                      </span>
+                    )}
+                  </div>
+
+                  {sidecarStatus?.ffmpeg.version && (
+                    <div className="text-[11px] text-content-muted">
+                      Version: <span className="font-mono text-content-primary">{sidecarStatus.ffmpeg.version}</span>
+                    </div>
+                  )}
+
+                  {sidecarStatus?.ffmpeg.path && (
+                    <div className="text-[11px] text-content-muted">
+                      Detected: <span className="font-mono text-content-primary">{sidecarStatus.ffmpeg.path}</span>
+                    </div>
+                  )}
+
+                  <div>
+                    <label htmlFor="custom-ffmpeg-path" className="block text-content-secondary font-medium mb-1">
+                      Custom ffmpeg Path
+                    </label>
+                    <input
+                      id="custom-ffmpeg-path"
+                      type="text"
+                      value={localSettings.ffmpeg_path || ''}
+                      onChange={(e) => setLocalSettings({ ...localSettings, ffmpeg_path: e.target.value || null })}
+                      placeholder="Auto-detect (PATH or binaries/)"
+                      className="w-full glass-input text-xs font-mono"
+                    />
+                  </div>
                 </div>
               </div>
             )}
