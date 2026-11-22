@@ -213,8 +213,8 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                 while let Ok(ev) = rx.recv().await {
                     if let CoreEvent::BrowserCaptureRequested(_) = &ev {
                         if let Some(w) = app_handle_ev.get_webview_window("main") {
-                            let _ = w.show();
                             let _ = w.unminimize();
+                            let _ = w.show();
                             let _ = w.set_focus();
                         }
                     }

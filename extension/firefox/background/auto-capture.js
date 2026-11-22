@@ -220,6 +220,7 @@
       ? downloadItem.fileSize
       : (typeof downloadItem.totalBytes === 'number' && downloadItem.totalBytes > 0 ? downloadItem.totalBytes : undefined);
 
+    var showDialog = settings.showDialogOnCapture !== false;
     var payload = {
       type: 'add_download',
       url: downloadItem.url,
@@ -229,7 +230,8 @@
       user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Mozilla/5.0 Fluxa/1.0',
       size: fileSize,
       content_type: downloadItem.mime || downloadItem.mimeType || undefined,
-      auto_start: true,
+      show_dialog: showDialog,
+      auto_start: !showDialog,
     };
 
     var res = await sendNativeMessage(payload);

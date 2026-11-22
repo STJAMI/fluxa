@@ -10,6 +10,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const mediaList = document.getElementById('media-list');
   const mediaCount = document.getElementById('media-count');
   const toggleAutoCapture = document.getElementById('toggle-auto-capture');
+  const toggleShowDialog = document.getElementById('toggle-show-dialog');
   const toggleVideoButton = document.getElementById('toggle-video-button');
   const toggleExcludeSite = document.getElementById('toggle-exclude-site');
   const excludeSiteLabel = document.getElementById('exclude-site-label');
@@ -57,6 +58,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   try {
     const stored = await api.storage.local.get(null);
     toggleAutoCapture.checked = stored.autoCaptureEnabled !== false;
+    if (toggleShowDialog) {
+      toggleShowDialog.checked = stored.showDialogOnCapture !== false;
+    }
     toggleVideoButton.checked = stored.videoButtonEnabled !== false;
 
     const minBytes = stored.minSizeBytes !== undefined ? stored.minSizeBytes : 1024 * 1024;
@@ -127,6 +131,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   toggleAutoCapture.addEventListener('change', async () => {
     await api.storage.local.set({ autoCaptureEnabled: toggleAutoCapture.checked });
   });
+
+  if (toggleShowDialog) {
+    toggleShowDialog.addEventListener('change', async () => {
+      await api.storage.local.set({ showDialogOnCapture: toggleShowDialog.checked });
+    });
+  }
 
   toggleVideoButton.addEventListener('change', async () => {
     await api.storage.local.set({ videoButtonEnabled: toggleVideoButton.checked });

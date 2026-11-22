@@ -199,6 +199,60 @@ describe('Firefox Extension Auto-Capture Unit Tests', () => {
     expect(erasedId).toBeNull();
   });
 
+  it('auto-capture payload defaults to show_dialog: true, auto_start: false and respects showDialogOnCapture: false', async () => {
+    let sentPayload: any = null;
+    const downloadItem = {
+      id: 101,
+      url: 'https://example.com/archive.zip',
+      filename: 'archive.zip',
+      fileSize: 2048576,
+    };
+
+    // 1. Default settings (showDialogOnCapture undefined or omitted) -> show_dialog: true, auto_start: false
+    const defaultDeps = {
+      getSettings: async () => ({
+        autoCaptureEnabled: true,
+        minSizeBytes: 1024,
+        capturedExtensions: DEFAULT_EXTENSIONS,
+        excludedDomains: [],
+      }),
+      sendNativeMessage: async (payload: any) => {
+        sentPayload = payload;
+        return { ok: true, download_id: 'dl-1' };
+      },
+      cancelDownload: async () => {},
+      eraseDownload: async () => {},
+      isAltHeld: () => false,
+    };
+    await handleDownloadCreated(downloadItem, defaultDeps);
+    expect(sentPayload).not.toBeNull();
+    expect(sentPayload.show_dialog).toBe(true);
+    expect(sentPayload.auto_start).toBe(false);
+
+    // 2. Explicit showDialogOnCapture: false -> show_dialog: false, auto_start: true
+    sentPayload = null;
+    const silentDeps = {
+      getSettings: async () => ({
+        autoCaptureEnabled: true,
+        minSizeBytes: 1024,
+        capturedExtensions: DEFAULT_EXTENSIONS,
+        excludedDomains: [],
+        showDialogOnCapture: false,
+      }),
+      sendNativeMessage: async (payload: any) => {
+        sentPayload = payload;
+        return { ok: true, download_id: 'dl-2' };
+      },
+      cancelDownload: async () => {},
+      eraseDownload: async () => {},
+      isAltHeld: () => false,
+    };
+    await handleDownloadCreated(downloadItem, silentDeps);
+    expect(sentPayload).not.toBeNull();
+    expect(sentPayload.show_dialog).toBe(false);
+    expect(sentPayload.auto_start).toBe(true);
+  });
+
   it('validates manifest.json integrity: no UTF-8 BOM, valid JSON, gecko.id, permissions', () => {
     const manifestPath = path.resolve(__dirname, '../../../extension/firefox/manifest.json');
     expect(fs.existsSync(manifestPath)).toBe(true);

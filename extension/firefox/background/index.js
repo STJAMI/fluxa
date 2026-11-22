@@ -32,6 +32,7 @@ async function getExtensionSettings() {
     ],
     excludedDomains: [],
     videoButtonEnabled: true,
+    showDialogOnCapture: true,
   };
 
   try {
@@ -278,6 +279,7 @@ api.downloads.onCreated.addListener(async (downloadItem) => {
     ? downloadItem.fileSize
     : (typeof downloadItem.totalBytes === 'number' && downloadItem.totalBytes > 0 ? downloadItem.totalBytes : undefined);
 
+  const showDialog = settings.showDialogOnCapture !== false;
   const payload = {
     type: 'add_download',
     url: downloadItem.url,
@@ -287,7 +289,8 @@ api.downloads.onCreated.addListener(async (downloadItem) => {
     user_agent: navigator.userAgent,
     size: fileSize,
     content_type: downloadItem.mime || downloadItem.mimeType || undefined,
-    auto_start: true,
+    show_dialog: showDialog,
+    auto_start: !showDialog,
   };
 
   // Forward to fluxa-host
