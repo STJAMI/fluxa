@@ -545,6 +545,44 @@ async fn handle_request(
                 .body(full_body(data))
                 .unwrap())
         }
+        ["dash", "manifest.mpd"] => {
+            let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S" minBufferTime="PT2S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <Representation id="video_1080p" bandwidth="4000000" width="1920" height="1080">
+        <SegmentList timescale="1000" duration="4000">
+          <Initialization sourceURL="init_video.mp4"/>
+          <SegmentURL media="seg_video_0.m4s"/>
+          <SegmentURL media="seg_video_1.m4s"/>
+          <SegmentURL media="seg_video_2.m4s"/>
+        </SegmentList>
+      </Representation>
+      <Representation id="video_720p" bandwidth="1800000" width="1280" height="720">
+        <SegmentList timescale="1000" duration="4000">
+          <Initialization sourceURL="init_video.mp4"/>
+          <SegmentURL media="seg_video_0.m4s"/>
+          <SegmentURL media="seg_video_1.m4s"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "application/dash+xml")
+                .body(full_body(mpd.as_bytes()))
+                .unwrap())
+        }
+        ["dash", seg_name] if seg_name.starts_with("init_") || seg_name.starts_with("seg_") => {
+            let data = generate_deterministic_range(1024, 1024);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "video/mp4")
+                .header("Content-Length", data.len().to_string())
+                .body(full_body(data))
+                .unwrap())
+        }
         _ => Ok(Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(full_body(&b"Not Found"[..]))

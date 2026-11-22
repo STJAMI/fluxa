@@ -967,7 +967,11 @@ impl CoreManager {
             size: probe_opt.as_ref().and_then(|p| p.size).or(req.known_size),
             downloaded: 0,
             status,
-            kind: if req.media_type.as_deref() == Some("ytdlp") || req.media_format_id.is_some() {
+            kind: if req.media_type.as_deref() == Some("hls") {
+                DownloadKind::Hls
+            } else if req.media_type.as_deref() == Some("dash") {
+                DownloadKind::Dash
+            } else if req.media_type.as_deref() == Some("ytdlp") || req.media_format_id.is_some() {
                 DownloadKind::YtDlp
             } else {
                 probe_opt
@@ -1198,16 +1202,37 @@ impl CoreManager {
                 let id_for_prog = id.clone();
                 let mgr_hls = Arc::clone(self);
                 let ctrl_hls = ctrl.clone();
+                let cookies = self.db.load_decrypted_cookies(&id);
+                let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
+                let item_upsert_cb = Arc::clone(&item_for_upsert);
+
                 let res = download_hls_stream(
                     &item.url,
-                    None,
+                    item.media_format_id.as_deref(),
                     &item.headers,
+                    cookies.as_deref(),
                     Some(&settings.proxy),
                     &out_path,
                     &limiter,
+                    {
+                        let c = ctrl_hls.clone();
+                        let m = mgr_hls.clone();
+                        let cid = id.clone();
+                        move || c.is_paused() || m.is_cancelled_or_deleted(&cid)
+                    },
+                    {
+                        let c = ctrl_hls.clone();
+                        let m = mgr_hls.clone();
+                        let cid = id.clone();
+                        move || c.is_cancelled() || m.is_cancelled_or_deleted(&cid)
+                    },
                     move |bytes, done_segs, total_segs| {
                         if ctrl_hls.is_paused() || ctrl_hls.is_cancelled() {
                             return;
+                        }
+                        {
+                            let mut u = item_upsert_cb.lock();
+                            u.downloaded = bytes;
                         }
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
@@ -1230,7 +1255,93 @@ impl CoreManager {
                     },
                 )
                 .await;
-                res.map(|b| (b, None))
+
+                match res {
+                    Ok(total_bytes) => {
+                        item.size = Some(total_bytes);
+                        item.downloaded = total_bytes;
+                        Ok((total_bytes, None))
+                    }
+                    Err(e) => {
+                        let u = item_for_upsert.lock();
+                        item.downloaded = u.downloaded;
+                        item.size = u.size.or(item.size);
+                        Err(e)
+                    }
+                }
+            } else if item.kind == DownloadKind::Dash {
+                let out_path = PathBuf::from(&item.dir).join(&item.file_name);
+                let batcher = self.batcher.clone();
+                let id_for_prog = id.clone();
+                let mgr_dash = Arc::clone(self);
+                let ctrl_dash = ctrl.clone();
+                let cookies = self.db.load_decrypted_cookies(&id);
+                let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
+                let item_upsert_cb = Arc::clone(&item_for_upsert);
+
+                let res = fluxa_media::download_dash_stream(
+                    &item.url,
+                    item.media_format_id.as_deref(),
+                    &item.headers,
+                    cookies.as_deref(),
+                    Some(&settings.proxy),
+                    &out_path,
+                    &limiter,
+                    {
+                        let c = ctrl_dash.clone();
+                        let m = mgr_dash.clone();
+                        let cid = id.clone();
+                        move || c.is_paused() || m.is_cancelled_or_deleted(&cid)
+                    },
+                    {
+                        let c = ctrl_dash.clone();
+                        let m = mgr_dash.clone();
+                        let cid = id.clone();
+                        move || c.is_cancelled() || m.is_cancelled_or_deleted(&cid)
+                    },
+                    move |bytes, done_segs, total_segs| {
+                        if ctrl_dash.is_paused() || ctrl_dash.is_cancelled() {
+                            return;
+                        }
+                        {
+                            let mut u = item_upsert_cb.lock();
+                            u.downloaded = bytes;
+                        }
+                        batcher.record_diff(ProgressDiff {
+                            id: id_for_prog.clone(),
+                            revision: mgr_dash.next_revision(&id_for_prog),
+                            downloaded: bytes,
+                            size: None,
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::Downloading,
+                            error: None,
+                            segments: vec![fluxa_common::SegmentView {
+                                idx: 0,
+                                start: 0,
+                                end: total_segs as u64,
+                                downloaded: done_segs as u64,
+                                active: true,
+                                speed_bps: 0,
+                            }],
+                        });
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(total_bytes) => {
+                        item.size = Some(total_bytes);
+                        item.downloaded = total_bytes;
+                        Ok((total_bytes, None))
+                    }
+                    Err(e) => {
+                        let u = item_for_upsert.lock();
+                        item.downloaded = u.downloaded;
+                        item.size = u.size.or(item.size);
+                        Err(e)
+                    }
+                }
             } else if item.kind == DownloadKind::YtDlp
                 || item.media_type.as_deref() == Some("ytdlp")
                 || item.media_format_id.is_some()
@@ -2442,9 +2553,14 @@ impl CoreManager {
                 self.batcher.remove_download(&id);
                 if delete_partial_file {
                     if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
-                        let part =
-                            fluxa_engine::part_file_path(&PathBuf::from(&d.dir).join(&d.file_name));
+                        let target = PathBuf::from(&d.dir).join(&d.file_name);
+                        let part = fluxa_engine::part_file_path(&target);
                         let _ = std::fs::remove_file(part);
+                        let _ = std::fs::remove_file(target.with_extension("fluxa-hls.ts"));
+                        let _ = std::fs::remove_file(target.with_extension("fluxa-hls.meta"));
+                        let _ = std::fs::remove_file(target.with_extension("fluxa-dash.meta"));
+                        let _ = std::fs::remove_file(target.with_extension("fluxa-dash-video.m4s"));
+                        let _ = std::fs::remove_file(target.with_extension("fluxa-dash-audio.m4s"));
                     }
                 }
                 self.db.delete_download(&id)?;
@@ -2468,6 +2584,11 @@ impl CoreManager {
                     let full = PathBuf::from(&d.dir).join(&d.file_name);
                     let part = fluxa_engine::part_file_path(&full);
                     let _ = std::fs::remove_file(part);
+                    let _ = std::fs::remove_file(full.with_extension("fluxa-hls.ts"));
+                    let _ = std::fs::remove_file(full.with_extension("fluxa-hls.meta"));
+                    let _ = std::fs::remove_file(full.with_extension("fluxa-dash.meta"));
+                    let _ = std::fs::remove_file(full.with_extension("fluxa-dash-video.m4s"));
+                    let _ = std::fs::remove_file(full.with_extension("fluxa-dash-audio.m4s"));
                     if delete_file_on_disk {
                         let _ = std::fs::remove_file(full);
                     }

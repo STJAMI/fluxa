@@ -2,7 +2,6 @@
 //! Blueprint §4.5 & Phase 5.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,7 +13,7 @@ use fluxa_common::{
     ProxyConfig, SidecarStatus, SidecarsStatus,
 };
 use fluxa_engine::{build_http_client, HierarchicalLimiter, HttpClientOptions};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -235,24 +234,253 @@ pub fn parse_dash_mpd_formats(xml_text: &str) -> FluxaResult<Vec<MediaFormatOpti
     Ok(formats)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StreamResumeMeta {
+    pub completed_segments: usize,
+    pub downloaded_bytes: u64,
+}
+
+fn load_stream_meta(meta_path: &Path) -> Option<StreamResumeMeta> {
+    if !meta_path.is_file() {
+        return None;
+    }
+    let data = std::fs::read(meta_path).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+fn save_stream_meta(meta_path: &Path, meta: &StreamResumeMeta) {
+    if let Ok(data) = serde_json::to_vec(meta) {
+        let _ = std::fs::write(meta_path, data);
+    }
+}
+
+fn parse_iso8601_duration(s: &str) -> Option<f64> {
+    let s = s.trim().trim_start_matches('P').trim_start_matches('p');
+    let s = s.trim_start_matches('T').trim_start_matches('t');
+    let mut total = 0.0;
+    let mut cur = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() || c == '.' {
+            cur.push(c);
+        } else {
+            let val: f64 = cur.parse().ok()?;
+            cur.clear();
+            match c {
+                'H' | 'h' => total += val * 3600.0,
+                'M' | 'm' => total += val * 60.0,
+                'S' | 's' => total += val,
+                _ => {}
+            }
+        }
+    }
+    if total > 0.0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DashStreamSpec {
+    pub init_url: Option<String>,
+    pub segment_urls: Vec<String>,
+}
+
+/// Parses representation segment URLs from a DASH MPD manifest.
+pub fn parse_dash_manifest_segments(
+    mpd_url: &str,
+    xml_text: &str,
+    preferred_id: Option<&str>,
+) -> FluxaResult<DashStreamSpec> {
+    let doc = roxmltree::Document::parse(xml_text)
+        .map_err(|e| FluxaError::Protocol(format!("Invalid DASH MPD XML: {e}")))?;
+    let base = Url::parse(mpd_url).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
+
+    let doc_base_url = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("BaseURL"))
+        .and_then(|n| n.text())
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty());
+
+    let effective_base = if let Some(b) = doc_base_url {
+        base.join(b).unwrap_or_else(|_| base.clone())
+    } else {
+        base.clone()
+    };
+
+    let all_reps: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("Representation"))
+        .collect();
+    if all_reps.is_empty() {
+        return Err(FluxaError::Protocol("No Representation found in DASH MPD".into()));
+    }
+
+    let rep = if let Some(target_id) = preferred_id {
+        all_reps
+            .iter()
+            .find(|r| r.attribute("id") == Some(target_id))
+            .or_else(|| all_reps.first())
+            .copied()
+            .unwrap()
+    } else {
+        all_reps[0]
+    };
+
+    let rep_id = rep.attribute("id").unwrap_or("default");
+
+    // Check for SegmentList in rep or parent AdaptationSet
+    let seg_list_node = rep
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("SegmentList"))
+        .or_else(|| {
+            rep.parent().and_then(|p| {
+                p.descendants()
+                    .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("SegmentList"))
+            })
+        });
+
+    if let Some(sl) = seg_list_node {
+        let mut init_url = None;
+        let mut segment_urls = Vec::new();
+
+        for child in sl.children().filter(|n| n.is_element()) {
+            if child.tag_name().name().eq_ignore_ascii_case("Initialization") {
+                if let Some(src) = child.attribute("sourceURL") {
+                    let resolved = effective_base
+                        .join(src)
+                        .map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
+                    init_url = Some(resolved.to_string());
+                }
+            } else if child.tag_name().name().eq_ignore_ascii_case("SegmentURL") {
+                if let Some(media) = child.attribute("media") {
+                    let resolved = effective_base
+                        .join(media)
+                        .map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
+                    segment_urls.push(resolved.to_string());
+                }
+            }
+        }
+
+        return Ok(DashStreamSpec {
+            init_url,
+            segment_urls,
+        });
+    }
+
+    // Check for SegmentTemplate in rep or parent AdaptationSet
+    let seg_tmpl_node = rep
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("SegmentTemplate"))
+        .or_else(|| {
+            rep.parent().and_then(|p| {
+                p.descendants()
+                    .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("SegmentTemplate"))
+            })
+        });
+
+    if let Some(st) = seg_tmpl_node {
+        let init_tmpl = st.attribute("initialization");
+        let media_tmpl = st
+            .attribute("media")
+            .ok_or_else(|| FluxaError::Protocol("SegmentTemplate missing media attr".into()))?;
+        let start_number: u64 = st
+            .attribute("startNumber")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        let init_url = init_tmpl.and_then(|tmpl| {
+            let expanded = tmpl.replace("$RepresentationID$", rep_id);
+            effective_base.join(&expanded).ok().map(|u| u.to_string())
+        });
+
+        let mut segment_urls = Vec::new();
+        if let Some(timeline) = st.descendants().find(|n| {
+            n.is_element() && n.tag_name().name().eq_ignore_ascii_case("SegmentTimeline")
+        }) {
+            let mut num = start_number;
+            for s in timeline
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("S"))
+            {
+                let r: u64 = s.attribute("r").and_then(|v| v.parse().ok()).unwrap_or(0);
+                for _ in 0..=r {
+                    let expanded = media_tmpl
+                        .replace("$RepresentationID$", rep_id)
+                        .replace("$Number$", &num.to_string());
+                    if let Ok(u) = effective_base.join(&expanded) {
+                        segment_urls.push(u.to_string());
+                    }
+                    num += 1;
+                }
+            }
+        } else {
+            let duration: f64 = st.attribute("duration").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+            let timescale: f64 = st
+                .attribute("timescale")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1.0);
+            let seg_dur_sec = duration / timescale;
+
+            let total_dur_sec = doc
+                .root_element()
+                .attribute("mediaPresentationDuration")
+                .and_then(parse_iso8601_duration)
+                .unwrap_or(seg_dur_sec * 5.0);
+
+            let count = if seg_dur_sec > 0.0 {
+                (total_dur_sec / seg_dur_sec).ceil() as u64
+            } else {
+                1
+            };
+
+            for idx in 0..count {
+                let num = start_number + idx;
+                let expanded = media_tmpl
+                    .replace("$RepresentationID$", rep_id)
+                    .replace("$Number$", &num.to_string());
+                if let Ok(u) = effective_base.join(&expanded) {
+                    segment_urls.push(u.to_string());
+                }
+            }
+        }
+
+        return Ok(DashStreamSpec {
+            init_url,
+            segment_urls,
+        });
+    }
+
+    Err(FluxaError::Protocol(
+        "DASH manifest has neither SegmentList nor SegmentTemplate".into(),
+    ))
+}
+
 /// Downloads an HLS stream (handling master playlist selection and AES-128 decryption)
-/// and writes/muxes the output file.
-pub async fn download_hls_stream<F>(
+/// with segment-level pause & resume and writes/muxes the output file.
+pub async fn download_hls_stream<F1, F2, F3>(
     manifest_url: &str,
     preferred_variant_id: Option<&str>,
     headers: &BTreeMap<String, String>,
+    cookies: Option<&str>,
     proxy: Option<&ProxyConfig>,
     output_path: &Path,
     limiter: &HierarchicalLimiter,
-    mut on_progress: F,
+    is_paused: F1,
+    is_cancelled: F2,
+    mut on_progress: F3,
 ) -> FluxaResult<u64>
 where
-    F: FnMut(u64, usize, usize) + Send,
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(u64, usize, usize) + Send,
 {
     let client = build_http_client(
         proxy,
         HttpClientOptions {
             headers: Some(headers),
+            cookies,
             ..HttpClientOptions::default()
         },
     )?;
@@ -313,29 +541,58 @@ where
         None
     };
 
+    let meta_path = output_path.with_extension("fluxa-hls.meta");
     let ts_temp = output_path.with_extension("fluxa-hls.ts");
     if let Some(parent) = ts_temp.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut out_file = File::create(&ts_temp)?;
-    let mut total_bytes = 0u64;
 
-    if let Some(ref init_uri) = playlist.init_map_uri {
-        let init_bytes = client
-            .get(init_uri)
-            .send()
-            .await
-            .map_err(|e| FluxaError::Network(e.to_string()))?
-            .bytes()
-            .await
-            .map_err(|e| FluxaError::Network(e.to_string()))?;
-        limiter.acquire(init_bytes.len()).await;
-        out_file.write_all(&init_bytes)?;
-        total_bytes += init_bytes.len() as u64;
+    let mut meta = if meta_path.exists() && ts_temp.exists() {
+        load_stream_meta(&meta_path).unwrap_or_default()
+    } else {
+        StreamResumeMeta::default()
+    };
+
+    let mut out_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(true)
+        .open(&ts_temp)?;
+
+    let mut total_bytes = meta.downloaded_bytes;
+
+    if meta.completed_segments == 0 {
+        if let Some(ref init_uri) = playlist.init_map_uri {
+            if is_paused() || is_cancelled() {
+                return Err(FluxaError::Cancelled);
+            }
+            let init_bytes = client
+                .get(init_uri)
+                .send()
+                .await
+                .map_err(|e| FluxaError::Network(e.to_string()))?
+                .bytes()
+                .await
+                .map_err(|e| FluxaError::Network(e.to_string()))?;
+            limiter.acquire(init_bytes.len()).await;
+            out_file.write_all(&init_bytes)?;
+            total_bytes += init_bytes.len() as u64;
+            meta.downloaded_bytes = total_bytes;
+            save_stream_meta(&meta_path, &meta);
+        }
     }
 
     let total_segs = playlist.segments.len();
     for (idx, seg_url) in playlist.segments.iter().enumerate() {
+        if idx < meta.completed_segments {
+            continue;
+        }
+
+        if is_paused() || is_cancelled() {
+            out_file.flush()?;
+            return Err(FluxaError::Cancelled);
+        }
+
         let raw = client
             .get(seg_url)
             .send()
@@ -360,10 +617,20 @@ where
 
         out_file.write_all(&payload)?;
         total_bytes += payload.len() as u64;
+        meta.completed_segments = idx + 1;
+        meta.downloaded_bytes = total_bytes;
+        save_stream_meta(&meta_path, &meta);
+
         on_progress(total_bytes, idx + 1, total_segs);
+
+        if is_paused() || is_cancelled() {
+            out_file.flush()?;
+            return Err(FluxaError::Cancelled);
+        }
     }
     out_file.flush()?;
     drop(out_file);
+    let _ = std::fs::remove_file(&meta_path);
 
     // If output extension is .mp4 or .mkv and ffmpeg is available, remux with `-c copy`;
     // otherwise move the assembled stream directly.
@@ -382,6 +649,171 @@ where
     }
 
     Ok(total_bytes)
+}
+
+/// Downloads a DASH stream representation segments with segment-level pause & resume
+/// and remuxes with ffmpeg or moves the output file.
+pub async fn download_dash_stream<F1, F2, F3>(
+    manifest_url: &str,
+    preferred_representation_id: Option<&str>,
+    headers: &BTreeMap<String, String>,
+    cookies: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+    output_path: &Path,
+    limiter: &HierarchicalLimiter,
+    is_paused: F1,
+    is_cancelled: F2,
+    mut on_progress: F3,
+) -> FluxaResult<u64>
+where
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(u64, usize, usize) + Send,
+{
+    let client = build_http_client(
+        proxy,
+        HttpClientOptions {
+            headers: Some(headers),
+            cookies,
+            ..HttpClientOptions::default()
+        },
+    )?;
+
+    let xml_text = client
+        .get(manifest_url)
+        .send()
+        .await
+        .map_err(|e| FluxaError::Network(e.to_string()))?
+        .text()
+        .await
+        .map_err(|e| FluxaError::Network(e.to_string()))?;
+
+    let spec = parse_dash_manifest_segments(manifest_url, &xml_text, preferred_representation_id)?;
+
+    let meta_path = output_path.with_extension("fluxa-dash.meta");
+    let m4s_temp = output_path.with_extension("fluxa-dash-video.m4s");
+    if let Some(parent) = m4s_temp.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut meta = if meta_path.exists() && m4s_temp.exists() {
+        load_stream_meta(&meta_path).unwrap_or_default()
+    } else {
+        StreamResumeMeta::default()
+    };
+
+    let mut out_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(true)
+        .open(&m4s_temp)?;
+
+    let mut total_bytes = meta.downloaded_bytes;
+
+    if meta.completed_segments == 0 {
+        if let Some(ref init_url) = spec.init_url {
+            if is_paused() || is_cancelled() {
+                return Err(FluxaError::Cancelled);
+            }
+            let init_bytes = client
+                .get(init_url)
+                .send()
+                .await
+                .map_err(|e| FluxaError::Network(e.to_string()))?
+                .bytes()
+                .await
+                .map_err(|e| FluxaError::Network(e.to_string()))?;
+            limiter.acquire(init_bytes.len()).await;
+            out_file.write_all(&init_bytes)?;
+            total_bytes += init_bytes.len() as u64;
+            meta.downloaded_bytes = total_bytes;
+            save_stream_meta(&meta_path, &meta);
+        }
+    }
+
+    let total_segs = spec.segment_urls.len();
+    for (idx, seg_url) in spec.segment_urls.iter().enumerate() {
+        if idx < meta.completed_segments {
+            continue;
+        }
+
+        if is_paused() || is_cancelled() {
+            out_file.flush()?;
+            return Err(FluxaError::Cancelled);
+        }
+
+        let raw = client
+            .get(seg_url)
+            .send()
+            .await
+            .map_err(|e| FluxaError::Network(e.to_string()))?
+            .bytes()
+            .await
+            .map_err(|e| FluxaError::Network(e.to_string()))?;
+        limiter.acquire(raw.len()).await;
+
+        out_file.write_all(&raw)?;
+        total_bytes += raw.len() as u64;
+        meta.completed_segments = idx + 1;
+        meta.downloaded_bytes = total_bytes;
+        save_stream_meta(&meta_path, &meta);
+
+        on_progress(total_bytes, idx + 1, total_segs);
+
+        if is_paused() || is_cancelled() {
+            out_file.flush()?;
+            return Err(FluxaError::Cancelled);
+        }
+    }
+
+    out_file.flush()?;
+    drop(out_file);
+    let _ = std::fs::remove_file(&meta_path);
+
+    if mux_with_ffmpeg(&m4s_temp, output_path).await.is_ok() {
+        let _ = std::fs::remove_file(&m4s_temp);
+    } else {
+        if output_path.exists() {
+            let _ = std::fs::remove_file(output_path);
+        }
+        std::fs::rename(&m4s_temp, output_path)?;
+    }
+
+    Ok(total_bytes)
+}
+
+/// Merges separate video and audio stream files into `output_path` using ffmpeg.
+pub async fn merge_video_audio_ffmpeg(
+    video_path: &Path,
+    audio_path: &Path,
+    output_path: &Path,
+) -> FluxaResult<()> {
+    let ffmpeg_bin = resolve_sidecar_binary("ffmpeg");
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        &video_path.to_string_lossy(),
+        "-i",
+        &audio_path.to_string_lossy(),
+        "-c",
+        "copy",
+        &output_path.to_string_lossy(),
+    ]);
+    configure_no_window(&mut cmd);
+    let status = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .status()
+        .await
+        .map_err(|e| FluxaError::Io(format!("Failed to invoke ffmpeg: {e}")))?;
+
+    if !status.success() {
+        return Err(FluxaError::Protocol("ffmpeg merge exited with error".into()));
+    }
+    Ok(())
 }
 
 /// Remuxes an input media stream into `output_path` using `ffmpeg -y -i <in> -c copy <out>`.
@@ -1650,9 +2082,12 @@ mod tests {
             &srv.url("/hls/master.m3u8"),
             Some("1080p"),
             &BTreeMap::new(),
+            None,
             Some(&no_proxy),
             &out_file,
             &HierarchicalLimiter::default(),
+            || false,
+            || false,
             |_, _, _| {},
         )
         .await
@@ -1660,6 +2095,140 @@ mod tests {
 
         assert_eq!(total, 3 * 1024);
         assert_eq!(std::fs::metadata(&out_file).unwrap().len(), 3 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_hls_pause_and_resume_preserves_bytes() {
+        let srv = TestServerHandle::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("hls_pause_test.ts");
+        let no_proxy = ProxyConfig::none();
+
+        let pause_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pf = pause_flag.clone();
+
+        // 1. Run until 1st segment finishes, then pause
+        let res = download_hls_stream(
+            &srv.url("/hls/master.m3u8"),
+            Some("1080p"),
+            &BTreeMap::new(),
+            None,
+            Some(&no_proxy),
+            &out_file,
+            &HierarchicalLimiter::default(),
+            move || pf.load(std::sync::atomic::Ordering::SeqCst),
+            || false,
+            {
+                let pf2 = pause_flag.clone();
+                move |_bytes, done_segs, _total| {
+                    if done_segs >= 1 {
+                        pf2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(matches!(res, Err(FluxaError::Cancelled)));
+
+        // 2. Resume download to completion
+        let total = download_hls_stream(
+            &srv.url("/hls/master.m3u8"),
+            Some("1080p"),
+            &BTreeMap::new(),
+            None,
+            Some(&no_proxy),
+            &out_file,
+            &HierarchicalLimiter::default(),
+            || false,
+            || false,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(total, 3 * 1024);
+        assert_eq!(std::fs::metadata(&out_file).unwrap().len(), 3 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_dash_manifest_and_download_offline() {
+        let srv = TestServerHandle::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("dash_test.mp4");
+        let no_proxy = ProxyConfig::none();
+
+        let total = download_dash_stream(
+            &srv.url("/dash/manifest.mpd"),
+            Some("video_1080p"),
+            &BTreeMap::new(),
+            None,
+            Some(&no_proxy),
+            &out_file,
+            &HierarchicalLimiter::default(),
+            || false,
+            || false,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(total > 0);
+        assert!(out_file.exists());
+    }
+
+    #[tokio::test]
+    async fn test_dash_pause_and_resume_preserves_bytes() {
+        let srv = TestServerHandle::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("dash_pause_test.mp4");
+        let no_proxy = ProxyConfig::none();
+
+        let pause_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pf = pause_flag.clone();
+
+        // 1. Run until 1st media segment finishes, then pause
+        let res = download_dash_stream(
+            &srv.url("/dash/manifest.mpd"),
+            Some("video_1080p"),
+            &BTreeMap::new(),
+            None,
+            Some(&no_proxy),
+            &out_file,
+            &HierarchicalLimiter::default(),
+            move || pf.load(std::sync::atomic::Ordering::SeqCst),
+            || false,
+            {
+                let pf2 = pause_flag.clone();
+                move |_bytes, done_segs, _total| {
+                    if done_segs >= 1 {
+                        pf2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(matches!(res, Err(FluxaError::Cancelled)));
+
+        // 2. Resume download to completion
+        let total = download_dash_stream(
+            &srv.url("/dash/manifest.mpd"),
+            Some("video_1080p"),
+            &BTreeMap::new(),
+            None,
+            Some(&no_proxy),
+            &out_file,
+            &HierarchicalLimiter::default(),
+            || false,
+            || false,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(total > 0);
+        assert!(out_file.exists());
     }
 
     #[test]

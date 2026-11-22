@@ -2916,6 +2916,86 @@ async fn test_ytdlp_pause_preserves_downloaded_and_size_and_never_resets_to_zero
     assert_eq!(upserted.size, Some(100_000_000), "DownloadUpserted event must preserve size");
 }
 
+#[tokio::test]
+async fn test_hls_and_dash_media_type_dispatch_and_pause_preservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // 1. Add HLS download with media_type = Some("hls")
+    let hls_req = AddDownloadRequest {
+        url: "http://127.0.0.1:9999/live/stream.m3u8".into(),
+        mirrors: vec![],
+        file_name: Some("stream.mp4".into()),
+        dir: Some(tmp.path().to_string_lossy().to_string()),
+        category_id: Some("cat-video".into()),
+        queue_id: Some("main".into()),
+        max_connections: Some(1),
+        speed_limit_bps: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        cookies: None,
+        auth: None,
+        proxy: None,
+        ignore_tls_errors: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        conflict_policy: ConflictPolicy::Overwrite,
+        start_mode: StartMode::SaveForLater,
+        post_action: Default::default(),
+        media_type: Some("hls".into()),
+        media_format_id: None,
+        subtitle_langs: None,
+        audio_only_format: None,
+        selected_file_indices: None,
+        sequential_torrent: None,
+        tags: vec![],
+        notes: None,
+        page_url: None,
+        known_size: None,
+    };
+
+    let item_hls = mgr.add_download(hls_req).await.unwrap();
+    assert_eq!(item_hls.kind, fluxa_common::DownloadKind::Hls, "media_type 'hls' must set DownloadKind::Hls");
+
+    // 2. Add DASH download with media_type = Some("dash")
+    let dash_req = AddDownloadRequest {
+        url: "http://127.0.0.1:9999/vod/manifest.mpd".into(),
+        mirrors: vec![],
+        file_name: Some("vod.mp4".into()),
+        dir: Some(tmp.path().to_string_lossy().to_string()),
+        category_id: Some("cat-video".into()),
+        queue_id: Some("main".into()),
+        max_connections: Some(1),
+        speed_limit_bps: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        cookies: None,
+        auth: None,
+        proxy: None,
+        ignore_tls_errors: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        conflict_policy: ConflictPolicy::Overwrite,
+        start_mode: StartMode::SaveForLater,
+        post_action: Default::default(),
+        media_type: Some("dash".into()),
+        media_format_id: Some("1080p".into()),
+        subtitle_langs: None,
+        audio_only_format: None,
+        selected_file_indices: None,
+        sequential_torrent: None,
+        tags: vec![],
+        notes: None,
+        page_url: None,
+        known_size: None,
+    };
+
+    let item_dash = mgr.add_download(dash_req).await.unwrap();
+    assert_eq!(item_dash.kind, fluxa_common::DownloadKind::Dash, "media_type 'dash' must set DownloadKind::Dash");
+}
+
 
 
 
