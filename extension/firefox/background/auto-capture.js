@@ -248,6 +248,24 @@
     }
   }
 
+  /**
+   * Checks whether the Alt-key bypass is currently active, with automatic expiration.
+   * Active if Alt is held down and last keydown occurred within 3000 ms,
+   * or an explicit Alt-click was registered within 2000 ms.
+   */
+  function isAltBypassActive(altState) {
+    if (!altState) return false;
+    var isAltPressed = Boolean(altState.isAltKeyPressed);
+    var lastDown = typeof altState.lastAltKeyDownTimestamp === 'number' ? altState.lastAltKeyDownTimestamp : 0;
+    var lastClick = typeof altState.lastAltClickTimestamp === 'number' ? altState.lastAltClickTimestamp : 0;
+    var now = typeof altState.now === 'number' ? altState.now : Date.now();
+
+    var isAltActive = isAltPressed && lastDown > 0 && (now - lastDown < 3000);
+    var isAltClickRecent = lastClick > 0 && (now - lastClick < 2000);
+
+    return isAltActive || isAltClickRecent;
+  }
+
   var api = {
     DEFAULT_EXTENSIONS: DEFAULT_EXTENSIONS,
     DEFAULT_MIME_TYPES: DEFAULT_MIME_TYPES,
@@ -257,6 +275,7 @@
     serializeCookies: serializeCookies,
     shouldCaptureDownload: shouldCaptureDownload,
     handleDownloadCreated: handleDownloadCreated,
+    isAltBypassActive: isAltBypassActive,
   };
 
   root.FluxaAutoCapture = api;

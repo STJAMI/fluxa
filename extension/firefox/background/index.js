@@ -14,6 +14,7 @@ const mediaRegistry =
 // In-memory state for Alt-key tracking
 let lastAltClickTimestamp = 0;
 let isAltKeyPressed = false;
+let lastAltKeyDownTimestamp = 0;
 
 // Fallback compatibility for Firefox `browser` vs Chrome `chrome`
 const api = typeof browser !== 'undefined' ? browser : chrome;
@@ -59,6 +60,7 @@ async function sendNativeHostMessage(message) {
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'ALT_KEY_STATE') {
     isAltKeyPressed = Boolean(message.altKey);
+    lastAltKeyDownTimestamp = isAltKeyPressed ? Date.now() : 0;
   } else if (message.type === 'ALT_CLICK_REGISTERED') {
     lastAltClickTimestamp = message.timestamp || Date.now();
   } else if (message.type === 'GET_STATUS') {
@@ -139,6 +141,20 @@ api.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
+// Clear Alt-held state on tab switch or window focus loss so Alt+Tab never gets stuck
+if (api.tabs && api.tabs.onActivated) {
+  api.tabs.onActivated.addListener(() => {
+    isAltKeyPressed = false;
+    lastAltKeyDownTimestamp = 0;
+  });
+}
+if (api.windows && api.windows.onFocusChanged) {
+  api.windows.onFocusChanged.addListener(() => {
+    isAltKeyPressed = false;
+    lastAltKeyDownTimestamp = 0;
+  });
+}
+
 // Sniff media requests from web traffic
 if (api.webRequest && api.webRequest.onHeadersReceived) {
   api.webRequest.onHeadersReceived.addListener(
@@ -205,7 +221,22 @@ async function getCookiesForUrl(url, cookieStoreId) {
 api.downloads.onCreated.addListener(async (downloadItem) => {
   const settings = await getExtensionSettings();
 
-  const altHeld = isAltKeyPressed || (Date.now() - lastAltClickTimestamp < 2500);
+  const altState = {
+    isAltKeyPressed,
+    lastAltKeyDownTimestamp,
+    lastAltClickTimestamp,
+    now: Date.now(),
+  };
+
+  const altHeld = window.FluxaAutoCapture && window.FluxaAutoCapture.isAltBypassActive
+    ? window.FluxaAutoCapture.isAltBypassActive(altState)
+    : ((isAltKeyPressed && (Date.now() - lastAltKeyDownTimestamp < 3000)) || (Date.now() - lastAltClickTimestamp < 2000));
+
+  // Automatically reset stale Alt state if > 3 seconds old
+  if (isAltKeyPressed && (Date.now() - lastAltKeyDownTimestamp >= 3000)) {
+    isAltKeyPressed = false;
+    lastAltKeyDownTimestamp = 0;
+  }
 
   const captureOpts = {
     enabled: settings.autoCaptureEnabled,

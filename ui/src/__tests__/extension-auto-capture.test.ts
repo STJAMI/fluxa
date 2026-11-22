@@ -13,6 +13,7 @@ import {
   isDomainExcluded,
   isDownloadableMimeType,
   handleDownloadCreated,
+  isAltBypassActive,
 } from '../../../extension/firefox/background/auto-capture.js';
 
 describe('Firefox Extension Auto-Capture Unit Tests', () => {
@@ -224,5 +225,69 @@ describe('Firefox Extension Auto-Capture Unit Tests', () => {
     for (const perm of requiredPermissions) {
       expect(manifest.permissions).toContain(perm);
     }
+  });
+
+  it('prevents Alt-key bypass from getting permanently stuck on Alt+Tab and expires stale Alt state', () => {
+    const downloadItem = {
+      url: 'https://download.thinkbroadband.com/100MB.zip',
+      filename: '100MB.zip',
+      fileSize: 100 * 1024 * 1024,
+    };
+    const defaultOptions = {
+      enabled: true,
+      minSizeBytes: 1024 * 1024,
+      capturedExtensions: DEFAULT_EXTENSIONS,
+      excludedDomains: [],
+    };
+
+    // Scenario A: User presses Alt -> window blur (Alt+Tab) resets isAltKeyPressed = false
+    // Auto-capture MUST NOT be skipped!
+    const altTabResetState = {
+      isAltKeyPressed: false, // reset on window blur
+      lastAltKeyDownTimestamp: Date.now() - 500,
+      lastAltClickTimestamp: 0,
+      now: Date.now(),
+    };
+    expect(isAltBypassActive(altTabResetState)).toBe(false);
+    expect(shouldCaptureDownload(downloadItem, { ...defaultOptions, altKeyHeld: isAltBypassActive(altTabResetState) })).toBe(true);
+
+    // Scenario B: User pressed Alt+Tab but blur was missed: isAltKeyPressed was left true,
+    // but 3.5 seconds have elapsed without keyup. Stale keydown MUST expire!
+    const staleAltState = {
+      isAltKeyPressed: true,
+      lastAltKeyDownTimestamp: Date.now() - 3500, // > 3 seconds ago
+      lastAltClickTimestamp: 0,
+      now: Date.now(),
+    };
+    expect(isAltBypassActive(staleAltState)).toBe(false);
+    expect(shouldCaptureDownload(downloadItem, { ...defaultOptions, altKeyHeld: isAltBypassActive(staleAltState) })).toBe(true);
+
+    // Scenario C: Fresh active Alt key held (< 3000 ms) -> Bypass active (do not capture)
+    const freshAltState = {
+      isAltKeyPressed: true,
+      lastAltKeyDownTimestamp: Date.now() - 500,
+      lastAltClickTimestamp: 0,
+      now: Date.now(),
+    };
+    expect(isAltBypassActive(freshAltState)).toBe(true);
+    expect(shouldCaptureDownload(downloadItem, { ...defaultOptions, altKeyHeld: isAltBypassActive(freshAltState) })).toBe(false);
+
+    // Scenario D: Recent Alt+Click (< 2000 ms) -> Bypass active
+    const recentAltClick = {
+      isAltKeyPressed: false,
+      lastAltKeyDownTimestamp: 0,
+      lastAltClickTimestamp: Date.now() - 1000,
+      now: Date.now(),
+    };
+    expect(isAltBypassActive(recentAltClick)).toBe(true);
+
+    // Scenario E: Stale Alt+Click (> 2000 ms) -> Expired
+    const staleAltClick = {
+      isAltKeyPressed: false,
+      lastAltKeyDownTimestamp: 0,
+      lastAltClickTimestamp: Date.now() - 2500,
+      now: Date.now(),
+    };
+    expect(isAltBypassActive(staleAltClick)).toBe(false);
   });
 });

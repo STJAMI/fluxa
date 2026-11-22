@@ -32,6 +32,27 @@
     true
   );
 
+  function resetAltState() {
+    if (isAltPressed) {
+      isAltPressed = false;
+      try {
+        chrome.runtime.sendMessage({ type: 'ALT_KEY_STATE', altKey: false });
+      } catch {}
+    }
+  }
+
+  // Immediately clear Alt-held state on window blur or visibility change (e.g. Alt+Tab)
+  window.addEventListener('blur', resetAltState, true);
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (document.hidden) {
+        resetAltState();
+      }
+    },
+    true
+  );
+
   window.addEventListener(
     'click',
     (e) => {
