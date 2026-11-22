@@ -65,4 +65,25 @@ describe('DetailDrawer', () => {
     );
     expect(screen.getByTestId('detail-drawer-error-full').textContent).toBe(rawError);
   });
+
+  it('renders bittorrent swarm stats card for torrent and magnet downloads', () => {
+    useFluxaStore.setState((state) => ({
+      ...state,
+      downloads: {
+        ...state.downloads,
+        'dl-ubuntu-2404': {
+          ...state.downloads['dl-ubuntu-2404'],
+          kind: 'torrent',
+          peers: 18,
+          upload_speed_bps: 250_000,
+        },
+      },
+    }));
+
+    render(<DetailDrawer />);
+    expect(screen.getByTestId('detail-torrent-stats')).toBeInTheDocument();
+    expect(screen.getByText('BitTorrent Swarm Stats')).toBeInTheDocument();
+    expect(screen.getByText('18')).toBeInTheDocument();
+    expect(screen.getByText('librqbit')).toBeInTheDocument();
+  });
 });

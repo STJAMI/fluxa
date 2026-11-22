@@ -1019,7 +1019,8 @@ export class MockCoreClient implements CoreClient {
     const filename = this.extractFilename(url);
     const ext = filename.split('.').pop()?.toLowerCase() || '';
     let category = 'cat-other';
-    if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) category = 'cat-compressed';
+    if (url.toLowerCase().startsWith('magnet:') || ['torrent'].includes(ext)) category = 'cat-torrents';
+    else if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) category = 'cat-compressed';
     else if (['pdf', 'docx', 'xlsx', 'txt'].includes(ext)) category = 'cat-documents';
     else if (['mp3', 'flac', 'wav', 'aac'].includes(ext)) category = 'cat-music';
     else if (['mp4', 'mkv', 'webm', 'mov'].includes(ext)) category = 'cat-video';

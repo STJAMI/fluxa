@@ -9,6 +9,7 @@ import {
   Sparkles,
   Link as LinkIcon,
   ListPlus,
+  FileUp,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
@@ -99,6 +100,18 @@ export const AddDownloadDialog: React.FC = () => {
 
   // Submitting
   const [submitting, setSubmitting] = useState(false);
+
+  // Detected protocol / stream kind
+  const detectedProtocol = React.useMemo(() => {
+    const trimmed = url.trim().toLowerCase();
+    if (trimmed.startsWith('magnet:')) return 'MAGNET';
+    if (trimmed.endsWith('.torrent') || mediaType === 'torrent') return 'TORRENT';
+    if (trimmed.includes('.m3u8') || mediaType === 'hls') return 'HLS';
+    if (trimmed.includes('.mpd') || mediaType === 'dash') return 'DASH';
+    if (trimmed.startsWith('ftp://') || mediaType === 'ftp') return 'FTP';
+    if (isVideoDomainOrYtdlp(url, mediaType)) return 'VIDEO';
+    return null;
+  }, [url, mediaType]);
 
   // Auto-fill from clipboard on open and handle Escape key
   useEffect(() => {
@@ -217,7 +230,10 @@ export const AddDownloadDialog: React.FC = () => {
       setProbeResult(res);
       setFileName(res.file_name);
       if (res.suggested_category_id) {
-        setCategoryId(res.suggested_category_id);
+        const matched = categories.find(
+          (c) => c.id === res.suggested_category_id || c.id === `cat-${res.suggested_category_id}`
+        );
+        setCategoryId(matched ? matched.id : res.suggested_category_id);
       }
     } catch (err) {
       setProbeError('Failed to inspect remote URL. Server may be unreachable.');
@@ -403,18 +419,70 @@ export const AddDownloadDialog: React.FC = () => {
           <form onSubmit={handleSubmitSingle} className="p-5 flex flex-col gap-4 overflow-y-auto max-h-[80vh]">
             {/* URL Input */}
             <div>
-              <label className="block text-xs font-medium text-content-secondary mb-1">
-                Download URL / Magnet Link
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-medium text-content-secondary">
+                  Download URL / Magnet Link
+                </label>
+                {detectedProtocol && (
+                  <span
+                    data-testid={`badge-${detectedProtocol.toLowerCase()}`}
+                    className={`text-[10px] font-bold tracking-wider px-2 py-0.5 rounded-full border ${
+                      detectedProtocol === 'MAGNET'
+                        ? 'bg-purple-500/15 text-purple-400 border-purple-500/30'
+                        : detectedProtocol === 'TORRENT'
+                        ? 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30'
+                        : detectedProtocol === 'HLS'
+                        ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                        : detectedProtocol === 'DASH'
+                        ? 'bg-orange-500/15 text-orange-400 border-orange-500/30'
+                        : detectedProtocol === 'FTP'
+                        ? 'bg-blue-500/15 text-blue-400 border-blue-500/30'
+                        : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                    }`}
+                  >
+                    {detectedProtocol}
+                  </span>
+                )}
+              </div>
               <div className="flex gap-2">
                 <input
                   type="text"
                   required
                   value={url}
-                  onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://example.com/file.iso or magnet:?xt=urn:btih:..."
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setUrl(val);
+                    const lower = val.trim().toLowerCase();
+                    if (lower.startsWith('magnet:') || lower.endsWith('.torrent')) {
+                      const cat = categories.find((c) => c.id === 'cat-torrents' || c.id === 'torrents');
+                      if (cat) setCategoryId(cat.id);
+                    }
+                  }}
+                  placeholder="https://example.com/file.iso, magnet:?xt=urn:btih:..., ftp://..."
                   className="flex-1 glass-input text-xs"
                 />
+                <label
+                  className="glass-btn h-9 px-2.5 text-xs text-content-secondary hover:text-content-primary font-medium shrink-0 cursor-pointer flex items-center gap-1.5"
+                  title="Select or drop local .torrent file"
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  <span>.torrent</span>
+                  <input
+                    type="file"
+                    accept=".torrent"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        setUrl(file.name);
+                        setFileName(file.name);
+                        setMediaType('torrent');
+                        const cat = categories.find((c) => c.id === 'cat-torrents' || c.id === 'torrents');
+                        if (cat) setCategoryId(cat.id);
+                      }
+                    }}
+                    className="hidden"
+                  />
+                </label>
                 <button
                   type="button"
                   onClick={() => handleProbe()}

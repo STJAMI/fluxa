@@ -170,4 +170,39 @@ describe('AddDownloadDialog', () => {
 
     dispatchSpy.mockRestore();
   });
+
+  it('renders badges for magnet, torrent, hls, dash, and ftp URLs', async () => {
+    render(<AddDownloadDialog />);
+    const urlInput = screen.getByPlaceholderText(/https:\/\/example\.com\/file\.iso/i);
+
+    // 1. Magnet badge
+    fireEvent.change(urlInput, { target: { value: 'magnet:?xt=urn:btih:0123456789abcdef' } });
+    expect(screen.getByTestId('badge-magnet')).toHaveTextContent('MAGNET');
+
+    // 2. Torrent badge
+    fireEvent.change(urlInput, { target: { value: 'https://example.com/archlinux.torrent' } });
+    expect(screen.getByTestId('badge-torrent')).toHaveTextContent('TORRENT');
+
+    // 3. HLS badge
+    fireEvent.change(urlInput, { target: { value: 'https://stream.example.com/live/master.m3u8' } });
+    expect(screen.getByTestId('badge-hls')).toHaveTextContent('HLS');
+
+    // 4. DASH badge
+    fireEvent.change(urlInput, { target: { value: 'https://stream.example.com/dash/manifest.mpd' } });
+    expect(screen.getByTestId('badge-dash')).toHaveTextContent('DASH');
+
+    // 5. FTP badge
+    fireEvent.change(urlInput, { target: { value: 'ftp://ftp.gnu.org/gnu/emacs/emacs-29.1.tar.gz' } });
+    expect(screen.getByTestId('badge-ftp')).toHaveTextContent('FTP');
+  });
+
+  it('auto-selects cat-torrents category when a .torrent file or magnet link is entered', async () => {
+    render(<AddDownloadDialog />);
+    const urlInput = screen.getByPlaceholderText(/https:\/\/example\.com\/file\.iso/i);
+
+    fireEvent.change(urlInput, { target: { value: 'magnet:?xt=urn:btih:fedcba9876543210' } });
+
+    const categorySelect = screen.getByDisplayValue('Torrents') as HTMLSelectElement;
+    expect(categorySelect.value).toBe('cat-torrents');
+  });
 });

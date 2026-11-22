@@ -12,6 +12,7 @@ import {
   Star,
   RefreshCw,
   AlertCircle,
+  Share2,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
@@ -422,6 +423,38 @@ export const DetailDrawer: React.FC = () => {
                 <div>ETA: <span className="font-mono text-content-primary">{formatEta(item.eta_secs)}</span></div>
               </div>
             </div>
+
+            {/* BitTorrent Swarm Stats */}
+            {(item.kind === 'torrent' || item.kind === 'magnet') && (
+              <div
+                data-testid="detail-torrent-stats"
+                className="glass-card p-3 space-y-2 border-cyan-500/30 bg-cyan-500/5 rounded-control"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <Share2 className="w-3.5 h-3.5" />
+                    BitTorrent Swarm Stats
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-cyan-500/20 text-cyan-300">
+                    librqbit
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-[11px] pt-1 text-content-muted">
+                  <div>
+                    Connected Peers:{' '}
+                    <span className="font-mono text-content-primary font-semibold">
+                      {item.peers ?? 0}
+                    </span>
+                  </div>
+                  <div>
+                    Upload Speed:{' '}
+                    <span className="font-mono text-content-primary">
+                      {formatSpeed(item.upload_speed_bps || 0)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Properties List */}
             <div className="glass-card p-3 space-y-2.5 text-[11px]">
