@@ -13,6 +13,7 @@ import {
   CoreEvent,
   ProgressBatchPayload,
   ProgressDiff,
+  AddDownloadRequest,
 } from '../lib/types.gen';
 import { coreClient } from '../lib/coreClient';
 
@@ -150,6 +151,9 @@ interface FluxaState {
   openDrawer: (id: DownloadId) => void;
   closeDrawer: () => void;
   toggleSidebar: () => void;
+  pendingCaptureRequest: AddDownloadRequest | null;
+  openAddDialogWithRequest: (req: AddDownloadRequest) => void;
+  clearPendingCaptureRequest: () => void;
   setAddDialogOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setSchedulerOpen: (open: boolean, queueId?: string | null) => void;
@@ -235,7 +239,14 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   selectedIds: [],
   activeDrawerId: null,
   sidebarCollapsed: false,
+  pendingCaptureRequest: null,
   addDialogOpen: false,
+  openAddDialogWithRequest: (req: AddDownloadRequest) => {
+    set({ pendingCaptureRequest: req, addDialogOpen: true });
+  },
+  clearPendingCaptureRequest: () => {
+    set({ pendingCaptureRequest: null });
+  },
   settingsOpen: false,
   schedulerOpen: false,
   activeSchedulerQueueId: null,
@@ -538,6 +549,12 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               countdownAction: null,
               countdownSecondsRemaining: 0,
             });
+            break;
+          }
+
+          case 'browser_capture_requested': {
+            const req = event.payload as AddDownloadRequest;
+            get().openAddDialogWithRequest(req);
             break;
           }
 

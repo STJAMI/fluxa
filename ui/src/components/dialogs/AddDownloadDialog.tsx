@@ -19,6 +19,7 @@ import { RENAME_TEMPLATE_TOKENS, expandRenameTemplate } from '../../lib/renameTe
 export const AddDownloadDialog: React.FC = () => {
   const addDialogOpen = useFluxaStore((s) => s.addDialogOpen);
   const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
+  const clearPendingCaptureRequest = useFluxaStore((s) => s.clearPendingCaptureRequest);
   const categories = useFluxaStore((s) => s.categories);
   const queues = useFluxaStore((s) => s.queues);
   const settings = useFluxaStore((s) => s.settings);
@@ -37,6 +38,12 @@ export const AddDownloadDialog: React.FC = () => {
   const [expectedChecksum, setExpectedChecksum] = useState('');
   const [postActionType, setPostActionType] = useState<'none' | 'open_file' | 'open_folder' | 'rename_by_template'>('none');
   const [renameTemplate, setRenameTemplate] = useState('{name}_{date}.{ext}');
+  const [capturedMeta, setCapturedMeta] = useState<{
+    headers?: Record<string, string>;
+    cookies?: string | null;
+    referer?: string | null;
+    user_agent?: string | null;
+  }>({});
 
   // Probing state
   const [probing, setProbing] = useState(false);
@@ -68,19 +75,47 @@ export const AddDownloadDialog: React.FC = () => {
     setConnections(settings.default_connections || 8);
     setQueueId(settings.default_queue_id || 'main');
 
-    const tryReadClipboard = async () => {
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text && (text.startsWith('http://') || text.startsWith('https://') || text.startsWith('magnet:'))) {
-          setUrl(text.trim());
-          handleProbe(text.trim());
-        }
-      } catch {
-        // Clipboard read permission might be denied
+    const pending = useFluxaStore.getState().pendingCaptureRequest;
+    if (pending) {
+      setUrl(pending.url);
+      if (pending.file_name) {
+        setFileName(pending.file_name);
       }
-    };
+      if (pending.dir) {
+        setDestinationDir(pending.dir);
+      }
+      if (pending.queue_id) {
+        setQueueId(pending.queue_id);
+      }
+      if (pending.max_connections) {
+        setConnections(pending.max_connections);
+      }
+      if (pending.start_mode) {
+        setStartMode(pending.start_mode);
+      }
+      setCapturedMeta({
+        headers: pending.headers,
+        cookies: pending.cookies,
+        referer: pending.referer,
+        user_agent: pending.user_agent,
+      });
+      handleProbe(pending.url);
+      clearPendingCaptureRequest();
+    } else {
+      const tryReadClipboard = async () => {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text && (text.startsWith('http://') || text.startsWith('https://') || text.startsWith('magnet:'))) {
+            setUrl(text.trim());
+            handleProbe(text.trim());
+          }
+        } catch {
+          // Clipboard read permission might be denied
+        }
+      };
 
-    tryReadClipboard();
+      tryReadClipboard();
+    }
 
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
@@ -160,6 +195,10 @@ export const AddDownloadDialog: React.FC = () => {
         expected_checksum: expectedChecksum.trim() || undefined,
         post_action: postAction,
         known_size: probeResult?.size ?? undefined,
+        headers: capturedMeta.headers,
+        cookies: capturedMeta.cookies || undefined,
+        referer: capturedMeta.referer || undefined,
+        user_agent: capturedMeta.user_agent || undefined,
       };
 
       await coreClient.dispatch('add_download', req);
@@ -196,6 +235,8 @@ export const AddDownloadDialog: React.FC = () => {
 
   const handleClose = () => {
     setAddDialogOpen(false);
+    clearPendingCaptureRequest();
+    setCapturedMeta({});
     setUrl('');
     setFileName('');
     setProbeResult(null);

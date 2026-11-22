@@ -94,6 +94,53 @@ describe('Media Sniffer & Stream Detection Unit Tests', () => {
     expect(registry.getTabMedia(tabId).length).toBe(0);
   });
 
+  it('deduplicates adaptive streaming range-chunk URLs (e.g. YouTube videoplayback)', () => {
+    const registry = new TabMediaRegistry();
+    const tabId = 101;
+
+    // First chunk from YouTube videoplayback
+    const chunk1 = registry.addMedia(tabId, {
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?id=xyz123&itag=137&range=0-1048575&rn=1&rbuf=5000',
+      title: 'YouTube Stream',
+      contentType: 'video/mp4',
+    });
+    expect(chunk1).toBe(true);
+
+    // Second chunk from the same stream (only range/rn/rbuf differs) -> MUST BE DEDUPLICATED
+    const chunk2 = registry.addMedia(tabId, {
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?id=xyz123&itag=137&range=1048576-2097151&rn=2&rbuf=10000',
+      title: 'YouTube Stream',
+      contentType: 'video/mp4',
+    });
+    expect(chunk2).toBe(false);
+
+    // Third chunk with different itag (e.g. audio stream vs video stream) -> Can be added
+    const chunk3 = registry.addMedia(tabId, {
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?id=xyz123&itag=140&range=0-524288&rn=1&rbuf=2000',
+      title: 'YouTube Audio Stream',
+      contentType: 'audio/mp4',
+    });
+    expect(chunk3).toBe(true);
+
+    // Generic range stream chunks
+    const genericChunk1 = registry.addMedia(tabId, {
+      url: 'https://cdn.example.com/media/stream.mp4?range=0-50000&chunk=1',
+      title: 'Generic Stream',
+      contentType: 'video/mp4',
+    });
+    expect(genericChunk1).toBe(true);
+
+    const genericChunk2 = registry.addMedia(tabId, {
+      url: 'https://cdn.example.com/media/stream.mp4?range=50001-100000&chunk=2',
+      title: 'Generic Stream',
+      contentType: 'video/mp4',
+    });
+    expect(genericChunk2).toBe(false);
+
+    const mediaList = registry.getTabMedia(tabId);
+    expect(mediaList.length).toBe(3); // chunk1, chunk3, genericChunk1
+  });
+
   it('resolves stream for blob video elements and never sends blob: URLs to host', () => {
     // 1. Direct video source (e.g. <video src="https://example.com/movie.mp4">)
     const directTarget = resolveMediaTargetForVideo(
