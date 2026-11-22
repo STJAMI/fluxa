@@ -47,7 +47,6 @@ describe('AddDownloadDialog', () => {
       headers: {},
       mirrors: [],
       tags: [],
-      rating: 0,
       notes: '',
     };
 
