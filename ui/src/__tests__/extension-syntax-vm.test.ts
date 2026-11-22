@@ -62,6 +62,7 @@ describe('Firefox Extension Classic Script (Non-Module) VM Syntax Validation', (
     expect(typeof context.FluxaMediaSniffer.isMediaRequest).toBe('function');
     expect(typeof context.FluxaMediaSniffer.classifyMediaType).toBe('function');
     expect(typeof context.FluxaMediaSniffer.resolveMediaTargetForVideo).toBe('function');
+    expect(typeof context.FluxaMediaSniffer.isYtdlpSupportedPage).toBe('function');
     expect(typeof context.FluxaMediaSniffer.TabMediaRegistry).toBe('function');
   });
 });

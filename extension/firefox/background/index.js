@@ -88,6 +88,21 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           );
         }
 
+        // Fallback check: if no stream was detected yet, but the page is on a yt-dlp supported site,
+        // route directly as yt-dlp page so Fluxa can open its Video Quality Picker
+        if ((!target || target.error === 'no_stream_detected') && pageUrl) {
+          const isYtdlp = typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.isYtdlpSupportedPage
+            ? FluxaMediaSniffer.isYtdlpSupportedPage(pageUrl)
+            : false;
+          if (isYtdlp) {
+            target = {
+              url: pageUrl,
+              mediaType: 'ytdlp',
+              source: 'ytdlp_page',
+            };
+          }
+        }
+
         if (target && target.error === 'no_stream_detected') {
           sendResponse({
             ok: false,
@@ -98,7 +113,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         let targetUrl = target && target.url ? target.url : (message.url || message.videoSrc);
-        // Strict guard: NEVER send blob: URLs or HTML watch pages to fluxa-host
+        // Strict guard: NEVER send blob: URLs to fluxa-host
         if (!targetUrl || targetUrl.startsWith('blob:')) {
           sendResponse({
             ok: false,
@@ -132,6 +147,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           cookies: cookieHeader || undefined,
           user_agent: navigator.userAgent,
           show_dialog: true,
+          auto_start: false,
           media_type: target && target.mediaType !== 'page_fallback' ? target.mediaType : undefined,
         });
 

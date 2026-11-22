@@ -275,11 +275,44 @@
 
   /**
    * Resolves the downloadable media target for a video element, preventing blob: URL leaks.
-   * If video source is a blob: or MSE player, queries sniffed tab streams.
+   * If on a yt-dlp supported video site (YouTube, Vimeo, Twitch, etc.), routes the page URL
+   * directly with mediaType 'ytdlp' so the user gets full format selection and audio/video merging.
+   * If video source is a blob: or MSE player on other sites, queries sniffed tab streams.
    * NEVER returns a raw HTML page URL fallback when no media stream is sniffed.
    */
+  function isYtdlpSupportedPage(url) {
+    if (!url || typeof url !== 'string') return false;
+    try {
+      var parsed = new URL(url);
+      var h = parsed.hostname.toLowerCase();
+      return (
+        h.includes('youtube.com') ||
+        h.includes('youtu.be') ||
+        h.includes('vimeo.com') ||
+        h.includes('twitch.tv') ||
+        h.includes('tiktok.com') ||
+        h.includes('twitter.com') ||
+        h.includes('x.com') ||
+        h.includes('dailymotion.com')
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
   function resolveMediaTargetForVideo(videoInfo, sniffedStreams, pageUrl) {
     if (!sniffedStreams) sniffedStreams = [];
+
+    // 0. If on a yt-dlp supported video site (YouTube, Vimeo, Twitch, etc.),
+    // return pageUrl with mediaType 'ytdlp' so yt-dlp performs full stream probing
+    // and quality selection with audio/video merge
+    if (pageUrl && isYtdlpSupportedPage(pageUrl)) {
+      return {
+        url: pageUrl,
+        mediaType: 'ytdlp',
+        source: 'ytdlp_page',
+      };
+    }
 
     var directSrc = (videoInfo && (videoInfo.src || videoInfo.currentSrc) || '').trim();
 
@@ -409,6 +442,7 @@
     classifyMediaType: classifyMediaType,
     TabMediaRegistry: TabMediaRegistry,
     resolveMediaTargetForVideo: resolveMediaTargetForVideo,
+    isYtdlpSupportedPage: isYtdlpSupportedPage,
     handleTabUpdated: handleTabUpdated,
     sanitizeCapturedFilename: sanitizeCapturedFilename,
   };

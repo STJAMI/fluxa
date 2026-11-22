@@ -8,6 +8,7 @@ import {
   TabMediaRegistry,
   resolveMediaTargetForVideo,
   handleTabUpdated,
+  isYtdlpSupportedPage,
 } from '../../../extension/firefox/background/media-sniffer.js';
 // @ts-ignore
 import { handleVideoButtonClick } from '../../../extension/firefox/content/video-button.js';
@@ -330,5 +331,36 @@ describe('Media Sniffer & Stream Detection Unit Tests', () => {
     expect(sanitized).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
     expect(sanitized).not.toContain('..');
     expect(sanitized).not.toMatch(/[\\/:*?"<>|]/);
+  });
+
+  it('identifies yt-dlp supported video pages (YouTube, Vimeo, Twitch, etc.) and routes floating button directly to yt-dlp quality picker without requiring playback', () => {
+    // 1. isYtdlpSupportedPage checks
+    expect(typeof isYtdlpSupportedPage).toBe('function');
+    expect(isYtdlpSupportedPage('https://www.youtube.com/watch?v=aqz-KE-bpKQ')).toBe(true);
+    expect(isYtdlpSupportedPage('https://youtu.be/aqz-KE-bpKQ')).toBe(true);
+    expect(isYtdlpSupportedPage('https://vimeo.com/76979871')).toBe(true);
+    expect(isYtdlpSupportedPage('https://www.twitch.tv/videos/123456789')).toBe(true);
+    expect(isYtdlpSupportedPage('https://twitter.com/user/status/123456789')).toBe(true);
+    expect(isYtdlpSupportedPage('https://x.com/user/status/123456789')).toBe(true);
+    expect(isYtdlpSupportedPage('https://example.com/normal-page')).toBe(false);
+
+    // 2. On YouTube with blob src and NO streams sniffed yet, resolveMediaTargetForVideo resolves page URL with mediaType 'ytdlp'
+    const ytTarget = resolveMediaTargetForVideo(
+      { src: 'blob:https://www.youtube.com/uuid-999' },
+      [],
+      'https://www.youtube.com/watch?v=aqz-KE-bpKQ'
+    );
+    expect(ytTarget.url).toBe('https://www.youtube.com/watch?v=aqz-KE-bpKQ');
+    expect(ytTarget.mediaType).toBe('ytdlp');
+    expect(ytTarget.source).toBe('ytdlp_page');
+    expect(ytTarget.error).toBeUndefined();
+
+    // 3. Normal website without yt-dlp support and no sniffed streams still returns no_stream_detected
+    const normalTarget = resolveMediaTargetForVideo(
+      { src: 'blob:https://generic-news.com/blob-111' },
+      [],
+      'https://generic-news.com/article'
+    );
+    expect(normalTarget.error).toBe('no_stream_detected');
   });
 });
