@@ -87,15 +87,24 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           );
         }
 
+        if (target && target.error === 'no_stream_detected') {
+          sendResponse({
+            ok: false,
+            error: 'no_stream_detected',
+            message: 'No video stream detected yet. Play the video to allow stream sniffing.',
+          });
+          return;
+        }
+
         let targetUrl = target && target.url ? target.url : (message.url || message.videoSrc);
-        // Strict guard: NEVER send blob: URLs to fluxa-host
+        // Strict guard: NEVER send blob: URLs or HTML watch pages to fluxa-host
         if (!targetUrl || targetUrl.startsWith('blob:')) {
-          if (pageUrl && (pageUrl.startsWith('http://') || pageUrl.startsWith('https://'))) {
-            targetUrl = pageUrl;
-          } else {
-            sendResponse({ ok: false, error: 'blob_url_unsupported' });
-            return;
-          }
+          sendResponse({
+            ok: false,
+            error: 'no_stream_detected',
+            message: 'No direct media stream available yet. Play the video first.',
+          });
+          return;
         }
 
         const cookieHeader = await getCookiesForUrl(

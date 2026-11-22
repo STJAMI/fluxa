@@ -220,7 +220,14 @@
             btn.innerHTML = `<span>Fluxa offline</span>`;
             resetPill(2500);
           } else {
-            const label = detail === 'blob_url_unsupported' ? 'Stream unavailable' : (detail || 'Failed');
+            let label = 'Failed';
+            if (detail === 'no_stream_detected') {
+              label = 'Play video first';
+            } else if (detail === 'blob_url_unsupported') {
+              label = 'Stream unavailable';
+            } else if (typeof detail === 'string') {
+              label = detail;
+            }
             btn.innerHTML = `<span>${label}</span>`;
             resetPill(2500);
           }

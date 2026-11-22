@@ -66,14 +66,44 @@
   }
 
   /**
+   * Strips byte-range and sequence query parameters from adaptive stream chunk URLs
+   * so that downloading the URL fetches the full stream rather than a slice.
+   */
+  function stripRangeParams(url) {
+    if (!url || typeof url !== 'string') return '';
+    try {
+      var parsed = new URL(url);
+      var paramsToStrip = ['range', 'rn', 'rbuf', 'sq', 'chunk', 'seg', 'segment', 'part'];
+      var searchParams = new URLSearchParams(parsed.search);
+      var stripped = false;
+      for (var i = 0; i < paramsToStrip.length; i++) {
+        if (searchParams.has(paramsToStrip[i])) {
+          searchParams.delete(paramsToStrip[i]);
+          stripped = true;
+        }
+      }
+      if (stripped) {
+        var cleanQuery = searchParams.toString();
+        return parsed.origin + parsed.pathname + (cleanQuery ? '?' + cleanQuery : '');
+      }
+      return url;
+    } catch (e) {
+      return url;
+    }
+  }
+
+  /**
    * Checks whether a request URL or Content-Type header represents a downloadable media item or streaming manifest.
    */
   function isMediaRequest(url, contentType) {
     if (!url) return false;
 
     var pathname = '';
+    var searchParams = null;
     try {
-      pathname = new URL(url).pathname.toLowerCase();
+      var parsed = new URL(url);
+      pathname = parsed.pathname.toLowerCase();
+      searchParams = parsed.searchParams;
     } catch (e) {
       pathname = url.toLowerCase();
     }
@@ -92,7 +122,18 @@
       }
     }
 
-    // 2. Check URL extension
+    // 2. Check adaptive streaming query parameter (e.g. YouTube googlevideo.com with mime=video/mp4)
+    if (searchParams && searchParams.has('mime')) {
+      var mimeParam = searchParams.get('mime');
+      if (mimeParam) {
+        var cleanMime = decodeURIComponent(mimeParam).trim().toLowerCase();
+        if (cleanMime.startsWith('video/') || cleanMime.startsWith('audio/')) {
+          return true;
+        }
+      }
+    }
+
+    // 3. Check URL extension
     for (var i = 0; i < MEDIA_EXTENSIONS.length; i++) {
       var ext = MEDIA_EXTENSIONS[i];
       if (pathname.endsWith(ext) || pathname.indexOf(ext + '?') !== -1 || pathname.indexOf(ext + '&') !== -1) {
@@ -181,11 +222,32 @@
       this.tabs.set(tabId, list);
     }
 
+    var cleanUrl = stripRangeParams(item.url);
+    var itemTitle = item.title || item.filename;
+    if (!itemTitle || itemTitle === 'Detected Video') {
+      try {
+        var parsedUrl = new URL(item.url);
+        var mime = parsedUrl.searchParams.get('mime') || '';
+        var itag = parsedUrl.searchParams.get('itag') || '';
+        if (mime) {
+          var decodedMime = decodeURIComponent(mime);
+          var label = 'Video Stream';
+          if (decodedMime.includes('video/mp4')) label = 'Video (MP4)';
+          else if (decodedMime.includes('video/webm')) label = 'Video (WebM)';
+          else if (decodedMime.includes('audio/mp4') || decodedMime.includes('audio/m4a')) label = 'Audio (MP4)';
+          else if (decodedMime.includes('audio/webm')) label = 'Audio (WebM)';
+          else if (decodedMime.startsWith('audio/')) label = 'Audio Stream';
+          if (itag) label += ' [itag ' + itag + ']';
+          itemTitle = label;
+        }
+      } catch (e) {}
+    }
+
     var newItem = {
       id: 'media_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      url: item.url,
+      url: cleanUrl,
       dedupeKey: dedupeKey,
-      title: item.title || item.filename || 'Detected Video',
+      title: itemTitle || 'Detected Video',
       mediaType: mediaType,
       contentType: item.contentType,
       size: item.size || undefined,
@@ -198,11 +260,11 @@
 
   /**
    * Resolves the downloadable media target for a video element, preventing blob: URL leaks.
-   * If video source is a blob: or MSE player, queries sniffed tab streams or falls back to page URL.
+   * If video source is a blob: or MSE player, queries sniffed tab streams.
+   * NEVER returns a raw HTML page URL fallback when no media stream is sniffed.
    */
   function resolveMediaTargetForVideo(videoInfo, sniffedStreams, pageUrl) {
     if (!sniffedStreams) sniffedStreams = [];
-    if (!pageUrl) pageUrl = '';
 
     var directSrc = (videoInfo && (videoInfo.src || videoInfo.currentSrc) || '').trim();
 
@@ -249,20 +311,12 @@
       };
     }
 
-    // 3. Fallback to page URL if only blob was present and no streams sniffed
-    var cleanPageUrl = (pageUrl || '').trim();
-    if (cleanPageUrl && (cleanPageUrl.startsWith('http://') || cleanPageUrl.startsWith('https://'))) {
-      return {
-        url: cleanPageUrl,
-        mediaType: 'page_fallback',
-        source: 'page',
-      };
-    }
-
+    // 3. No stream sniffed yet -> NEVER download raw HTML watch pages!
     return {
       url: '',
-      mediaType: 'unknown',
+      mediaType: 'none',
       source: 'none',
+      error: 'no_stream_detected',
     };
   }
 
@@ -270,6 +324,7 @@
     MEDIA_EXTENSIONS: MEDIA_EXTENSIONS,
     CHUNK_PATTERNS: CHUNK_PATTERNS,
     normalizeMediaDedupeKey: normalizeMediaDedupeKey,
+    stripRangeParams: stripRangeParams,
     isMediaRequest: isMediaRequest,
     classifyMediaType: classifyMediaType,
     TabMediaRegistry: TabMediaRegistry,

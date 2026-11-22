@@ -168,14 +168,38 @@ describe('Media Sniffer & Stream Detection Unit Tests', () => {
     expect(blobWithSniffed.mediaType).toBe('hls');
     expect(blobWithSniffed.url.startsWith('blob:')).toBe(false);
 
-    // 3. Video element with blob: src and NO sniffed stream -> falls back to page URL
+    // 3. Video element with blob: src and NO sniffed stream -> NEVER returns HTML watch page
     const blobWithoutSniffed = resolveMediaTargetForVideo(
       { src: 'blob:https://example.com/uuid-5678' },
       [],
       'https://example.com/watch?v=123'
     );
-    expect(blobWithoutSniffed.url).toBe('https://example.com/watch?v=123');
-    expect(blobWithoutSniffed.url.startsWith('blob:')).toBe(false);
+    expect(blobWithoutSniffed.url).not.toBe('https://example.com/watch?v=123');
+    expect(blobWithoutSniffed.url).toBe('');
+    expect(blobWithoutSniffed.error).toBe('no_stream_detected');
+  });
+
+  it('detects YouTube videoplayback stream with octet-stream Content-Type and strips range for download', () => {
+    const ytUrlWithRange = 'https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&ei=456&ip=1.2.3.4&id=xyz999&itag=18&mime=video%2Fmp4&range=0-1048575&rn=1&rbuf=5000';
+    // 1. isMediaRequest identifies stream via mime query parameter even when contentType is application/octet-stream
+    expect(isMediaRequest(ytUrlWithRange, 'application/octet-stream')).toBe(true);
+
+    // 2. TabMediaRegistry adds stream and strips range/rn/rbuf so Fluxa downloads the full stream
+    const registry = new TabMediaRegistry();
+    const tabId = 202;
+    const added = registry.addMedia(tabId, {
+      url: ytUrlWithRange,
+      contentType: 'application/octet-stream',
+    });
+    expect(added).toBe(true);
+
+    const mediaList = registry.getTabMedia(tabId);
+    expect(mediaList.length).toBe(1);
+    expect(mediaList[0].url).not.toContain('range=');
+    expect(mediaList[0].url).not.toContain('rn=');
+    expect(mediaList[0].url).not.toContain('rbuf=');
+    expect(mediaList[0].url).toContain('id=xyz999');
+    expect(mediaList[0].url).toContain('itag=18');
   });
 
   it('clicking video button triggers immediate sending feedback and updates pill on success or failure', () => {
@@ -225,5 +249,23 @@ describe('Media Sniffer & Stream Detection Unit Tests', () => {
     });
 
     expect(states).toEqual(['sending', 'offline']);
+
+    // 3. No stream detected (e.g. YouTube blob video before video starts playing)
+    const errorDetails: string[] = [];
+    states.length = 0;
+    handleVideoButtonClick(mockVideo, {
+      sendMessage: (_msg: any, cb: (res: any) => void) => {
+        cb({ ok: false, error: 'no_stream_detected' });
+      },
+      setButtonState: (state: string, detail?: string) => {
+        states.push(state);
+        if (detail) errorDetails.push(detail);
+      },
+      documentTitle: 'YouTube Video',
+      pageHref: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    });
+
+    expect(states).toEqual(['sending', 'error']);
+    expect(errorDetails).toEqual(['no_stream_detected']);
   });
 });
