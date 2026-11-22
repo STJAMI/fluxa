@@ -318,7 +318,17 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                 </div>
               </div>
             ) : item.status === 'completed' ? (
-              STATUS_DONE
+              item.error?.includes('missing') || item.error?.includes('not found') ? (
+                <span
+                  data-testid="badge-file-missing"
+                  className="badge badge-error inline-flex items-center gap-1 font-semibold text-[11px] px-1.5 py-0.5 rounded bg-status-error/15 text-status-error border border-status-error/30"
+                  title={item.error}
+                >
+                  File missing
+                </span>
+              ) : (
+                STATUS_DONE
+              )
             ) : item.status === 'paused' ? (
               STATUS_PAUSED
             ) : item.status === 'failed' ? (

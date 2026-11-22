@@ -247,4 +247,43 @@ describe('DetailDrawer Post-Actions', () => {
     const preview = screen.getByTestId('drawer-rename-template-preview');
     expect(preview.textContent).toContain('ubuntu-24.04');
   });
+
+  it('completed download marked with missing file renders File missing badge in DownloadRow and DetailDrawer', () => {
+    const missingItem: DownloadItem = {
+      ...dummyItem,
+      status: 'completed',
+      dir: 'C:\\Downloads',
+      file_name: 'deleted_file.iso',
+      error: 'File not found on disk — it may have been moved or deleted',
+    };
+
+    render(
+      <DownloadRow
+        item={missingItem}
+        selected={false}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+    const missingBadge = screen.getByTestId('badge-file-missing');
+    expect(missingBadge).toBeInTheDocument();
+    expect(missingBadge.textContent).toContain('File missing');
+    expect(screen.queryByText('Done')).not.toBeInTheDocument();
+
+    // Drawer rendering
+    useFluxaStore.setState({
+      downloads: { [missingItem.id]: missingItem },
+      activeDrawerId: missingItem.id,
+    });
+    render(<DetailDrawer />);
+    const drawerBadge = screen.getByTestId('drawer-status-badge');
+    expect(drawerBadge.textContent).toBe('FILE MISSING');
+    expect(screen.getByTestId('detail-drawer-error')).toBeInTheDocument();
+  });
 });

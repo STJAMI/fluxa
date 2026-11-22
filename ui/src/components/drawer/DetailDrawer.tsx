@@ -243,7 +243,12 @@ export const DetailDrawer: React.FC = () => {
             {item.file_name}
           </span>
           <span className="text-[10px] text-content-muted font-mono truncate">
-            {formatBytes(item.size)} | {item.status.toUpperCase()}
+            {formatBytes(item.size)} |{' '}
+            {item.error?.includes('missing') || item.error?.includes('not found') ? (
+              <span data-testid="drawer-status-badge" className="text-status-error font-semibold">FILE MISSING</span>
+            ) : (
+              item.status.toUpperCase()
+            )}
           </span>
         </div>
 

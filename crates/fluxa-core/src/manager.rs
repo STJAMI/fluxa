@@ -2679,6 +2679,21 @@ impl CoreManager {
             }
             CoreCommand::OpenFolder { path } => {
                 let p = std::path::PathBuf::from(&path);
+                if let Ok(downloads) = self.db.list_downloads() {
+                    if let Some(mut item) = downloads.into_iter().find(|d| {
+                        d.status == DownloadStatus::Completed && matches_download_target_path(d, &p)
+                    }) {
+                        if !p.exists() {
+                            let err_msg = "File not found on disk — it may have been moved or deleted".to_string();
+                            crate::log_error!("OpenFolder: Completed download file missing on disk: {}", path);
+                            item.error = Some(err_msg.clone());
+                            let _ = self.db.upsert_download(&item, None);
+                            self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                            return Err(FluxaError::Io(err_msg));
+                        }
+                    }
+                }
+
                 match crate::post_actions::open_folder(&p).await {
                     Ok(()) => {
                         crate::log_info!("OpenFolder succeeded for path: {}", path);
@@ -2692,6 +2707,21 @@ impl CoreManager {
             }
             CoreCommand::OpenFile { path } => {
                 let p = std::path::PathBuf::from(&path);
+                if let Ok(downloads) = self.db.list_downloads() {
+                    if let Some(mut item) = downloads.into_iter().find(|d| {
+                        d.status == DownloadStatus::Completed && matches_download_target_path(d, &p)
+                    }) {
+                        if !p.exists() {
+                            let err_msg = "File not found on disk — it may have been moved or deleted".to_string();
+                            crate::log_error!("OpenFile: Completed download file missing on disk: {}", path);
+                            item.error = Some(err_msg.clone());
+                            let _ = self.db.upsert_download(&item, None);
+                            self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                            return Err(FluxaError::Io(err_msg));
+                        }
+                    }
+                }
+
                 match crate::post_actions::open_file(&p).await {
                     Ok(()) => {
                         crate::log_info!("OpenFile succeeded for path: {}", path);
@@ -2926,5 +2956,28 @@ impl CoreManager {
             .filter(|m| m.tab_id == tab_id)
             .cloned()
             .collect()
+    }
+}
+
+pub fn matches_download_target_path(item: &DownloadItem, target: &std::path::Path) -> bool {
+    let item_path = if item.dir.is_empty() {
+        std::path::PathBuf::from(&item.file_name)
+    } else {
+        std::path::Path::new(&item.dir).join(&item.file_name)
+    };
+    normalize_path_for_compare(&item_path) == normalize_path_for_compare(target)
+}
+
+fn normalize_path_for_compare(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let s = s.replace('/', "\\");
+    #[cfg(windows)]
+    {
+        s.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
     }
 }

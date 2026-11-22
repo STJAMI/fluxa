@@ -2570,6 +2570,126 @@ async fn test_open_folder_open_file_and_rename_by_template_post_action() {
     );
 }
 
+#[tokio::test]
+async fn test_completed_download_deleted_from_disk_returns_file_missing_and_marks_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    crate::post_actions::enable_test_launcher_recording();
+
+    // 1. Create a Completed download whose file is on disk
+    let file_name = "deleted_after_finish.bin";
+    let target_file = tmp.path().join(file_name);
+    std::fs::write(&target_file, b"test content").unwrap();
+
+    let item = DownloadItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        url: "https://example.com/file.bin".into(),
+        final_url: None,
+        mirrors: Vec::new(),
+        file_name: file_name.into(),
+        dir: tmp.path().to_str().unwrap().into(),
+        size: Some(12),
+        downloaded: 12,
+        status: DownloadStatus::Completed,
+        kind: fluxa_common::models::DownloadKind::Https,
+        mode: fluxa_common::models::StreamMode::Single,
+        category_id: "other".into(),
+        queue_id: Some("main".into()),
+        max_connections: 4,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: Some(1010),
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: Vec::new(),
+        post_action: Default::default(),
+        tags: Vec::new(),
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+
+    // Verify while file exists on disk: OpenFolder and OpenFile succeed
+    let res_folder = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: target_file.to_str().unwrap().into(),
+        })
+        .await;
+    assert!(res_folder.is_ok());
+
+    let res_file = mgr
+        .handle_command(CoreCommand::OpenFile {
+            path: target_file.to_str().unwrap().into(),
+        })
+        .await;
+    assert!(res_file.is_ok());
+
+    let recorded_before = crate::post_actions::get_recorded_launches().unwrap();
+    assert_eq!(recorded_before.len(), 2);
+
+    // 2. Delete the completed file from disk
+    std::fs::remove_file(&target_file).unwrap();
+    assert!(!target_file.exists());
+
+    // 3. OpenFolder on deleted Completed file MUST return clear file-missing error
+    let res_deleted_folder = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: target_file.to_str().unwrap().into(),
+        })
+        .await;
+    assert!(res_deleted_folder.is_err(), "OpenFolder on deleted completed file must error");
+    let err_str = res_deleted_folder.unwrap_err().to_string();
+    assert!(
+        err_str.contains("File not found on disk") || err_str.contains("moved or deleted"),
+        "Error message must clearly state file missing: {err_str}"
+    );
+
+    // Verify NO new OS launch was recorded (must NOT open parent dir!)
+    let recorded_after_folder = crate::post_actions::get_recorded_launches().unwrap();
+    assert_eq!(recorded_after_folder.len(), 2, "Must not launch explorer on parent dir!");
+
+    // Verify item in DB is marked with missing file error
+    let updated_item = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .expect("item exists in db");
+    assert!(
+        updated_item.error.as_deref().unwrap_or("").contains("File not found on disk"),
+        "Item must be marked with file missing error: {:?}",
+        updated_item.error
+    );
+
+    // 4. OpenFile on deleted Completed file MUST also return clear error
+    let res_deleted_file = mgr
+        .handle_command(CoreCommand::OpenFile {
+            path: target_file.to_str().unwrap().into(),
+        })
+        .await;
+    assert!(res_deleted_file.is_err());
+    let err_str_file = res_deleted_file.unwrap_err().to_string();
+    assert!(
+        err_str_file.contains("File not found on disk") || err_str_file.contains("moved or deleted"),
+        "OpenFile error must state file missing: {err_str_file}"
+    );
+
+    crate::post_actions::disable_test_launcher_recording();
+}
+
 
 
 
