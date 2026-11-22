@@ -6,7 +6,10 @@ import {
   isMediaRequest,
   classifyMediaType,
   TabMediaRegistry,
+  resolveMediaTargetForVideo,
 } from '../../../extension/firefox/background/media-sniffer.js';
+// @ts-ignore
+import { handleVideoButtonClick } from '../../../extension/firefox/content/video-button.js';
 
 describe('Media Sniffer & Stream Detection Unit Tests', () => {
   it('identifies streaming media and direct video by URL or Content-Type', () => {
@@ -89,5 +92,91 @@ describe('Media Sniffer & Stream Detection Unit Tests', () => {
     // 5. Clearing tab removes media
     registry.clearTab(tabId);
     expect(registry.getTabMedia(tabId).length).toBe(0);
+  });
+
+  it('resolves stream for blob video elements and never sends blob: URLs to host', () => {
+    // 1. Direct video source (e.g. <video src="https://example.com/movie.mp4">)
+    const directTarget = resolveMediaTargetForVideo(
+      { src: 'https://example.com/movie.mp4' },
+      [],
+      'https://example.com/page'
+    );
+    expect(directTarget.url).toBe('https://example.com/movie.mp4');
+    expect(directTarget.mediaType).toBe('direct');
+
+    // 2. Video element with blob: src and sniffed HLS stream
+    const sniffedStreams = [
+      {
+        url: 'https://cdn.example.com/stream.m3u8',
+        mediaType: 'hls',
+        contentType: 'application/vnd.apple.mpegurl',
+      },
+    ];
+    const blobWithSniffed = resolveMediaTargetForVideo(
+      { src: 'blob:https://example.com/uuid-1234' },
+      sniffedStreams,
+      'https://example.com/watch?v=123'
+    );
+    expect(blobWithSniffed.url).toBe('https://cdn.example.com/stream.m3u8');
+    expect(blobWithSniffed.mediaType).toBe('hls');
+    expect(blobWithSniffed.url.startsWith('blob:')).toBe(false);
+
+    // 3. Video element with blob: src and NO sniffed stream -> falls back to page URL
+    const blobWithoutSniffed = resolveMediaTargetForVideo(
+      { src: 'blob:https://example.com/uuid-5678' },
+      [],
+      'https://example.com/watch?v=123'
+    );
+    expect(blobWithoutSniffed.url).toBe('https://example.com/watch?v=123');
+    expect(blobWithoutSniffed.url.startsWith('blob:')).toBe(false);
+  });
+
+  it('clicking video button triggers immediate sending feedback and updates pill on success or failure', () => {
+    const states: string[] = [];
+    let sentMessage: any = null;
+
+    const mockVideo = {
+      currentSrc: 'blob:https://example.com/player-blob-99',
+    };
+
+    // 1. Success case
+    handleVideoButtonClick(mockVideo, {
+      sendMessage: (msg: any, cb: (res: any) => void) => {
+        sentMessage = msg;
+        // Background resolves media and forwards to host
+        const resolved = resolveMediaTargetForVideo(
+          { src: msg.videoSrc },
+          [{ url: 'https://cdn.example.com/master.m3u8', mediaType: 'hls' }],
+          msg.pageUrl
+        );
+        expect(resolved.url.startsWith('blob:')).toBe(false);
+        expect(resolved.url).toBe('https://cdn.example.com/master.m3u8');
+        cb({ ok: true, download_id: 'dl-test-uuid' });
+      },
+      setButtonState: (state: string) => {
+        states.push(state);
+      },
+      documentTitle: 'Test Video Stream',
+      pageHref: 'https://example.com/watch?v=99',
+    });
+
+    expect(states).toEqual(['sending', 'sent']);
+    expect(sentMessage.type).toBe('CAPTURE_VIDEO_ELEMENT');
+    expect(sentMessage.videoSrc).toBe('blob:https://example.com/player-blob-99');
+
+    // 2. Offline / host error case
+    states.length = 0;
+    handleVideoButtonClick(mockVideo, {
+      sendMessage: (_msg: any, cb: (res: any) => void) => {
+        cb({ ok: false, error: 'fluxa_not_running' });
+      },
+      setButtonState: (state: string) => {
+        states.push(state);
+      },
+      documentTitle: 'Test Video Stream',
+      pageHref: 'https://example.com/watch?v=99',
+    });
+
+    expect(states).toEqual(['sending', 'offline']);
   });
 });

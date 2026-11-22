@@ -71,20 +71,56 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   } else if (message.type === 'CAPTURE_VIDEO_ELEMENT') {
     (async () => {
-      const cookieHeader = await getCookiesForUrl(
-        message.url,
-        sender && sender.tab ? sender.tab.cookieStoreId : undefined
-      );
-      const res = await sendNativeHostMessage({
-        type: 'add_download',
-        url: message.url,
-        filename: message.title ? `${message.title}.mp4` : undefined,
-        referrer: message.pageUrl || (sender && sender.tab ? sender.tab.url : undefined),
-        cookies: cookieHeader || undefined,
-        user_agent: navigator.userAgent,
-        show_dialog: true,
-      });
-      sendResponse(res);
+      try {
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        const pageUrl = message.pageUrl || (sender && sender.tab ? sender.tab.url : '') || '';
+        const tabMedia = mediaRegistry && tabId ? mediaRegistry.getTabMedia(tabId) : [];
+
+        let target = null;
+        if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.resolveMediaTargetForVideo) {
+          target = FluxaMediaSniffer.resolveMediaTargetForVideo(
+            { src: message.url || message.videoSrc },
+            tabMedia,
+            pageUrl
+          );
+        }
+
+        let targetUrl = target && target.url ? target.url : (message.url || message.videoSrc);
+        // Strict guard: NEVER send blob: URLs to fluxa-host
+        if (!targetUrl || targetUrl.startsWith('blob:')) {
+          if (pageUrl && (pageUrl.startsWith('http://') || pageUrl.startsWith('https://'))) {
+            targetUrl = pageUrl;
+          } else {
+            sendResponse({ ok: false, error: 'blob_url_unsupported' });
+            return;
+          }
+        }
+
+        const cookieHeader = await getCookiesForUrl(
+          targetUrl,
+          sender && sender.tab ? sender.tab.cookieStoreId : undefined
+        );
+
+        let filename = message.title
+          ? `${message.title.trim().replace(/[\\/:*?"<>|]/g, '_')}.mp4`
+          : undefined;
+
+        const res = await sendNativeHostMessage({
+          type: 'add_download',
+          url: targetUrl,
+          filename,
+          referrer: pageUrl || undefined,
+          cookies: cookieHeader || undefined,
+          user_agent: navigator.userAgent,
+          show_dialog: true,
+          media_type: target && target.mediaType !== 'page_fallback' ? target.mediaType : undefined,
+        });
+
+        sendResponse(res);
+      } catch (err) {
+        console.error('[Fluxa] Error capturing video element:', err);
+        sendResponse({ ok: false, error: 'internal_error', message: String(err) });
+      }
     })();
     return true;
   }

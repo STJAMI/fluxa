@@ -3,7 +3,7 @@
  * Uses Shadow DOM to isolate styles from the host page.
  */
 (() => {
-  const api = typeof browser !== 'undefined' ? browser : chrome;
+  const api = typeof browser !== 'undefined' ? browser : (typeof chrome !== 'undefined' ? chrome : null);
 
   let attachedVideos = new WeakSet();
   let overlayContainer = null;
@@ -172,32 +172,62 @@
       }
     });
 
+    const originalBtnHtml = `
+      <svg class="fluxa-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
+      <span>Download</span>
+    `;
+
+    function resetPill(delayMs = 2000) {
+      setTimeout(() => {
+        btn.disabled = false;
+        btn.style.opacity = '';
+        btn.innerHTML = originalBtnHtml;
+      }, delayMs);
+    }
+
     // Dismiss button hides overlay
     dismissBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       host.style.display = 'none';
     });
 
-    // Download button click handler
+    // Download button click handler with immediate sending feedback and error handling
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const currentSrc = video.currentSrc || video.src;
-      if (!currentSrc) return;
-
-      api.runtime.sendMessage({
-        type: 'CAPTURE_VIDEO_ELEMENT',
-        url: currentSrc,
-        title: document.title || 'Video',
-        pageUrl: window.location.href,
+      handleVideoButtonClick(video, {
+        sendMessage: (msg, cb) => {
+          try {
+            api.runtime.sendMessage(msg, (res) => {
+              if (api.runtime.lastError) {
+                cb({ ok: false, error: 'host_unreachable' });
+              } else {
+                cb(res);
+              }
+            });
+          } catch {
+            cb({ ok: false, error: 'host_unreachable' });
+          }
+        },
+        setButtonState: (state, detail) => {
+          if (state === 'sending') {
+            btn.disabled = true;
+            btn.style.opacity = '0.75';
+            btn.innerHTML = `<span>Sending...</span>`;
+          } else if (state === 'sent') {
+            btn.innerHTML = `<span>Sent to Fluxa ✓</span>`;
+            resetPill(2000);
+          } else if (state === 'offline') {
+            btn.innerHTML = `<span>Fluxa offline</span>`;
+            resetPill(2500);
+          } else {
+            const label = detail === 'blob_url_unsupported' ? 'Stream unavailable' : (detail || 'Failed');
+            btn.innerHTML = `<span>${label}</span>`;
+            resetPill(2500);
+          }
+        },
+        documentTitle: document.title,
+        pageHref: window.location.href,
       });
-
-      btn.textContent = 'Sent to Fluxa!';
-      setTimeout(() => {
-        btn.innerHTML = `
-          <svg class="fluxa-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
-          <span>Download</span>
-        `;
-      }, 2000);
     });
 
     window.addEventListener('scroll', updatePosition, { passive: true });
@@ -243,3 +273,42 @@
     setTimeout(scanForVideos, 300);
   });
 })();
+
+/**
+ * Handles floating video button click, immediate sending state and response feedback.
+ */
+function handleVideoButtonClick(video, deps) {
+  const { sendMessage, setButtonState, documentTitle, pageHref } = deps;
+  const currentSrc = (video && (video.currentSrc || video.src) || '').trim();
+
+  setButtonState('sending');
+
+  sendMessage(
+    {
+      type: 'CAPTURE_VIDEO_ELEMENT',
+      videoSrc: currentSrc,
+      url: currentSrc,
+      title: documentTitle || 'Video',
+      pageUrl: pageHref || '',
+    },
+    (response) => {
+      if (!response || !response.ok) {
+        const err = response && response.error;
+        if (err === 'fluxa_not_running' || err === 'host_unreachable' || !response) {
+          setButtonState('offline');
+        } else {
+          setButtonState('error', err);
+        }
+      } else {
+        setButtonState('sent');
+      }
+    }
+  );
+}
+
+if (typeof window !== 'undefined') {
+  window.FluxaVideoButton = { handleVideoButtonClick };
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { handleVideoButtonClick };
+}

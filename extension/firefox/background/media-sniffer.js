@@ -142,11 +142,79 @@ export class TabMediaRegistry {
   }
 }
 
+/**
+ * Resolves the downloadable media target for a video element, preventing blob: URL leaks.
+ * If video source is a blob: or MSE player, queries sniffed tab streams or falls back to page URL.
+ */
+export function resolveMediaTargetForVideo(videoInfo, sniffedStreams = [], pageUrl = '') {
+  const directSrc = (videoInfo && (videoInfo.src || videoInfo.currentSrc) || '').trim();
+
+  // 1. Direct http(s) video stream on the element
+  if (directSrc && !directSrc.startsWith('blob:') && (directSrc.startsWith('http://') || directSrc.startsWith('https://'))) {
+    return {
+      url: directSrc,
+      mediaType: classifyMediaType(directSrc, videoInfo.contentType),
+      source: 'element',
+    };
+  }
+
+  // 2. Element uses blob: or has no direct src -> check sniffed streams for the tab
+  if (Array.isArray(sniffedStreams) && sniffedStreams.length > 0) {
+    // Prefer HLS or DASH manifests first
+    const manifest = sniffedStreams.find(s => s.mediaType === 'hls' || s.mediaType === 'dash');
+    if (manifest) {
+      return {
+        url: manifest.url,
+        mediaType: manifest.mediaType,
+        source: 'sniffed',
+        contentType: manifest.contentType,
+      };
+    }
+
+    // Next prefer direct video streams
+    const directMedia = sniffedStreams.find(s => s.mediaType === 'direct');
+    if (directMedia) {
+      return {
+        url: directMedia.url,
+        mediaType: 'direct',
+        source: 'sniffed',
+        contentType: directMedia.contentType,
+      };
+    }
+
+    // Fallback to first available stream
+    const firstStream = sniffedStreams[0];
+    return {
+      url: firstStream.url,
+      mediaType: firstStream.mediaType || 'direct',
+      source: 'sniffed',
+      contentType: firstStream.contentType,
+    };
+  }
+
+  // 3. Fallback to page URL if only blob was present and no streams sniffed
+  const cleanPageUrl = (pageUrl || '').trim();
+  if (cleanPageUrl && (cleanPageUrl.startsWith('http://') || cleanPageUrl.startsWith('https://'))) {
+    return {
+      url: cleanPageUrl,
+      mediaType: 'page_fallback',
+      source: 'page',
+    };
+  }
+
+  return {
+    url: '',
+    mediaType: 'unknown',
+    source: 'none',
+  };
+}
+
 // Global attachment for WebExtension non-module execution
 if (typeof window !== 'undefined') {
   window.FluxaMediaSniffer = {
     isMediaRequest,
     classifyMediaType,
+    resolveMediaTargetForVideo,
     TabMediaRegistry,
   };
 }
