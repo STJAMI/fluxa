@@ -3092,8 +3092,66 @@ async fn test_torrent_and_magnet_dispatch_and_pause_preservation() {
     assert_eq!(item_torrent.kind, fluxa_common::DownloadKind::Torrent, ".torrent URL must classify as DownloadKind::Torrent");
 }
 
+#[tokio::test]
+async fn test_ftp_dispatch_download_and_pause_preservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
 
+    let test_data = (0..16384).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    let ftp_server = fluxa_testserver::MockFtpServer::spawn(test_data.clone()).await;
 
+    let req = AddDownloadRequest {
+        url: ftp_server.url("/pub/sample.bin"),
+        mirrors: vec![],
+        file_name: Some("sample.bin".into()),
+        dir: Some(tmp.path().to_string_lossy().to_string()),
+        category_id: Some("cat-all".into()),
+        queue_id: Some("main".into()),
+        max_connections: Some(1),
+        speed_limit_bps: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        cookies: None,
+        auth: None,
+        proxy: None,
+        ignore_tls_errors: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        conflict_policy: ConflictPolicy::Overwrite,
+        start_mode: StartMode::StartNow,
+        post_action: Default::default(),
+        media_type: None,
+        media_format_id: None,
+        subtitle_langs: None,
+        audio_only_format: None,
+        selected_file_indices: None,
+        sequential_torrent: None,
+        tags: vec![],
+        notes: None,
+        page_url: None,
+        known_size: None,
+    };
 
+    let item = mgr.add_download(req).await.unwrap();
+    assert_eq!(item.kind, fluxa_common::DownloadKind::Ftp, "ftp:// URL must classify as DownloadKind::Ftp");
 
-
+    // Wait for completion
+    let start = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        let cur = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
+        if cur.status == DownloadStatus::Completed {
+            assert_eq!(cur.downloaded, 16384);
+            assert_eq!(cur.size, Some(16384));
+            let out_bytes = std::fs::read(tmp.path().join("sample.bin")).unwrap();
+            assert_eq!(out_bytes, test_data);
+            break;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            panic!("FTP download timed out! Status={:?}, downloaded={}", cur.status, cur.downloaded);
+        }
+    }
+}

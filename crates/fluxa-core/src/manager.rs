@@ -981,6 +981,8 @@ impl CoreManager {
                 DownloadKind::Torrent
             } else if req.media_type.as_deref() == Some("magnet") {
                 DownloadKind::Magnet
+            } else if req.media_type.as_deref() == Some("ftp") {
+                DownloadKind::Ftp
             } else if req.media_type.as_deref() == Some("ytdlp") || req.media_format_id.is_some() {
                 DownloadKind::YtDlp
             } else {
@@ -1196,7 +1198,7 @@ impl CoreManager {
                 max_attempts,
                 item.id,
                 item.file_name,
-                item.url,
+                fluxa_engine::redact_ftp_credentials(&item.url),
                 resolved_save_path.display()
             );
 
@@ -1500,6 +1502,73 @@ impl CoreManager {
                                 Err(e)
                             }
                         }
+                    }
+                }
+            } else if item.kind == DownloadKind::Ftp {
+                let out_path = PathBuf::from(&item.dir).join(&item.file_name);
+                let batcher = self.batcher.clone();
+                let id_for_prog = id.clone();
+                let mgr_ftp = Arc::clone(self);
+                let ctrl_ftp = ctrl.clone();
+                let ctrl_ftp_cb = ctrl.clone();
+                let resume_offset = item.downloaded;
+                let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
+                let item_upsert_cb = Arc::clone(&item_for_upsert);
+
+                let res = fluxa_engine::download_ftp_with_resume(
+                    &item.url,
+                    &out_path,
+                    resume_offset,
+                    &limiter,
+                    Some(&ctrl_ftp),
+                    move |bytes, total_size_opt| {
+                        if ctrl_ftp_cb.is_paused() || ctrl_ftp_cb.is_cancelled() {
+                            return;
+                        }
+                        {
+                            let mut u = item_upsert_cb.lock();
+                            u.downloaded = bytes;
+                            if let Some(tot) = total_size_opt {
+                                if u.size.is_none() || u.size == Some(0) {
+                                    u.size = Some(tot);
+                                }
+                            }
+                        }
+                        batcher.record_diff(ProgressDiff {
+                            id: id_for_prog.clone(),
+                            revision: mgr_ftp.next_revision(&id_for_prog),
+                            downloaded: bytes,
+                            size: total_size_opt,
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::Downloading,
+                            error: None,
+                            segments: vec![fluxa_common::SegmentView {
+                                idx: 0,
+                                start: 0,
+                                end: total_size_opt.unwrap_or(bytes),
+                                downloaded: bytes,
+                                active: true,
+                                speed_bps: 0,
+                            }],
+                            upload_speed_bps: None,
+                            peers: None,
+                        });
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(total_bytes) => {
+                        item.size = Some(total_bytes);
+                        item.downloaded = total_bytes;
+                        Ok((total_bytes, None))
+                    }
+                    Err(e) => {
+                        let u = item_for_upsert.lock();
+                        item.downloaded = u.downloaded;
+                        item.size = u.size.or(item.size);
+                        Err(e)
                     }
                 }
             } else {

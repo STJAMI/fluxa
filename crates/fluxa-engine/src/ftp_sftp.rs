@@ -9,21 +9,49 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use url::Url;
 
+use crate::downloader::JobControlHandle;
 use crate::limiter::HierarchicalLimiter;
 use crate::storage_io::{part_file_path, PositionalFileWriter};
 
-/// Downloads a file over FTP with `REST <offset>` resume support.
+/// Redacts sensitive passwords in FTP/FTPS URLs for logging and display.
+pub fn redact_ftp_credentials(url_str: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(url_str) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
+            return parsed.to_string();
+        }
+    }
+    url_str.to_string()
+}
+
+/// Downloads a file over FTP with `SIZE` query, `REST <offset>` resume support,
+/// and live cancellation/pause checking.
 pub async fn download_ftp_with_resume<F>(
     url_str: &str,
     final_path: &Path,
     resume_offset: u64,
     limiter: &HierarchicalLimiter,
+    ctrl: Option<&JobControlHandle>,
     mut on_progress: F,
 ) -> FluxaResult<u64>
 where
-    F: FnMut(u64) + Send,
+    F: FnMut(u64, Option<u64>) + Send,
 {
     let parsed = Url::parse(url_str).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
+
+    // Honest SFTP check: do NOT route sftp:// into plaintext FTP PASV commands
+    if parsed.scheme() == "sftp" {
+        return Err(FluxaError::Protocol(
+            "SFTP protocol not supported; please use FTP or HTTP".into(),
+        ));
+    }
+    if parsed.scheme() != "ftp" && parsed.scheme() != "ftps" {
+        return Err(FluxaError::InvalidUrl(format!(
+            "Unsupported scheme: {}",
+            parsed.scheme()
+        )));
+    }
+
     let host = parsed
         .host_str()
         .ok_or_else(|| FluxaError::InvalidUrl("Missing FTP host".into()))?;
@@ -51,6 +79,16 @@ where
     send_ftp_cmd(&mut write_half, &mut reader, &format!("USER {user}")).await?;
     let _ = send_ftp_cmd(&mut write_half, &mut reader, &format!("PASS {pass}")).await?;
     send_ftp_cmd(&mut write_half, &mut reader, "TYPE I").await?;
+
+    // Query remote file size via SIZE command
+    let size_reply = send_ftp_cmd(&mut write_half, &mut reader, &format!("SIZE {remote_path}")).await;
+    let remote_size = match size_reply {
+        Ok(ref reply) if reply.starts_with("213 ") => {
+            reply.strip_prefix("213 ").and_then(|s| s.trim().parse::<u64>().ok())
+        }
+        _ => None,
+    };
+
     let pasv_reply = send_ftp_cmd(&mut write_half, &mut reader, "PASV").await?;
     let data_addr = parse_pasv_addr(&pasv_reply, host)?;
 
@@ -59,7 +97,10 @@ where
         .map_err(|e| FluxaError::Network(format!("FTP PASV connect failed: {e}")))?;
 
     if resume_offset > 0 {
-        send_ftp_cmd(&mut write_half, &mut reader, &format!("REST {resume_offset}")).await?;
+        let rest_reply = send_ftp_cmd(&mut write_half, &mut reader, &format!("REST {resume_offset}")).await?;
+        if rest_reply.starts_with(['4', '5']) {
+            return Err(FluxaError::Protocol(format!("FTP REST failed: {}", rest_reply.trim())));
+        }
     }
     send_ftp_cmd(&mut write_half, &mut reader, &format!("RETR {remote_path}")).await?;
 
@@ -69,17 +110,42 @@ where
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
-        let n = data_stream.read(&mut buf).await?;
+        if let Some(c) = ctrl {
+            if c.is_paused() || c.is_cancelled() {
+                writer.sync_all()?;
+                return Err(FluxaError::Cancelled);
+            }
+        }
+
+        let n = tokio::select! {
+            read_res = data_stream.read(&mut buf) => {
+                read_res.map_err(|e| FluxaError::Network(format!("FTP data read error: {e}")))?
+            }
+            _ = async {
+                if let Some(c) = ctrl {
+                    while !c.is_paused() && !c.is_cancelled() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                } else {
+                    futures_util::future::pending::<()>().await;
+                }
+            } => {
+                writer.sync_all()?;
+                return Err(FluxaError::Cancelled);
+            }
+        };
+
         if n == 0 {
             break;
         }
         limiter.acquire(n).await;
         writer.write_all_at(offset, &buf[..n])?;
         offset += n as u64;
-        on_progress(offset);
+        on_progress(offset, remote_size);
     }
 
     writer.finalize_to(final_path)?;
+    let _ = read_ftp_reply(&mut reader).await;
     let _ = send_ftp_cmd(&mut write_half, &mut reader, "QUIT").await;
     Ok(offset)
 }
@@ -141,5 +207,98 @@ mod tests {
         let addr =
             parse_pasv_addr("227 Entering Passive Mode (127,0,0,1,195,149).", "localhost").unwrap();
         assert_eq!(addr, "127.0.0.1:50069");
+    }
+
+    #[tokio::test]
+    async fn test_sftp_returns_unsupported_error_and_credentials_are_redacted() {
+        // Redaction verification
+        let redacted = redact_ftp_credentials("ftp://admin:supersecret@127.0.0.1:2121/files/data.bin");
+        assert_eq!(redacted, "ftp://admin:***@127.0.0.1:2121/files/data.bin");
+
+        // Non-credential URL remains unchanged
+        let plain = redact_ftp_credentials("ftp://127.0.0.1:2121/pub/test.iso");
+        assert_eq!(plain, "ftp://127.0.0.1:2121/pub/test.iso");
+
+        // SFTP honesty check: MUST reject sftp:// with clear protocol error instead of routing to FTP
+        let limiter = HierarchicalLimiter::new(
+            crate::limiter::TokenBucketLimiter::new(None),
+            None,
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("test.bin");
+        let res = download_ftp_with_resume(
+            "sftp://example.com/secure.bin",
+            &target,
+            0,
+            &limiter,
+            None,
+            |_bytes, _size| {},
+        )
+        .await;
+
+        match res {
+            Err(FluxaError::Protocol(msg)) => {
+                assert!(
+                    msg.contains("SFTP protocol not supported"),
+                    "Expected SFTP error, got: {msg}"
+                );
+            }
+            other => panic!("Expected SFTP Protocol error, got: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mock_ftp_download_with_size_and_rest_resume() {
+        let test_data = (0..8192).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let ftp_server = fluxa_testserver::MockFtpServer::spawn(test_data.clone()).await;
+
+        let limiter = HierarchicalLimiter::new(
+            crate::limiter::TokenBucketLimiter::new(None),
+            None,
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("downloaded.bin");
+
+        let mut observed_size = None;
+        let downloaded = download_ftp_with_resume(
+            &ftp_server.url("/pub/sample.bin"),
+            &target,
+            0,
+            &limiter,
+            None,
+            |_bytes, size_opt| {
+                if size_opt.is_some() {
+                    observed_size = size_opt;
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(downloaded, 8192);
+        assert_eq!(observed_size, Some(8192));
+        let read_bytes = std::fs::read(&target).unwrap();
+        assert_eq!(read_bytes, test_data);
+
+        // Test resume with REST offset
+        let target_resume = temp_dir.path().join("resumed.bin");
+        let part_file = part_file_path(&target_resume);
+        // Pre-fill first 4096 bytes into part file
+        std::fs::write(&part_file, &test_data[..4096]).unwrap();
+
+        let resumed = download_ftp_with_resume(
+            &ftp_server.url("/pub/sample.bin"),
+            &target_resume,
+            4096,
+            &limiter,
+            None,
+            |_bytes, _size| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resumed, 8192);
+        let resumed_bytes = std::fs::read(&target_resume).unwrap();
+        assert_eq!(resumed_bytes, test_data);
     }
 }
