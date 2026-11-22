@@ -11,6 +11,8 @@ import {
   DEFAULT_EXTENSIONS,
   DEFAULT_MIN_SIZE_BYTES,
   isDomainExcluded,
+  isDownloadableMimeType,
+  handleDownloadCreated,
 } from '../../../extension/firefox/background/auto-capture.js';
 
 describe('Firefox Extension Auto-Capture Unit Tests', () => {
@@ -82,6 +84,23 @@ describe('Firefox Extension Auto-Capture Unit Tests', () => {
     expect(
       shouldCaptureDownload(zipDownload, { ...defaultOptions, enabled: false })
     ).toBe(false);
+
+    // 8. Firefox downloads.onCreated with unknown fileSize (-1), no file extension in URL, but binary MIME type -> MUST CAPTURE
+    const firefoxRangeDownload = {
+      url: 'http://127.0.0.1:8099/range/50000001',
+      filename: '',
+      fileSize: -1,
+      mime: 'application/octet-stream',
+    };
+    expect(shouldCaptureDownload(firefoxRangeDownload, defaultOptions)).toBe(true);
+
+    // 9. Firefox downloads.onCreated with url containing extension, but filename empty and fileSize -1 -> MUST CAPTURE
+    const firefoxZipUnknownSize = {
+      url: 'https://download.thinkbroadband.com/100MB.zip',
+      filename: '',
+      fileSize: -1,
+    };
+    expect(shouldCaptureDownload(firefoxZipUnknownSize, defaultOptions)).toBe(true);
   });
 
   it('checks domain exclusion matching including subdomains', () => {
@@ -101,6 +120,82 @@ describe('Firefox Extension Auto-Capture Unit Tests', () => {
     expect(serializeCookies(cookies)).toBe('session_id=abc123xyz; theme=dark');
     expect(serializeCookies([])).toBe('');
     expect(serializeCookies(null as any)).toBe('');
+  });
+
+  it('identifies downloadable MIME types accurately', () => {
+    expect(isDownloadableMimeType('application/octet-stream')).toBe(true);
+    expect(isDownloadableMimeType('application/zip')).toBe(true);
+    expect(isDownloadableMimeType('application/pdf')).toBe(true);
+    expect(isDownloadableMimeType('video/mp4')).toBe(true);
+    expect(isDownloadableMimeType('audio/mpeg')).toBe(true);
+    expect(isDownloadableMimeType('application/octet-stream; charset=utf-8')).toBe(true);
+
+    expect(isDownloadableMimeType('text/html')).toBe(false);
+    expect(isDownloadableMimeType('application/javascript')).toBe(false);
+    expect(isDownloadableMimeType('image/png')).toBe(false);
+  });
+
+  it('orchestrates handleDownloadCreated with host handoff, cancellation and fallback', async () => {
+    let cancelledId: number | null = null;
+    let erasedId: number | null = null;
+    let sentPayload: any = null;
+
+    const mockDeps = {
+      getSettings: async () => ({
+        autoCaptureEnabled: true,
+        minSizeBytes: 1024 * 1024,
+        capturedExtensions: DEFAULT_EXTENSIONS,
+        excludedDomains: [],
+      }),
+      getCookies: async () => 'session=123',
+      sendNativeMessage: async (payload: any) => {
+        sentPayload = payload;
+        return { ok: true, download_id: 'dl-test-uuid' };
+      },
+      cancelDownload: async (id: number) => {
+        cancelledId = id;
+      },
+      eraseDownload: async (opts: any) => {
+        erasedId = opts.id;
+      },
+      isAltHeld: () => false,
+    };
+
+    const downloadItem = {
+      id: 99,
+      url: 'http://127.0.0.1:8099/range/50000001',
+      filename: '50000001.part',
+      fileSize: -1,
+      mime: 'application/octet-stream',
+      referrer: 'http://127.0.0.1:8099/',
+      cookieStoreId: 'default',
+    };
+
+    // 1. Success handoff
+    const result = await handleDownloadCreated(downloadItem, mockDeps);
+    expect(result.captured).toBe(true);
+    expect(result.ok).toBe(true);
+    expect(sentPayload.url).toBe('http://127.0.0.1:8099/range/50000001');
+    expect(sentPayload.filename).toBe('50000001'); // Stripped .part
+    expect(sentPayload.cookies).toBe('session=123');
+    expect(cancelledId).toBe(99);
+    expect(erasedId).toBe(99);
+
+    // 2. Safe fallback when host is unreachable or returns error
+    cancelledId = null;
+    erasedId = null;
+    const failingDeps = {
+      ...mockDeps,
+      sendNativeMessage: async () => ({ ok: false, error: 'host_unreachable' }),
+    };
+
+    const fallbackResult = await handleDownloadCreated(downloadItem, failingDeps);
+    expect(fallbackResult.captured).toBe(true);
+    expect(fallbackResult.ok).toBe(false);
+    expect(fallbackResult.fallback).toBe(true);
+    // MUST NOT cancel or erase browser download on host failure!
+    expect(cancelledId).toBeNull();
+    expect(erasedId).toBeNull();
   });
 
   it('validates manifest.json integrity: no UTF-8 BOM, valid JSON, gecko.id, permissions', () => {

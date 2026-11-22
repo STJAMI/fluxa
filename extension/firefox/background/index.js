@@ -187,20 +187,30 @@ api.downloads.onCreated.addListener(async (downloadItem) => {
     return;
   }
 
+  console.debug('[Fluxa AutoCapture] Intercepting download:', downloadItem.id, downloadItem.url);
+
   // Fetch cookies for the download URL
   const cookieHeader = await getCookiesForUrl(downloadItem.url, downloadItem.cookieStoreId);
 
-  // Extract filename safely
+  // Extract filename safely, stripping path and any '.part' suffix if Firefox added it
   let fileName = downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : undefined;
+  if (fileName && fileName.toLowerCase().endsWith('.part')) {
+    fileName = fileName.slice(0, -5);
+  }
+
+  const fileSize = typeof downloadItem.fileSize === 'number' && downloadItem.fileSize > 0
+    ? downloadItem.fileSize
+    : (typeof downloadItem.totalBytes === 'number' && downloadItem.totalBytes > 0 ? downloadItem.totalBytes : undefined);
 
   const payload = {
     type: 'add_download',
     url: downloadItem.url,
-    filename: fileName,
+    filename: fileName || undefined,
     referrer: downloadItem.referrer || undefined,
     cookies: cookieHeader || undefined,
     user_agent: navigator.userAgent,
-    size: downloadItem.fileSize > 0 ? downloadItem.fileSize : undefined,
+    size: fileSize,
+    content_type: downloadItem.mime || downloadItem.mimeType || undefined,
     auto_start: true,
   };
 
@@ -209,6 +219,7 @@ api.downloads.onCreated.addListener(async (downloadItem) => {
 
   // SAFE FALLBACK: Only cancel browser download if host explicitly returns ok: true
   if (res && res.ok) {
+    console.debug('[Fluxa AutoCapture] Successfully handed off to Fluxa; cancelling browser download:', downloadItem.id);
     try {
       await api.downloads.cancel(downloadItem.id);
       await api.downloads.erase({ id: downloadItem.id });
@@ -216,7 +227,7 @@ api.downloads.onCreated.addListener(async (downloadItem) => {
       // Ignored if download already finished or cancelled
     }
   } else {
-    console.warn('[Fluxa] Native host was unreachable or rejected capture; falling back to native browser download.', res);
+    console.warn('[Fluxa AutoCapture] Native host was unreachable or rejected capture; falling back to native browser download.', res);
   }
 });
 
