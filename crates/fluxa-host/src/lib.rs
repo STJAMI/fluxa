@@ -117,9 +117,16 @@ pub async fn forward_to_core_over_pipe(
     msg: &ExtensionToHostMessage,
 ) -> FluxaResult<HostToExtensionMessage> {
     let pipe_path = std::env::var("FLUXA_IPC_PIPE").unwrap_or_else(|_| NAMED_PIPE_PATH.to_string());
+    forward_to_core_over_pipe_path(msg, &pipe_path).await
+}
 
+/// Forwards an `ExtensionToHostMessage` to a specific named pipe path.
+pub async fn forward_to_core_over_pipe_path(
+    msg: &ExtensionToHostMessage,
+    pipe_path: &str,
+) -> FluxaResult<HostToExtensionMessage> {
     if let ExtensionToHostMessage::Ping = msg {
-        if let Ok(mut client) = ClientOptions::new().open(&pipe_path) {
+        if let Ok(mut client) = ClientOptions::new().open(pipe_path) {
             let mut line = serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
             line.push('\n');
             if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
@@ -142,7 +149,7 @@ pub async fn forward_to_core_over_pipe(
     }
 
     if let ExtensionToHostMessage::Handshake { .. } = msg {
-        let running = ClientOptions::new().open(&pipe_path).is_ok();
+        let running = ClientOptions::new().open(pipe_path).is_ok();
         return Ok(HostToExtensionMessage::HandshakeAck {
             ok: true,
             app_name: APP_NAME.to_string(),
@@ -151,14 +158,14 @@ pub async fn forward_to_core_over_pipe(
         });
     }
 
-    let mut pipe = match ClientOptions::new().open(&pipe_path) {
+    let mut pipe = match ClientOptions::new().open(pipe_path) {
         Ok(client) => client,
         Err(_) => {
             try_spawn_core_background();
             let mut connected = None;
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                if let Ok(c) = ClientOptions::new().open(&pipe_path) {
+                if let Ok(c) = ClientOptions::new().open(pipe_path) {
                     connected = Some(c);
                     break;
                 }
@@ -185,6 +192,10 @@ pub async fn forward_to_core_over_pipe(
 fn try_spawn_core_background() {
     if let Ok(cur_exe) = std::env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
+            // Avoid spawning stale binary if running inside test target directory `deps`
+            if dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
+                return;
+            }
             let core_exe = dir.join("fluxa.exe");
             if core_exe.exists() {
                 let _ = std::process::Command::new(core_exe)

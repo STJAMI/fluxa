@@ -21,3 +21,6 @@ mod tests;
 
 #[cfg(test)]
 mod tests_queue_bugs;
+
+#[cfg(test)]
+mod tests_native_messaging;

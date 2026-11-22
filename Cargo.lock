@@ -1175,6 +1175,7 @@ dependencies = [
  "flate2",
  "fluxa-common",
  "fluxa-engine",
+ "fluxa-host",
  "fluxa-media",
  "fluxa-testserver",
  "fluxa-torrent",
