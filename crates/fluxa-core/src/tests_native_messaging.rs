@@ -297,3 +297,54 @@ async fn test_open_folder_with_download_id_marks_file_missing() {
         updated.error
     );
 }
+
+
+// ─── Test: Host validation returns specific error messages instead of generic mask ──────────────
+#[test]
+fn test_host_validation_returns_specific_error_messages() {
+    use fluxa_host::validate_extension_message;
+
+    // Bad filename with path traversal
+    let bad_filename_msg = ExtensionToHostMessage::CaptureDownload {
+        url: "https://example.com/file.mp4".into(),
+        file_name: Some("../../etc/passwd".into()),
+        referer: None,
+        user_agent: None,
+        cookies: None,
+        headers: Default::default(),
+        size: None,
+        content_type: None,
+        page_url: None,
+        open_dialog: false,
+        queue_id: None,
+        media_type: None,
+        auto_start: None,
+    };
+    let err = validate_extension_message(&bad_filename_msg).unwrap_err();
+    assert!(
+        err.to_string().contains("Invalid captured filename"),
+        "Error message must contain 'Invalid captured filename', got: {err}"
+    );
+
+    // Bad URL
+    let bad_url_msg = ExtensionToHostMessage::CaptureDownload {
+        url: "javascript:alert(1)".into(),
+        file_name: Some("test.mp4".into()),
+        referer: None,
+        user_agent: None,
+        cookies: None,
+        headers: Default::default(),
+        size: None,
+        content_type: None,
+        page_url: None,
+        open_dialog: false,
+        queue_id: None,
+        media_type: None,
+        auto_start: None,
+    };
+    let err_url = validate_extension_message(&bad_url_msg).unwrap_err();
+    assert!(
+        err_url.to_string().contains("Invalid URL"),
+        "Error message must contain 'Invalid URL', got: {err_url}"
+    );
+}

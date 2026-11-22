@@ -225,6 +225,8 @@
               label = 'Play video first';
             } else if (detail === 'blob_url_unsupported') {
               label = 'Stream unavailable';
+            } else if (detail === 'invalid_frame' || detail === 'security_violation' || detail === 'protocol_error') {
+              label = 'Capture failed';
             } else if (typeof detail === 'string') {
               label = detail;
             }

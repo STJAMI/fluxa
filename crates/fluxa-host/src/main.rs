@@ -26,11 +26,16 @@ async fn main() {
             }
             Ok(None) => break,
             Err(err) => {
+                let error_code = match &err {
+                    fluxa_common::FluxaError::SecurityViolation(_) => "security_violation",
+                    fluxa_common::FluxaError::Protocol(_) => "protocol_error",
+                    _ => "invalid_frame",
+                };
                 let _ = write_native_frame(
                     &mut stdout,
                     &HostToExtensionMessage::Error {
                         ok: false,
-                        error: "invalid_frame".into(),
+                        error: error_code.into(),
                         message: err.to_string(),
                     },
                 );

@@ -73,10 +73,16 @@ pub fn validate_extension_message(msg: &ExtensionToHostMessage) -> FluxaResult<(
         ExtensionToHostMessage::CaptureDownload { url, file_name, .. } => {
             validate_downloadable_url(url)?;
             if let Some(name) = file_name {
+                if name.len() > 255 {
+                    return Err(FluxaError::SecurityViolation(format!(
+                        "Invalid captured filename: length {} exceeds limit (255)",
+                        name.len()
+                    )));
+                }
                 if name.contains("..") || name.contains('/') || name.contains('\\') {
-                    return Err(FluxaError::SecurityViolation(
-                        "Path traversal in captured filename".into(),
-                    ));
+                    return Err(FluxaError::SecurityViolation(format!(
+                        "Invalid captured filename: path traversal characters not allowed in '{name}'"
+                    )));
                 }
             }
             Ok(())
@@ -102,11 +108,11 @@ pub fn validate_extension_message(msg: &ExtensionToHostMessage) -> FluxaResult<(
 
 fn validate_downloadable_url(url_str: &str) -> FluxaResult<()> {
     let parsed = Url::parse(url_str)
-        .map_err(|_| FluxaError::SecurityViolation(format!("Malformed URL: {url_str}")))?;
+        .map_err(|e| FluxaError::SecurityViolation(format!("Invalid URL '{url_str}': {e}")))?;
     match parsed.scheme() {
         "http" | "https" | "ftp" | "ftps" | "sftp" | "magnet" => Ok(()),
         other => Err(FluxaError::SecurityViolation(format!(
-            "Disallowed URL scheme from extension: {other}"
+            "Invalid URL scheme '{other}': disallowed scheme from extension"
         ))),
     }
 }

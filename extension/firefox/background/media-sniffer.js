@@ -378,6 +378,28 @@
     return false;
   }
 
+  /**
+   * Sanitizes captured video title for safe filesystem and IPC usage:
+   * Strips control characters, newlines, illegal Windows filename characters,
+   * collapses double dots (path traversal prevention), trims edges, and caps total filename <= 120 chars.
+   */
+  function sanitizeCapturedFilename(title, defaultExt) {
+    var ext = typeof defaultExt === 'string' ? defaultExt : '.mp4';
+    if (!title || typeof title !== 'string') return undefined;
+
+    var clean = title.replace(/[\x00-\x1f\x7f\r\n]+/g, ' ');
+    clean = clean.replace(/[\\/:*?"<>|]/g, '_');
+    clean = clean.replace(/\.{2,}/g, '_');
+    clean = clean.replace(/\s+/g, ' ').replace(/^[\s._]+|[\s._]+$/g, '');
+    if (!clean) return undefined;
+
+    var maxBaseLen = 120 - ext.length;
+    if (clean.length > maxBaseLen) {
+      clean = clean.slice(0, maxBaseLen).replace(/[\s._]+$/, '');
+    }
+    return clean + ext;
+  }
+
   var api = {
     MEDIA_EXTENSIONS: MEDIA_EXTENSIONS,
     CHUNK_PATTERNS: CHUNK_PATTERNS,
@@ -388,6 +410,7 @@
     TabMediaRegistry: TabMediaRegistry,
     resolveMediaTargetForVideo: resolveMediaTargetForVideo,
     handleTabUpdated: handleTabUpdated,
+    sanitizeCapturedFilename: sanitizeCapturedFilename,
   };
 
   root.FluxaMediaSniffer = api;

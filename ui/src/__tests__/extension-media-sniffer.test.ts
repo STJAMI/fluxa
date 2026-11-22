@@ -320,4 +320,15 @@ describe('Media Sniffer & Stream Detection Unit Tests', () => {
     expect(clearedOnNavigation).toBe(true);
     expect(registry.getTabMedia(tabId).length).toBe(0);
   });
+
+  it('sanitizes YouTube video title to <= 120 chars without control chars, newlines, or double dots', () => {
+    const rawTitle = 'Epic Video: Rick Astley..\r\nNever Gonna Give You Up! \x07\x1b Featuring: An Extremely Long Title That Exceeds The Maximum Allowed Windows Path Character Budget And Needs Proper Trimming...';
+    const sanitized = (FluxaMediaSniffer as any).sanitizeCapturedFilename(rawTitle, '.mp4');
+    expect(sanitized).toBeDefined();
+    expect(sanitized.length).toBeLessThanOrEqual(120);
+    expect(sanitized.endsWith('.mp4')).toBe(true);
+    expect(sanitized).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(sanitized).not.toContain('..');
+    expect(sanitized).not.toMatch(/[\\/:*?"<>|]/);
+  });
 });

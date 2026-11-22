@@ -113,9 +113,16 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sender && sender.tab ? sender.tab.cookieStoreId : undefined
         );
 
-        let filename = message.title
-          ? `${message.title.trim().replace(/[\\/:*?"<>|]/g, '_')}.mp4`
-          : undefined;
+        let filename;
+        if (message.title) {
+          if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.sanitizeCapturedFilename) {
+            filename = FluxaMediaSniffer.sanitizeCapturedFilename(message.title, '.mp4');
+          } else {
+            let clean = message.title.replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').replace(/[\\/:*?"<>|]/g, '_').replace(/\.{2,}/g, '_').trim();
+            clean = clean.slice(0, 116).replace(/[\s._]+$/, '');
+            filename = clean ? `${clean}.mp4` : undefined;
+          }
+        }
 
         const res = await sendNativeHostMessage({
           type: 'add_download',
