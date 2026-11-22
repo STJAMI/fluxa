@@ -2699,6 +2699,37 @@ async fn test_completed_download_deleted_from_disk_returns_file_missing_and_mark
     crate::post_actions::disable_test_launcher_recording();
 }
 
+#[tokio::test]
+async fn test_sidecar_status_and_probe_missing_ytdlp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(StorageDb::open_in_memory().unwrap());
+    let mgr = CoreManager::new(db, tmp.path().to_path_buf(), false);
+
+    // 1. GetSidecarStatus should return json representation of SidecarsStatus
+    let status_val = mgr.handle_command(CoreCommand::GetSidecarStatus).await.unwrap();
+    let status: fluxa_common::SidecarsStatus = serde_json::from_value(status_val).unwrap();
+    assert!(status.yt_dlp.version.is_some() || !status.yt_dlp.available);
+    assert!(status.ffmpeg.version.is_some() || !status.ffmpeg.available);
+
+    // 2. ProbeMediaUrl when yt-dlp is pointed to non-existent custom path
+    let mut settings = mgr.db.load_settings().unwrap();
+    settings.yt_dlp_path = Some(tmp.path().join("non_existent_ytdlp_12345.exe").to_string_lossy().to_string());
+    mgr.db.save_settings(&settings).unwrap();
+
+    let probe_err = mgr.handle_command(CoreCommand::ProbeMediaUrl {
+        url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into(),
+        cookies: None,
+        referrer: None,
+        user_agent: None,
+    }).await.unwrap_err();
+
+    assert!(
+        probe_err.to_string().contains("yt-dlp not found — install yt-dlp or set its path in Settings -> Media Tools"),
+        "Unexpected error string: {}",
+        probe_err
+    );
+}
+
 
 
 

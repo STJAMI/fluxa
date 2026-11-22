@@ -564,6 +564,8 @@ impl StorageDb {
             max_network_retries: 5,
             default_queue_id: "main".into(),
             default_post_queue_action: FinishScheduleAction::None,
+            yt_dlp_path: None,
+            ffmpeg_path: None,
         }
     }
 

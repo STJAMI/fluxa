@@ -201,6 +201,39 @@ export interface AppSettings {
   max_network_retries: number;
   default_queue_id?: string;
   default_post_queue_action?: FinishScheduleAction;
+  yt_dlp_path?: string | null;
+  ffmpeg_path?: string | null;
+}
+
+export interface SidecarStatus {
+  available: boolean;
+  path?: string | null;
+  version?: string | null;
+}
+
+export interface SidecarsStatus {
+  yt_dlp: SidecarStatus;
+  ffmpeg: SidecarStatus;
+}
+
+export interface MediaProbeFormat {
+  format_id: string;
+  label: string;
+  ext: string;
+  resolution?: string | null;
+  fps?: number | null;
+  filesize_approx?: number | null;
+  is_audio_only: boolean;
+  needs_ffmpeg_merge: boolean;
+}
+
+export interface MediaProbeResult {
+  title: string;
+  uploader?: string | null;
+  duration_secs?: number | null;
+  thumbnail_url?: string | null;
+  webpage_url: string;
+  formats: MediaProbeFormat[];
 }
 
 export interface NativeHostStatus {
@@ -421,6 +454,16 @@ export type CoreCommandMap = {
   log_client_error: { payload: { message: string; stack?: string }; result: { ok: boolean } };
   get_native_host_status: { payload?: never; result: NativeHostStatus };
   install_firefox_native_host: { payload?: never; result: NativeHostStatus };
+  get_sidecar_status: { payload?: never; result: SidecarsStatus };
+  probe_media_url: {
+    payload: {
+      url: string;
+      cookies?: string | null;
+      referrer?: string | null;
+      user_agent?: string | null;
+    };
+    result: MediaProbeResult;
+  };
 };
 
 // Wire representation of CoreCommand sent over Tauri IPC

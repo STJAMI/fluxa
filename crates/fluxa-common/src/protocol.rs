@@ -193,6 +193,13 @@ pub enum CoreCommand {
     },
     GetNativeHostStatus,
     InstallFirefoxNativeHost,
+    GetSidecarStatus,
+    ProbeMediaUrl {
+        url: String,
+        cookies: Option<String>,
+        referrer: Option<String>,
+        user_agent: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

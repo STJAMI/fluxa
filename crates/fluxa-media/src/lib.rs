@@ -9,7 +9,10 @@ use std::process::Stdio;
 
 use aes::Aes128;
 use cipher::{BlockDecrypt, KeyInit};
-use fluxa_common::{FluxaError, FluxaResult, MediaFormatOption, ProxyConfig};
+use fluxa_common::{
+    AppSettings, FluxaError, FluxaResult, MediaFormatOption, MediaProbeFormat, MediaProbeResult,
+    ProxyConfig, SidecarStatus, SidecarsStatus,
+};
 use fluxa_engine::{build_http_client, HierarchicalLimiter, HttpClientOptions};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -384,17 +387,19 @@ where
 /// Remuxes an input media stream into `output_path` using `ffmpeg -y -i <in> -c copy <out>`.
 pub async fn mux_with_ffmpeg(input_path: &Path, output_path: &Path) -> FluxaResult<()> {
     let ffmpeg_bin = resolve_sidecar_binary("ffmpeg");
-    let status = Command::new(ffmpeg_bin)
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            &input_path.to_string_lossy(),
-            "-c",
-            "copy",
-            &output_path.to_string_lossy(),
-        ])
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        &input_path.to_string_lossy(),
+        "-c",
+        "copy",
+        &output_path.to_string_lossy(),
+    ]);
+    configure_no_window(&mut cmd);
+    let status = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .status()
@@ -407,33 +412,216 @@ pub async fn mux_with_ffmpeg(input_path: &Path, output_path: &Path) -> FluxaResu
     Ok(())
 }
 
-/// Resolves a sidecar binary (`yt-dlp`, `ffmpeg`, `7z`) from the app's `binaries/` folder or system `PATH`.
-pub fn resolve_sidecar_binary(name: &str) -> PathBuf {
+/// Applies `CREATE_NO_WINDOW` (0x08000000) on Windows to suppress console popups.
+#[inline]
+pub fn configure_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+}
+
+/// Resolves a sidecar binary (`yt-dlp` or `ffmpeg`) in priority order:
+/// 1. User-configured custom path in settings
+/// 2. Alongside `fluxa.exe` (or `binaries/` subdirectory) or `<data_dir>/bin/`
+/// 3. System `PATH`
+pub fn resolve_sidecar(
+    name: &str,
+    user_configured_path: Option<&str>,
+    data_dir: &Path,
+) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) && !name.ends_with(".exe") {
         format!("{name}.exe")
     } else {
         name.to_string()
     };
 
-    if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(dir) = cur_exe.parent() {
-            let candidate = dir.join(&exe_name);
-            if candidate.exists() {
-                return candidate;
-            }
-            let sub = dir.join("binaries").join(&exe_name);
-            if sub.exists() {
-                return sub;
+    // Priority 1: User-configured path in Settings
+    if let Some(custom) = user_configured_path {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            } else {
+                return None;
             }
         }
     }
-    PathBuf::from(exe_name)
+
+    // Priority 2: Alongside fluxa.exe or <data_dir>/bin/
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            let candidate = dir.join(&exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let sub = dir.join("binaries").join(&exe_name);
+            if sub.is_file() {
+                return Some(sub);
+            }
+        }
+    }
+    let data_bin = data_dir.join("bin").join(&exe_name);
+    if data_bin.is_file() {
+        return Some(data_bin);
+    }
+    let data_root = data_dir.join(&exe_name);
+    if data_root.is_file() {
+        return Some(data_root);
+    }
+
+    // Priority 3: System PATH
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(&exe_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves a sidecar binary (`yt-dlp`, `ffmpeg`, `7z`) from the app's `binaries/` folder or system `PATH`.
+pub fn resolve_sidecar_binary(name: &str) -> PathBuf {
+    resolve_sidecar(name, None, &PathBuf::from("."))
+        .unwrap_or_else(|| {
+            let exe_name = if cfg!(windows) && !name.ends_with(".exe") {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            };
+            PathBuf::from(exe_name)
+        })
+}
+
+/// Queries version information for a sidecar binary.
+pub async fn get_sidecar_status(
+    name: &str,
+    user_configured_path: Option<&str>,
+    data_dir: &Path,
+) -> SidecarStatus {
+    let resolved = resolve_sidecar(name, user_configured_path, data_dir);
+    match resolved {
+        Some(bin_path) => {
+            let mut cmd = Command::new(&bin_path);
+            if name.starts_with("ffmpeg") {
+                cmd.arg("-version");
+            } else {
+                cmd.arg("--version");
+            }
+            configure_no_window(&mut cmd);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            let version = match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
+                Ok(Ok(output)) if output.status.success() => {
+                    let out_str = String::from_utf8_lossy(&output.stdout);
+                    let first_line = out_str.lines().next().unwrap_or("").trim().to_string();
+                    if first_line.is_empty() {
+                        None
+                    } else {
+                        Some(first_line)
+                    }
+                }
+                _ => None,
+            };
+
+            let available = version.is_some();
+            SidecarStatus {
+                available,
+                path: Some(bin_path.to_string_lossy().to_string()),
+                version,
+            }
+        }
+        None => SidecarStatus {
+            available: false,
+            path: None,
+            version: None,
+        },
+    }
+}
+
+/// Returns the status of both `yt-dlp` and `ffmpeg` sidecars.
+pub async fn get_sidecars_status(settings: &AppSettings, data_dir: &Path) -> SidecarsStatus {
+    let (yt_dlp, ffmpeg) = tokio::join!(
+        get_sidecar_status("yt-dlp", settings.yt_dlp_path.as_deref(), data_dir),
+        get_sidecar_status("ffmpeg", settings.ffmpeg_path.as_deref(), data_dir)
+    );
+    SidecarsStatus { yt_dlp, ffmpeg }
+}
+
+/// Creates a temporary Netscape-formatted cookie file that is automatically deleted when dropped.
+pub fn create_netscape_cookie_file(
+    cookie_str: &str,
+    target_url: &str,
+) -> FluxaResult<tempfile::NamedTempFile> {
+    let mut temp = tempfile::Builder::new()
+        .prefix("fluxa_cookies_")
+        .suffix(".txt")
+        .tempfile()
+        .map_err(|e| FluxaError::Io(format!("Failed to create temporary cookie file: {e}")))?;
+
+    let url_parsed = Url::parse(target_url).ok();
+    let host = url_parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .unwrap_or("localhost");
+    let is_secure = url_parsed
+        .as_ref()
+        .map(|u| u.scheme() == "https")
+        .unwrap_or(true);
+
+    let domain = if host.starts_with('.') || host == "localhost" {
+        host.to_string()
+    } else {
+        format!(".{host}")
+    };
+
+    let secure_flag = if is_secure { "TRUE" } else { "FALSE" };
+    let expiry = 2147483647i64; // Jan 19, 2038
+
+    let mut body = String::new();
+    body.push_str("# Netscape HTTP Cookie File\n");
+    body.push_str("# http://curl.haxx.se/rfc/cookie_spec.html\n");
+    body.push_str("# This file was generated by Fluxa. Do not edit.\n\n");
+
+    if cookie_str.starts_with("# Netscape") || cookie_str.contains('\t') {
+        body.push_str(cookie_str);
+    } else {
+        for cookie_part in cookie_str.split(';') {
+            let part = cookie_part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((name, val)) = part.split_once('=') {
+                let name = name.trim();
+                let val = val.trim();
+                if !name.is_empty() {
+                    body.push_str(&format!(
+                        "{domain}\tTRUE\t/\t{secure_flag}\t{expiry}\t{name}\t{val}\n"
+                    ));
+                }
+            }
+        }
+    }
+
+    temp.write_all(body.as_bytes())
+        .map_err(|e| FluxaError::Io(format!("Failed to write cookie file: {e}")))?;
+    temp.flush()
+        .map_err(|e| FluxaError::Io(format!("Failed to flush cookie file: {e}")))?;
+
+    Ok(temp)
 }
 
 #[derive(Debug, Deserialize)]
 struct YtDlpJsonDump {
-    #[allow(dead_code)]
     pub title: Option<String>,
+    pub uploader: Option<String>,
+    pub duration: Option<f64>,
+    pub thumbnail: Option<String>,
+    pub webpage_url: Option<String>,
     #[serde(default)]
     pub formats: Vec<YtDlpFormatEntry>,
 }
@@ -443,24 +631,198 @@ struct YtDlpFormatEntry {
     pub format_id: String,
     pub ext: Option<String>,
     pub resolution: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
     pub fps: Option<f64>,
     pub vcodec: Option<String>,
     pub acodec: Option<String>,
     pub filesize: Option<u64>,
     pub filesize_approx: Option<u64>,
     pub format_note: Option<String>,
+    pub abr: Option<f64>,
+    #[allow(dead_code)]
+    pub tbr: Option<f64>,
+}
+
+/// Parses the output of `yt-dlp --dump-single-json` into a clean, sorted `MediaProbeResult`.
+pub fn parse_ytdlp_probe_json(json_str: &str, webpage_url: &str) -> FluxaResult<MediaProbeResult> {
+    let dump: YtDlpJsonDump = serde_json::from_str(json_str)
+        .map_err(|e| FluxaError::Protocol(format!("Invalid yt-dlp JSON: {e}")))?;
+
+    let mut video_formats = Vec::new();
+    let mut audio_formats = Vec::new();
+
+    for f in dump.formats {
+        let is_audio = (f.vcodec.as_deref() == Some("none") || f.vcodec.is_none())
+            && f.acodec.as_deref() != Some("none")
+            || f.resolution.as_deref() == Some("audio only");
+        let is_video = !is_audio && f.vcodec.as_deref() != Some("none") && f.vcodec.is_some();
+
+        if is_audio {
+            let ext = f.ext.unwrap_or_else(|| "m4a".into());
+            let label = if let Some(abr) = f.abr {
+                format!("Audio ({} kbps, {})", abr.round() as u64, ext)
+            } else {
+                format!("Audio ({ext})")
+            };
+            audio_formats.push((
+                f.abr.map(|v| v as u64).unwrap_or(0),
+                f.filesize.or(f.filesize_approx).unwrap_or(0),
+                MediaProbeFormat {
+                    format_id: f.format_id,
+                    label,
+                    ext,
+                    resolution: Some("audio only".into()),
+                    fps: None,
+                    filesize_approx: f.filesize.or(f.filesize_approx),
+                    is_audio_only: true,
+                    needs_ffmpeg_merge: false,
+                },
+            ));
+        } else if is_video {
+            let height = f.height.or_else(|| {
+                f.resolution
+                    .as_ref()
+                    .and_then(|r| r.split('x').nth(1)?.parse::<u64>().ok())
+            });
+            let fps = f.fps.map(|v| v.round() as u32);
+            let ext = f.ext.unwrap_or_else(|| "mp4".into());
+            let needs_ffmpeg_merge = f.acodec.as_deref() == Some("none") || f.acodec.is_none();
+
+            let fps_str = if let Some(fps_val) = fps {
+                if fps_val > 30 {
+                    format!("{fps_val}")
+                } else {
+                    "".to_string()
+                }
+            } else {
+                "".to_string()
+            };
+
+            let label = if let Some(h) = height {
+                if h >= 2160 {
+                    format!("4K (2160p{fps_str}) ({ext})")
+                } else if h >= 1440 {
+                    format!("2K (1440p{fps_str}) ({ext})")
+                } else {
+                    format!("{h}p{fps_str} ({ext})")
+                }
+            } else if let Some(ref res) = f.resolution {
+                format!("{res} ({ext})")
+            } else {
+                format!("{} ({ext})", f.format_note.as_deref().unwrap_or(&f.format_id))
+            };
+
+            let resolution = f.resolution.or_else(|| match (f.width, f.height) {
+                (Some(w), Some(h)) => Some(format!("{w}x{h}")),
+                (None, Some(h)) => Some(format!("{h}p")),
+                _ => None,
+            });
+
+            video_formats.push((
+                height.unwrap_or(0),
+                fps.unwrap_or(0),
+                if ext == "mp4" { 1 } else { 0 },
+                f.filesize.or(f.filesize_approx).unwrap_or(0),
+                MediaProbeFormat {
+                    format_id: f.format_id,
+                    label,
+                    ext,
+                    resolution,
+                    fps,
+                    filesize_approx: f.filesize.or(f.filesize_approx),
+                    is_audio_only: false,
+                    needs_ffmpeg_merge,
+                },
+            ));
+        }
+    }
+
+    // Sort videos: highest height first, highest fps, mp4 preference, largest size
+    video_formats.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+
+    // Sort audios: highest bitrate first, largest size
+    audio_formats.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut formats: Vec<MediaProbeFormat> = video_formats.into_iter().map(|item| item.4).collect();
+    formats.extend(audio_formats.into_iter().map(|item| item.2));
+
+    Ok(MediaProbeResult {
+        title: dump.title.unwrap_or_else(|| "Media Stream".into()),
+        uploader: dump.uploader,
+        duration_secs: dump.duration.map(|d| d as u64),
+        thumbnail_url: dump.thumbnail,
+        webpage_url: dump.webpage_url.unwrap_or_else(|| webpage_url.to_string()),
+        formats,
+    })
+}
+
+/// Probes a media URL with `yt-dlp` using cookies (if any) and returns the structured `MediaProbeResult`.
+pub async fn probe_media_url(
+    url: &str,
+    cookies: Option<&str>,
+    referrer: Option<&str>,
+    user_agent: Option<&str>,
+    settings: &AppSettings,
+    data_dir: &Path,
+) -> FluxaResult<MediaProbeResult> {
+    let bin = resolve_sidecar("yt-dlp", settings.yt_dlp_path.as_deref(), data_dir)
+        .ok_or_else(|| FluxaError::NotFound("yt-dlp not found — install yt-dlp or set its path in Settings -> Media Tools".into()))?;
+
+    let _cookie_guard = if let Some(cookie_str) = cookies.filter(|s| !s.trim().is_empty()) {
+        Some(create_netscape_cookie_file(cookie_str, url)?)
+    } else {
+        None
+    };
+
+    let mut cmd = Command::new(bin);
+    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
+
+    if let Some(ref guard) = _cookie_guard {
+        cmd.arg("--cookies").arg(guard.path());
+    }
+    if let Some(ref ref_url) = referrer.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("--referer").arg(ref_url);
+    }
+    if let Some(ref ua) = user_agent.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("--user-agent").arg(ua);
+    }
+
+    cmd.arg(url);
+    configure_no_window(&mut cmd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| FluxaError::Io(format!("Failed to execute yt-dlp: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(FluxaError::Protocol(format!("yt-dlp probe failed: {stderr}")));
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    parse_ytdlp_probe_json(&stdout_str, url)
 }
 
 /// Queries `yt-dlp -J --no-playlist` to list available video/audio formats for a page URL.
 pub async fn probe_ytdlp_formats(page_url: &str) -> FluxaResult<(Option<String>, Vec<MediaFormatOption>)> {
     let bin = resolve_sidecar_binary("yt-dlp");
-    let output = Command::new(bin)
-        .args([
-            "--dump-single-json",
-            "--no-warnings",
-            "--no-playlist",
-            page_url,
-        ])
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--dump-single-json",
+        "--no-warnings",
+        "--no-playlist",
+        page_url,
+    ]);
+    configure_no_window(&mut cmd);
+    let output = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -532,6 +894,7 @@ where
     }
 
     cmd.arg(page_url);
+    configure_no_window(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
@@ -653,5 +1016,130 @@ mod tests {
         let formats = parse_dash_mpd_formats(mpd).unwrap();
         assert_eq!(formats.len(), 2);
         assert_eq!(formats[0].resolution.as_deref(), Some("1920x1080"));
+    }
+
+    #[test]
+    fn sidecar_locator_respects_priority_order() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let custom_bin = temp_dir.path().join("my-custom-ytdlp.exe");
+        std::fs::write(&custom_bin, b"mock binary").unwrap();
+
+        let data_dir = temp_dir.path().join("data");
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let data_bin = bin_dir.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+        std::fs::write(&data_bin, b"data binary").unwrap();
+
+        // Priority 1: User-configured path
+        let resolved = resolve_sidecar("yt-dlp", Some(&custom_bin.to_string_lossy()), &data_dir);
+        assert_eq!(resolved, Some(custom_bin.clone()));
+
+        // Priority 2: In data_dir/bin/
+        let resolved2 = resolve_sidecar("yt-dlp", None, &data_dir);
+        assert_eq!(resolved2, Some(data_bin));
+    }
+
+    #[test]
+    fn netscape_cookie_tempfile_created_and_cleaned_up() {
+        let cookie_str = "SID=abc123xyz; HSID=def456uvw";
+        let cookie_guard = create_netscape_cookie_file(cookie_str, "https://www.youtube.com/watch?v=123").unwrap();
+        let path = cookie_guard.path().to_path_buf();
+        assert!(path.exists());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains(".youtube.com"));
+        assert!(content.contains("SID\tabc123xyz"));
+        assert!(content.contains("HSID\tdef456uvw"));
+
+        // Dropping guard removes file
+        drop(cookie_guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn parse_ytdlp_probe_json_extracts_and_sorts_formats() {
+        let sample_json = r#"{
+            "title": "Big Buck Bunny 4K",
+            "uploader": "Blender Foundation",
+            "duration": 596,
+            "thumbnail": "https://example.com/thumb.jpg",
+            "webpage_url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            "formats": [
+                {
+                    "format_id": "140",
+                    "ext": "m4a",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "abr": 128.0,
+                    "filesize": 9500000,
+                    "resolution": "audio only"
+                },
+                {
+                    "format_id": "251",
+                    "ext": "webm",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "abr": 160.0,
+                    "filesize": 11000000,
+                    "resolution": "audio only"
+                },
+                {
+                    "format_id": "18",
+                    "ext": "mp4",
+                    "vcodec": "avc1.42001E",
+                    "acodec": "mp4a.40.2",
+                    "height": 360,
+                    "width": 640,
+                    "fps": 30.0,
+                    "filesize": 25000000,
+                    "resolution": "640x360"
+                },
+                {
+                    "format_id": "137",
+                    "ext": "mp4",
+                    "vcodec": "avc1.640028",
+                    "acodec": "none",
+                    "height": 1080,
+                    "width": 1920,
+                    "fps": 60.0,
+                    "filesize": 120000000,
+                    "resolution": "1920x1080"
+                },
+                {
+                    "format_id": "313",
+                    "ext": "webm",
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "height": 2160,
+                    "width": 3840,
+                    "fps": 60.0,
+                    "filesize": 450000000,
+                    "resolution": "3840x2160"
+                }
+            ]
+        }"#;
+
+        let result = parse_ytdlp_probe_json(sample_json, "https://www.youtube.com/watch?v=aqz-KE-bpKQ").unwrap();
+        assert_eq!(result.title, "Big Buck Bunny 4K");
+        assert_eq!(result.duration_secs, Some(596));
+        assert_eq!(result.thumbnail_url.as_deref(), Some("https://example.com/thumb.jpg"));
+
+        // Video formats should be sorted 2160p down to 360p, then audio-only formats
+        assert_eq!(result.formats[0].format_id, "313");
+        assert_eq!(result.formats[0].resolution.as_deref(), Some("3840x2160"));
+        assert!(result.formats[0].needs_ffmpeg_merge); // video-only DASH stream needs merge
+
+        assert_eq!(result.formats[1].format_id, "137");
+        assert_eq!(result.formats[1].fps, Some(60));
+        assert!(result.formats[1].needs_ffmpeg_merge);
+
+        // Pre-merged format 18 has both vcodec and acodec
+        let f18 = result.formats.iter().find(|f| f.format_id == "18").unwrap();
+        assert!(!f18.needs_ffmpeg_merge);
+        assert!(!f18.is_audio_only);
+
+        // Audio-only formats
+        let audio_formats: Vec<_> = result.formats.iter().filter(|f| f.is_audio_only).collect();
+        assert_eq!(audio_formats.len(), 2);
+        assert!(!audio_formats[0].needs_ffmpeg_merge);
     }
 }

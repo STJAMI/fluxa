@@ -380,6 +380,41 @@ pub struct MediaFormatOption {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarStatus {
+    pub available: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarsStatus {
+    pub yt_dlp: SidecarStatus,
+    pub ffmpeg: SidecarStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaProbeFormat {
+    pub format_id: String,
+    pub label: String,
+    pub ext: String,
+    pub resolution: Option<String>,
+    pub fps: Option<u32>,
+    pub filesize_approx: Option<u64>,
+    pub is_audio_only: bool,
+    pub needs_ffmpeg_merge: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaProbeResult {
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub thumbnail_url: Option<String>,
+    pub webpage_url: String,
+    pub formats: Vec<MediaProbeFormat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentFileEntry {
     pub index: usize,
     pub path: String,
@@ -519,6 +554,48 @@ pub struct AppSettings {
     pub default_queue_id: String,
     #[serde(default)]
     pub default_post_queue_action: FinishScheduleAction,
+    #[serde(default)]
+    pub yt_dlp_path: Option<String>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            default_download_dir: "C:\\Downloads".into(),
+            default_connections: 8,
+            max_global_connections: 64,
+            global_speed_limit_bps: None,
+            speed_limiter_enabled: false,
+            time_of_day_speed_rule: None,
+            theme: ThemeMode::Dark,
+            compact_density: false,
+            reduce_motion: false,
+            close_to_tray: true,
+            start_minimized: false,
+            clipboard_monitor: true,
+            show_mini_widget: false,
+            prevent_sleep_while_downloading: true,
+            write_mark_of_the_web: true,
+            antivirus_enabled: false,
+            antivirus_command: String::new(),
+            sound_on_complete: true,
+            toast_on_complete: true,
+            weekly_update_check: true,
+            conflict_policy: ConflictPolicy::Rename,
+            proxy: ProxyConfig::default(),
+            language: "en".into(),
+            onboarding_completed: false,
+            torrent_seeding_ratio_limit: Some(100),
+            torrent_seeding_minutes_limit: Some(60),
+            max_network_retries: 5,
+            default_queue_id: "main".into(),
+            default_post_queue_action: FinishScheduleAction::None,
+            yt_dlp_path: None,
+            ffmpeg_path: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

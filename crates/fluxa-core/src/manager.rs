@@ -2766,6 +2766,29 @@ impl CoreManager {
                 let status = crate::ipc::get_firefox_native_host_status(&host_exe, &manifest_path);
                 Ok(serde_json::to_value(status).unwrap())
             }
+            CoreCommand::GetSidecarStatus => {
+                let settings = self.db.load_settings().unwrap_or_default();
+                let status = fluxa_media::get_sidecars_status(&settings, &self.data_dir).await;
+                Ok(serde_json::to_value(status).unwrap())
+            }
+            CoreCommand::ProbeMediaUrl {
+                url,
+                cookies,
+                referrer,
+                user_agent,
+            } => {
+                let settings = self.db.load_settings().unwrap_or_default();
+                let result = fluxa_media::probe_media_url(
+                    &url,
+                    cookies.as_deref(),
+                    referrer.as_deref(),
+                    user_agent.as_deref(),
+                    &settings,
+                    &self.data_dir,
+                )
+                .await?;
+                Ok(serde_json::to_value(result).unwrap())
+            }
         }
     }
 
