@@ -260,7 +260,7 @@ mod tests {
         let total_pixels = (img.width() * img.height()) as usize;
         assert_eq!(img.rgba().len(), total_pixels * 4);
 
-        let opaque_count = img.rgba().chunks_exact(4).filter(|p| p[3] == 255).count();
+        let opaque_count = img.rgba().as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
         let opaque_ratio = opaque_count as f64 / total_pixels as f64;
         assert!(
             opaque_ratio >= 0.10,

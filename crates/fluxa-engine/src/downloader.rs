@@ -164,7 +164,7 @@ pub fn resolve_proxy_policy(proxy: Option<&ProxyConfig>) -> ResolvedProxyPolicy 
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HttpClientOptions<'a> {
     pub headers: Option<&'a BTreeMap<String, String>>,
     pub cookies: Option<&'a str>,
@@ -176,23 +176,6 @@ pub struct HttpClientOptions<'a> {
     pub timeout: Option<Duration>,
     pub redirect_limit: Option<usize>,
     pub ignore_tls_errors: bool,
-}
-
-impl Default for HttpClientOptions<'_> {
-    fn default() -> Self {
-        Self {
-            headers: None,
-            cookies: None,
-            referer: None,
-            user_agent: None,
-            http1_only: false,
-            max_idle_per_host: None,
-            connect_timeout: None,
-            timeout: None,
-            redirect_limit: None,
-            ignore_tls_errors: false,
-        }
-    }
 }
 
 /// Shared HTTP client builder used across downloader, prober, HLS/media, torrent web-seeds, and site grabber.
@@ -286,6 +269,9 @@ fn build_job_http_client(cfg: &EngineJobConfig) -> FluxaResult<reqwest::Client> 
     )
 }
 
+type PersistCb = Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>;
+type ProgressCb = Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>>;
+
 /// Runs a download job (segmented, single-stream, or chunked) to completion or pause.
 /// Persists segment state via `on_state_persist` on flush ticks and on pause/finish.
 pub async fn run_http_download_job<FProgress, FPersist>(
@@ -302,8 +288,7 @@ where
 {
     let part_path = cfg.part_path();
     let final_path = cfg.final_path();
-    let persist_cb: Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>> =
-        Arc::new(Mutex::new(Box::new(on_state_persist)));
+    let persist_cb: PersistCb = Arc::new(Mutex::new(Box::new(on_state_persist)));
 
     // Non-segmented or unknown-size fallback
     if cfg.mode != StreamMode::Segmented || cfg.total_size.unwrap_or(0) == 0 {
@@ -317,8 +302,7 @@ where
         .await;
     }
 
-    let progress_cb: Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>> =
-        Arc::new(Mutex::new(Box::new(on_progress)));
+    let progress_cb: ProgressCb = Arc::new(Mutex::new(Box::new(on_progress)));
 
     let total_size = cfg.total_size.unwrap();
     let writer = PositionalFileWriter::open_or_create(&part_path, Some(total_size))?;
@@ -514,8 +498,8 @@ async fn worker_loop(
     control: JobControlHandle,
     urls: Arc<Vec<String>>,
     bytes_counter: Arc<AtomicU64>,
-    persist_cb: Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
-    progress_cb: Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>>,
+    persist_cb: PersistCb,
+    progress_cb: ProgressCb,
 ) {
     let Ok(client) = build_job_http_client(&cfg) else {
         return;
@@ -647,8 +631,8 @@ async fn download_segment_attempt(
     limiter: &HierarchicalLimiter,
     control: &JobControlHandle,
     bytes_counter: &Arc<AtomicU64>,
-    persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
-    progress_cb: &Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>>,
+    persist_cb: &PersistCb,
+    progress_cb: &ProgressCb,
 ) -> FluxaResult<()> {
     let mut req = client
         .get(target_url)
@@ -889,8 +873,8 @@ async fn download_segment_attempt(
 
 fn sync_flushed_progress(
     state: &Arc<Mutex<SharedSegmentState>>,
-    persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
-    _progress_cb: &Arc<Mutex<Box<dyn FnMut(&'static str, u64, u64, Vec<SegmentView>) + Send>>>,
+    persist_cb: &PersistCb,
+    _progress_cb: &ProgressCb,
     seg_idx: u32,
     flushed_offset: u64,
     seg_speed: Option<u64>,
@@ -918,7 +902,7 @@ async fn run_single_stream_job<FProgress>(
     limiter: HierarchicalLimiter,
     control: JobControlHandle,
     on_progress: &mut FProgress,
-    persist_cb: &Arc<Mutex<Box<dyn FnMut(&[SegmentRecord]) + Send>>>,
+    persist_cb: &PersistCb,
 ) -> FluxaResult<JobOutcome>
 where
     FProgress: FnMut(&'static str, u64, u64, Vec<SegmentView>),

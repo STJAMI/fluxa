@@ -78,8 +78,10 @@ impl TorrentSessionManager {
         output_folder: &Path,
     ) -> FluxaResult<ManagedTorrentHandle> {
         let session = self.get_or_init_session(Some(output_folder)).await?;
-        let mut opts = AddTorrentOptions::default();
-        opts.output_folder = Some(output_folder.to_string_lossy().to_string());
+        let opts = AddTorrentOptions {
+            output_folder: Some(output_folder.to_string_lossy().to_string()),
+            ..Default::default()
+        };
 
         let res = session
             .add_torrent(AddTorrent::Url(magnet_uri.into()), Some(opts))
@@ -99,8 +101,10 @@ impl TorrentSessionManager {
         let bytes = std::fs::read(torrent_path)
             .map_err(|e| FluxaError::Io(format!("Failed to read .torrent file: {e}")))?;
 
-        let mut opts = AddTorrentOptions::default();
-        opts.output_folder = Some(output_folder.to_string_lossy().to_string());
+        let opts = AddTorrentOptions {
+            output_folder: Some(output_folder.to_string_lossy().to_string()),
+            ..Default::default()
+        };
 
         let res = session
             .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
@@ -381,10 +385,7 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> FluxaResult<TorrentMeta> {
             "Torrent pieces byte string is not a multiple of 20".into(),
         ));
     }
-    let piece_hashes: Vec<[u8; 20]> = pieces_raw
-        .chunks_exact(20)
-        .map(|c| c.try_into().unwrap())
-        .collect();
+    let piece_hashes: Vec<[u8; 20]> = pieces_raw.as_chunks::<20>().0.to_vec();
 
     let mut files = Vec::new();
     if let Some(BencodeValue::List(file_list)) = info.get(b"files".as_slice()) {

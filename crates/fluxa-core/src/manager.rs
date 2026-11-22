@@ -42,6 +42,8 @@ pub struct ActiveWorker {
     pub relaunch_on_exit: bool,
 }
 
+type ScheduleTriggerMap = HashMap<String, (u8, u8, u8)>;
+
 pub struct CoreManager {
     pub db: Arc<StorageDb>,
     pub data_dir: PathBuf,
@@ -62,7 +64,7 @@ pub struct CoreManager {
     pub chunk_stall_timeout_override: Arc<parking_lot::RwLock<Option<Duration>>>,
     cancelled_ids: Arc<Mutex<HashSet<DownloadId>>>,
     stopped_queues: Arc<Mutex<HashSet<String>>>,
-    last_triggered_schedule: Arc<Mutex<HashMap<String, (u8, u8, u8)>>>,
+    last_triggered_schedule: Arc<Mutex<ScheduleTriggerMap>>,
     active_schedule_windows: Arc<Mutex<HashSet<String>>>,
     in_flight_tasks: Arc<Mutex<HashSet<DownloadId>>>,
     pub duplicate_worker_spawns: Arc<std::sync::atomic::AtomicU64>,
@@ -302,7 +304,7 @@ impl CoreManager {
             let has_stop = sched
                 .stop_time
                 .as_ref()
-                .map_or(false, |s| !s.trim().is_empty());
+                .is_some_and(|s| !s.trim().is_empty());
 
             if has_stop {
                 let is_active = crate::scheduler::is_schedule_active(sched, clk.as_ref());
@@ -369,7 +371,7 @@ impl CoreManager {
                     .iter()
                     .filter(|d| {
                         d.queue_id.as_deref() == Some(queue_id)
-                            && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                            && (controls.get(&d.id).is_some_and(|w| !w.stopping)
                                 || (d.status == DownloadStatus::Downloading
                                     && !controls.contains_key(&d.id)))
                     })
@@ -388,7 +390,7 @@ impl CoreManager {
                 if let Some(ref sched_id) = q.schedule_id {
                     if let Ok(schedules) = self.db.list_schedules() {
                         if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
-                            if sched.enabled && sched.stop_time.as_ref().map_or(false, |s| !s.trim().is_empty()) {
+                            if sched.enabled && sched.stop_time.as_ref().is_some_and(|s| !s.trim().is_empty()) {
                                 let clk = self.get_clock();
                                 if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
                                     for d in eligible.iter_mut() {
@@ -1050,7 +1052,7 @@ impl CoreManager {
                             .filter(|d| {
                                 d.id != item.id
                                     && d.queue_id.as_deref() == Some(qid.as_str())
-                                    && (active_ctrls.get(&d.id).map_or(false, |w| !w.stopping)
+                                    && (active_ctrls.get(&d.id).is_some_and(|w| !w.stopping)
                                         || (d.status == DownloadStatus::Downloading
                                             && !active_ctrls.contains_key(&d.id)))
                             })
@@ -2174,7 +2176,7 @@ impl CoreManager {
         if let Some(ref sched_id) = q.schedule_id {
             if let Ok(schedules) = self.db.list_schedules() {
                 if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
-                    if sched.enabled && sched.stop_time.as_ref().map_or(false, |s| !s.trim().is_empty()) {
+                    if sched.enabled && sched.stop_time.as_ref().is_some_and(|s| !s.trim().is_empty()) {
                         let clk = self.get_clock();
                         if !crate::scheduler::is_schedule_active(&sched, clk.as_ref()) {
                             return;
@@ -2194,7 +2196,7 @@ impl CoreManager {
                 .iter()
                 .filter(|d| {
                     d.queue_id.as_deref() == Some(queue_id)
-                        && (controls.get(&d.id).map_or(false, |w| !w.stopping || w.relaunch_on_exit)
+                        && (controls.get(&d.id).is_some_and(|w| !w.stopping || w.relaunch_on_exit)
                             || (d.status == DownloadStatus::Downloading
                                 && !controls.contains_key(&d.id)))
                 })
@@ -2291,7 +2293,7 @@ impl CoreManager {
             let handle_guard = self.countdown_handle.lock();
             let already_active = handle_guard
                 .as_ref()
-                .map_or(false, |h| !h.is_cancelled());
+                .is_some_and(|h| !h.is_cancelled());
             if !already_active {
                 drop(handle_guard);
                 self.start_finish_action_countdown(sched.action_on_finish, 60);
@@ -2465,7 +2467,7 @@ impl CoreManager {
                         .filter(|d| {
                             &d.id != id
                                 && d.queue_id.as_deref() == Some(qid.as_str())
-                                && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                                && (controls.get(&d.id).is_some_and(|w| !w.stopping)
                                     || (d.status == DownloadStatus::Downloading
                                         && !controls.contains_key(&d.id)))
                         })
@@ -2647,7 +2649,7 @@ impl CoreManager {
                             .iter()
                             .filter(|d| {
                                 d.queue_id.as_deref() == Some(&q.id)
-                                    && (controls.get(&d.id).map_or(false, |w| !w.stopping)
+                                    && (controls.get(&d.id).is_some_and(|w| !w.stopping)
                                         || (d.status == DownloadStatus::Downloading
                                             && !controls.contains_key(&d.id)))
                             })
@@ -2979,7 +2981,7 @@ impl CoreManager {
                                 .filter(|d| {
                                     d.id != id
                                         && d.queue_id.as_deref() == Some(queue_id.as_str())
-                                        && (active_ctrls.get(&d.id).map_or(false, |w| !w.stopping)
+                                        && (active_ctrls.get(&d.id).is_some_and(|w| !w.stopping)
                                             || (d.status == DownloadStatus::Downloading
                                                 && !active_ctrls.contains_key(&d.id)))
                                 })
@@ -3091,7 +3093,7 @@ impl CoreManager {
                     .list_downloads()?
                     .into_iter()
                     .find(|x| x.id == id)
-                    .ok_or_else(|| FluxaError::NotFound(id))?;
+                    .ok_or(FluxaError::NotFound(id))?;
                 let path = PathBuf::from(&d.dir).join(&d.file_name);
                 let hex_digest = compute_file_checksum(&path, algo)?;
                 Ok(serde_json::json!({ "algo": algo, "checksum": hex_digest }))

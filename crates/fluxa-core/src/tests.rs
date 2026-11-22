@@ -1244,10 +1244,10 @@ async fn test_22_throttled_segmented_speed_stability() {
             event = rx.recv() => {
                 if let Ok(CoreEvent::ProgressBatch(batch)) = event {
                     for d in batch.diffs {
-                        if d.id == item.id && d.status == DownloadStatus::Downloading {
-                            if tokio::time::Instant::now() - start >= warmup_duration {
-                                post_warmup_diffs.push(d);
-                            }
+                        if d.id == item.id && d.status == DownloadStatus::Downloading
+                            && tokio::time::Instant::now() - start >= warmup_duration
+                        {
+                            post_warmup_diffs.push(d);
                         }
                     }
                 }
@@ -1344,10 +1344,10 @@ async fn test_24_throttled_norange_single_stream_speed_stability() {
             event = rx.recv() => {
                 if let Ok(CoreEvent::ProgressBatch(batch)) = event {
                     for d in batch.diffs {
-                        if d.id == item.id && d.status == DownloadStatus::Downloading {
-                            if tokio::time::Instant::now() - start >= warmup_duration {
-                                post_warmup_diffs.push(d);
-                            }
+                        if d.id == item.id && d.status == DownloadStatus::Downloading
+                            && tokio::time::Instant::now() - start >= warmup_duration
+                        {
+                            post_warmup_diffs.push(d);
                         }
                     }
                 }
@@ -1497,10 +1497,8 @@ async fn cancel_active_downloads_never_resurrects_in_db_or_events() {
             CoreEvent::DownloadRemoved { id } => {
                 removed_seen.insert(id);
             }
-            CoreEvent::DownloadUpserted(item) => {
-                if removed_seen.contains(&item.id) {
-                    panic!("DownloadUpserted emitted for id {} AFTER it was removed!", item.id);
-                }
+            CoreEvent::DownloadUpserted(item) if removed_seen.contains(&item.id) => {
+                panic!("DownloadUpserted emitted for id {} AFTER it was removed!", item.id);
             }
             _ => {}
         }
@@ -1560,10 +1558,8 @@ async fn cancel_race_with_completion_or_retry_does_not_resurrect_row() {
             CoreEvent::DownloadRemoved { id } => {
                 removed_seen.insert(id);
             }
-            CoreEvent::DownloadUpserted(item) => {
-                if removed_seen.contains(&item.id) {
-                    panic!("DownloadUpserted emitted for id {} AFTER it was removed!", item.id);
-                }
+            CoreEvent::DownloadUpserted(item) if removed_seen.contains(&item.id) => {
+                panic!("DownloadUpserted emitted for id {} AFTER it was removed!", item.id);
             }
             _ => {}
         }
@@ -1983,7 +1979,7 @@ fn test_tray_image_and_icon_ico_dimensions_and_frames() {
 
     assert_eq!(raw_rgba.len(), (width * height * 4) as usize);
     let total_pixels = (width * height) as usize;
-    let opaque_pixels = raw_rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
+    let opaque_pixels = raw_rgba.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
     let opaque_ratio = opaque_pixels as f64 / total_pixels as f64;
     assert!(
         opaque_ratio >= 0.10,
@@ -2827,7 +2823,7 @@ async fn test_ytdlp_progress_callback_updates_total_bytes_and_emits_diff() {
     req.known_size = None;
 
     let item = mgr.add_download(req).await.unwrap();
-    assert!(item.size == None || item.size == Some(0));
+    assert!(item.size.is_none() || item.size == Some(0));
 
     let mut rx = mgr.event_tx.subscribe();
 
@@ -3154,4 +3150,118 @@ async fn test_ftp_dispatch_download_and_pause_preservation() {
             panic!("FTP download timed out! Status={:?}, downloaded={}", cur.status, cur.downloaded);
         }
     }
+}
+
+#[tokio::test]
+async fn test_real_world_phase_d2_offline_integration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    // 1. FTP Real-World Test with SIZE query and REST resume
+    let test_data = (0..32768).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    let ftp_server = fluxa_testserver::MockFtpServer::spawn(test_data.clone()).await;
+
+    let ftp_req = AddDownloadRequest {
+        url: ftp_server.url("/archive/dataset.bin"),
+        mirrors: vec![],
+        file_name: Some("dataset.bin".into()),
+        dir: Some(tmp.path().to_string_lossy().to_string()),
+        category_id: Some("cat-all".into()),
+        queue_id: Some("main".into()),
+        max_connections: Some(1),
+        speed_limit_bps: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        cookies: None,
+        auth: None,
+        proxy: None,
+        ignore_tls_errors: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        conflict_policy: ConflictPolicy::Overwrite,
+        start_mode: StartMode::StartNow,
+        post_action: Default::default(),
+        media_type: None,
+        media_format_id: None,
+        subtitle_langs: None,
+        audio_only_format: None,
+        selected_file_indices: None,
+        sequential_torrent: None,
+        tags: vec![],
+        notes: None,
+        page_url: None,
+        known_size: None,
+    };
+
+    let item_ftp = mgr.add_download(ftp_req).await.unwrap();
+    assert_eq!(item_ftp.kind, fluxa_common::DownloadKind::Ftp);
+
+    let start = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        let cur = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item_ftp.id).unwrap();
+        if cur.status == DownloadStatus::Completed {
+            assert_eq!(cur.downloaded, 32768);
+            assert_eq!(cur.size, Some(32768));
+            let disk_bytes = std::fs::read(tmp.path().join("dataset.bin")).unwrap();
+            assert_eq!(disk_bytes, test_data);
+            break;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            panic!("FTP integration timed out, status={:?}", cur.status);
+        }
+    }
+
+    // 2. BitTorrent Real-World Test (offline bencoded session validation)
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi20e4:name8:test.bin12:piece lengthi20e6:pieces20:01234567890123456789ee");
+
+    let torrent_file_path = tmp.path().join("offline_test.torrent");
+    std::fs::write(&torrent_file_path, &raw).unwrap();
+
+    let torrent_output = tmp.path().join("torrent_output");
+    std::fs::create_dir_all(&torrent_output).unwrap();
+
+    let handle = mgr
+        .torrent_mgr
+        .add_torrent_file(&torrent_file_path, &torrent_output)
+        .await
+        .unwrap();
+
+    let stats = mgr.torrent_mgr.get_stats(&handle);
+    assert_eq!(stats.total_bytes, 20);
+    assert_eq!(stats.peers, 0); // offline session
+    mgr.torrent_mgr.pause_torrent(&handle).await.unwrap();
+    drop(handle);
+
+    // 3. HLS & DASH manifest verification
+    let manifest_m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    let m3u8_parsed = fluxa_media::parse_hls_manifest("https://example.com/hls/master.m3u8", manifest_m3u8).unwrap();
+    let fluxa_media::ParsedHlsManifest::Media(media_pl) = m3u8_parsed else {
+        panic!("expected Media playlist");
+    };
+    assert_eq!(media_pl.segments.len(), 2);
+    assert_eq!(media_pl.segments[0], "https://example.com/hls/seg0.ts");
+    assert_eq!(media_pl.segments[1], "https://example.com/hls/seg1.ts");
+
+    let manifest_mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" minBufferTime="PT1.5S" type="static">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <Representation id="v1" bandwidth="1000000">
+        <SegmentList duration="4">
+          <SegmentURL media="video_0.m4s"/>
+          <SegmentURL media="video_1.m4s"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+    let dash_spec = fluxa_media::parse_dash_manifest_segments("https://example.com/dash/manifest.mpd", manifest_mpd, None).unwrap();
+    assert_eq!(dash_spec.segment_urls.len(), 2);
+    assert_eq!(dash_spec.segment_urls[0], "https://example.com/dash/video_0.m4s");
+    assert_eq!(dash_spec.segment_urls[1], "https://example.com/dash/video_1.m4s");
 }

@@ -82,7 +82,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> FluxaResult<ParsedHlsMa
             }
             i += 1;
         }
-        variants.sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
+        variants.sort_by_key(|a| std::cmp::Reverse(a.bandwidth));
         return Ok(ParsedHlsManifest::Master(variants));
     }
 
@@ -153,7 +153,7 @@ pub fn decrypt_aes128_cbc_segment(
     key: &[u8; 16],
     iv: &[u8; 16],
 ) -> FluxaResult<Vec<u8>> {
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         return Err(FluxaError::Protocol(
             "AES-128-CBC segment length must be a non-zero multiple of 16".into(),
         ));
@@ -163,7 +163,7 @@ pub fn decrypt_aes128_cbc_segment(
     let mut out = ciphertext.to_vec();
     let mut prev_block = *iv;
 
-    for chunk in out.chunks_exact_mut(16) {
+    for chunk in out.as_chunks_mut::<16>().0 {
         let mut cur_cipher = [0u8; 16];
         cur_cipher.copy_from_slice(chunk);
         let block = cipher::generic_array::GenericArray::from_mut_slice(chunk);
@@ -459,6 +459,7 @@ pub fn parse_dash_manifest_segments(
 
 /// Downloads an HLS stream (handling master playlist selection and AES-128 decryption)
 /// with segment-level pause & resume and writes/muxes the output file.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_hls_stream<F1, F2, F3>(
     manifest_url: &str,
     preferred_variant_id: Option<&str>,
@@ -555,7 +556,6 @@ where
 
     let mut out_file = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .open(&ts_temp)?;
 
@@ -653,6 +653,7 @@ where
 
 /// Downloads a DASH stream representation segments with segment-level pause & resume
 /// and remuxes with ffmpeg or moves the output file.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_dash_stream<F1, F2, F3>(
     manifest_url: &str,
     preferred_representation_id: Option<&str>,
@@ -704,7 +705,6 @@ where
 
     let mut out_file = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .open(&m4s_temp)?;
 
@@ -1635,6 +1635,7 @@ fn sanitize_cmd_args_for_logging(args: &[String]) -> String {
     sanitized.join(" ")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_supervised_ytdlp_attempt<F1, F2, F3>(
     ytdlp_bin: &Path,
     ffmpeg_bin: Option<&Path>,
@@ -1774,6 +1775,7 @@ where
 
 /// Runs a supervised `yt-dlp` download with live progress parsing, child process tree termination
 /// on pause/cancel, smart cookie retry strategy, and final output filepath capture.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_supervised_ytdlp_download<F1, F2, F3>(
     ytdlp_bin: &Path,
     ffmpeg_bin: Option<&Path>,
@@ -2053,12 +2055,12 @@ mod tests {
         let plaintext = b"Fluxa HLS segment payload with arbitrary length!";
         let pad_len = 16 - (plaintext.len() % 16);
         let mut padded = plaintext.to_vec();
-        padded.extend(std::iter::repeat(pad_len as u8).take(pad_len));
+        padded.extend(std::iter::repeat_n(pad_len as u8, pad_len));
 
         let cipher = Aes128::new((&key).into());
         let mut encrypted = padded.clone();
         let mut prev = iv;
-        for block in encrypted.chunks_exact_mut(16) {
+        for block in encrypted.as_chunks_mut::<16>().0 {
             for (b, p) in block.iter_mut().zip(prev.iter()) {
                 *b ^= *p;
             }
@@ -2404,7 +2406,7 @@ mod tests {
         assert_eq!(p2.percent, Some(12.3));
         assert!(p2.total_bytes.unwrap() > 40_000_000);
         assert!(p2.downloaded_bytes > 5_000_000);
-        assert_eq!(p2.speed_bps > 2_000_000, true);
+        assert!(p2.speed_bps > 2_000_000);
         assert_eq!(p2.eta_secs, Some(15));
     }
 

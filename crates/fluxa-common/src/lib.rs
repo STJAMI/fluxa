@@ -80,6 +80,8 @@ mod tests {
             revision: 1,
             media_type: None,
             media_format_id: None,
+            upload_speed_bps: None,
+            peers: None,
         };
 
         let diff_old = ProgressDiff {
