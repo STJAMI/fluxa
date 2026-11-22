@@ -904,10 +904,14 @@ impl CoreManager {
             size: probe_opt.as_ref().and_then(|p| p.size).or(req.known_size),
             downloaded: 0,
             status,
-            kind: probe_opt
-                .as_ref()
-                .map(|p| p.kind)
-                .unwrap_or_else(|| classify_download_kind(&req.url, None)),
+            kind: if req.media_type.as_deref() == Some("ytdlp") || req.media_format_id.is_some() {
+                DownloadKind::YtDlp
+            } else {
+                probe_opt
+                    .as_ref()
+                    .map(|p| p.kind)
+                    .unwrap_or_else(|| classify_download_kind(&req.url, None))
+            },
             mode: probe_opt
                 .as_ref()
                 .map(|p| p.mode)
@@ -939,6 +943,8 @@ impl CoreManager {
             notes: req.notes.unwrap_or_default(),
             page_url: req.page_url.clone(),
             revision: 0,
+            media_type: req.media_type,
+            media_format_id: req.media_format_id,
         };
 
         self.unmark_cancelled_or_deleted(&item.id);
@@ -1162,6 +1168,88 @@ impl CoreManager {
                 )
                 .await;
                 res.map(|b| (b, None))
+            } else if item.kind == DownloadKind::YtDlp
+                || item.media_type.as_deref() == Some("ytdlp")
+                || item.media_format_id.is_some()
+            {
+                let settings = self.db.load_settings().unwrap_or_default();
+                match fluxa_media::resolve_sidecar("yt-dlp", settings.yt_dlp_path.as_deref(), &self.data_dir) {
+                    None => Err(FluxaError::NotFound("yt-dlp not found — install yt-dlp or set its path in Settings -> Media Tools".into())),
+                    Some(ytdlp_bin) => {
+                        let ffmpeg_bin = fluxa_media::resolve_sidecar("ffmpeg", settings.ffmpeg_path.as_deref(), &self.data_dir);
+                        let cookies = self.db.load_decrypted_cookies(&id);
+                        let batcher = self.batcher.clone();
+                        let id_for_prog = id.clone();
+                        let mgr_ytdlp = Arc::clone(self);
+                        let ctrl_ytdlp = ctrl.clone();
+
+                        let res = fluxa_media::run_supervised_ytdlp_download(
+                            &ytdlp_bin,
+                            ffmpeg_bin.as_deref(),
+                            &item.url,
+                            item.media_format_id.as_deref(),
+                            std::path::Path::new(&item.dir),
+                            &item.file_name,
+                            cookies.as_deref(),
+                            item.referer.as_deref(),
+                            item.user_agent.as_deref(),
+                            {
+                                let c = ctrl_ytdlp.clone();
+                                let m = mgr_ytdlp.clone();
+                                let cid = id.clone();
+                                move || c.is_paused() || m.is_cancelled_or_deleted(&cid)
+                            },
+                            {
+                                let c = ctrl_ytdlp.clone();
+                                let m = mgr_ytdlp.clone();
+                                let cid = id.clone();
+                                move || c.is_cancelled() || m.is_cancelled_or_deleted(&cid)
+                            },
+                            move |dl_bytes, total_bytes_opt, speed| {
+                                if ctrl_ytdlp.is_paused() || ctrl_ytdlp.is_cancelled() {
+                                    return;
+                                }
+                                let eta = match (total_bytes_opt, speed) {
+                                    (Some(total), spd) if spd > 0 && total > dl_bytes => Some((total - dl_bytes) / spd),
+                                    _ => None,
+                                };
+                                batcher.record_diff(ProgressDiff {
+                                    id: id_for_prog.clone(),
+                                    revision: mgr_ytdlp.next_revision(&id_for_prog),
+                                    downloaded: dl_bytes,
+                                    size: total_bytes_opt,
+                                    speed_bps: speed,
+                                    eta_secs: eta,
+                                    status: DownloadStatus::Downloading,
+                                    error: None,
+                                    segments: vec![fluxa_common::SegmentView {
+                                        idx: 0,
+                                        start: 0,
+                                        end: total_bytes_opt.unwrap_or(dl_bytes),
+                                        downloaded: dl_bytes,
+                                        active: true,
+                                        speed_bps: speed,
+                                    }],
+                                });
+                            },
+                        ).await;
+
+                        match res {
+                            Ok((total_bytes, opt_final_path)) => {
+                                if let Some(final_path) = opt_final_path {
+                                    if let Some(new_name) = final_path.file_name().and_then(|s| s.to_str()) {
+                                        item.file_name = new_name.to_string();
+                                    }
+                                    if let Some(new_dir) = final_path.parent().and_then(|p| p.to_str()) {
+                                        item.dir = new_dir.to_string();
+                                    }
+                                }
+                                Ok((total_bytes, None))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
             } else {
                 let existing_segs = self.db.load_segments(&id).ok().filter(|s| !s.is_empty());
                 let cookies = self.db.load_decrypted_cookies(&id);
@@ -2823,7 +2911,7 @@ impl CoreManager {
                 page_url,
                 open_dialog,
                 queue_id,
-                media_type: _,
+                media_type,
                 auto_start,
             }) => {
                 let start_mode = if auto_start.unwrap_or(true) {
@@ -2852,6 +2940,7 @@ impl CoreManager {
                     conflict_policy: Default::default(),
                     start_mode,
                     post_action: Default::default(),
+                    media_type,
                     media_format_id: None,
                     subtitle_langs: None,
                     audio_only_format: None,
@@ -2933,6 +3022,7 @@ impl CoreManager {
                         conflict_policy: Default::default(),
                         start_mode,
                         post_action: Default::default(),
+                        media_type: None,
                         media_format_id: None,
                         subtitle_langs: None,
                         audio_only_format: None,

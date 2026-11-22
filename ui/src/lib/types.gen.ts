@@ -280,6 +280,8 @@ export interface DownloadItem {
   notes: string;
   page_url?: string | null;
   revision?: number;
+  media_type?: string | null;
+  media_format_id?: string | null;
 }
 
 export interface AddDownloadRequest {
@@ -303,6 +305,7 @@ export interface AddDownloadRequest {
   conflict_policy?: ConflictPolicy;
   start_mode?: StartMode;
   post_action?: PostDownloadAction;
+  media_type?: string | null;
   media_format_id?: string | null;
   subtitle_langs?: string[] | null;
   audio_only_format?: string | null;

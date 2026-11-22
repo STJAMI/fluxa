@@ -80,6 +80,7 @@ fn sample_request(url: &str, file_name: &str, dir: &TempDir) -> AddDownloadReque
         conflict_policy: ConflictPolicy::Rename,
         start_mode: StartMode::StartNow,
         post_action: Default::default(),
+        media_type: None,
         media_format_id: None,
         subtitle_langs: None,
         audio_only_format: None,
@@ -562,6 +563,8 @@ fn test_08_sqlite_persistence_across_restart() {
             notes: "persisted notes".into(),
             page_url: None,
             revision: 0,
+            media_type: None,
+            media_format_id: None,
         };
         db.upsert_download(&item, None).unwrap();
         db.save_segments(&test_id, &[seg1.clone(), seg2.clone()])
@@ -776,6 +779,8 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
         notes: String::new(),
         page_url: None,
         revision: 0,
+        media_type: None,
+        media_format_id: None,
     };
     db.upsert_download(&item, None).unwrap();
     db.save_segments(
@@ -2175,6 +2180,8 @@ async fn test_startup_logging_outputs_per_row_summary_and_reconciliation() {
             segments: Vec::new(),
             tags: Vec::new(),
             page_url: None,
+            media_type: None,
+            media_format_id: None,
         };
         db.upsert_download(&item, None).unwrap();
     }
@@ -2316,6 +2323,8 @@ fn test_safe_upsert_download_drops_writes_for_cancelled_ids() {
         segments: Vec::new(),
         tags: Vec::new(),
         page_url: None,
+        media_type: None,
+        media_format_id: None,
     };
 
     // Mark cancelled
@@ -2623,6 +2632,8 @@ async fn test_completed_download_deleted_from_disk_returns_file_missing_and_mark
         notes: String::new(),
         page_url: None,
         revision: 1,
+        media_type: None,
+        media_format_id: None,
     };
     mgr.db.upsert_download(&item, None).unwrap();
 
@@ -2728,6 +2739,47 @@ async fn test_sidecar_status_and_probe_missing_ytdlp() {
         "Unexpected error string: {}",
         probe_err
     );
+}
+
+#[tokio::test]
+async fn test_ytdlp_download_worker_dispatch_and_missing_binary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(StorageDb::open_in_memory().unwrap());
+    let mgr = CoreManager::new(db, tmp.path().to_path_buf(), false);
+
+    // Explicitly configure a non-existent yt-dlp binary path
+    let mut settings = mgr.db.load_settings().unwrap();
+    settings.yt_dlp_path = Some(tmp.path().join("missing_ytdlp.exe").to_string_lossy().to_string());
+    mgr.db.save_settings(&settings).unwrap();
+
+    let mut req = sample_request("https://www.youtube.com/watch?v=aqz-KE-bpKQ", "watch", &tmp);
+    req.media_type = Some("ytdlp".into());
+    req.media_format_id = Some("137".into());
+    req.start_mode = StartMode::StartNow;
+
+    let item = mgr.add_download(req).await.unwrap();
+    assert_eq!(item.kind, fluxa_common::DownloadKind::YtDlp);
+    assert_eq!(item.media_type.as_deref(), Some("ytdlp"));
+    assert_eq!(item.media_format_id.as_deref(), Some("137"));
+
+    // Wait for worker to execute and fail cleanly on missing binary
+    let mut failed = false;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let loaded = mgr.db.list_downloads().unwrap();
+        if let Some(cur) = loaded.iter().find(|d| d.id == item.id) {
+            if cur.status == fluxa_common::DownloadStatus::Failed {
+                assert!(
+                    cur.error.as_deref().unwrap_or("").contains("yt-dlp not found"),
+                    "Expected error to contain 'yt-dlp not found', got: {:?}",
+                    cur.error
+                );
+                failed = true;
+                break;
+            }
+        }
+    }
+    assert!(failed, "Download should transition to Failed status when yt-dlp binary is missing");
 }
 
 

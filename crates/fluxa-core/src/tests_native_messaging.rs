@@ -260,6 +260,8 @@ async fn test_open_folder_with_download_id_marks_file_missing() {
         notes: String::new(),
         page_url: None,
         revision: 0,
+        media_type: None,
+        media_format_id: None,
     };
 
     mgr.db.upsert_download(&item, None).expect("insert completed item");

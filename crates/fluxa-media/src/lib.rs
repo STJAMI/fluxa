@@ -865,6 +865,180 @@ pub async fn probe_ytdlp_formats(page_url: &str) -> FluxaResult<(Option<String>,
     Ok((dump.title, options))
 }
 
+/// Configures `std::process::Command` to suppress console windows on Windows.
+#[inline]
+pub fn configure_std_no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+}
+
+/// Terminates an entire process tree given a root PID.
+pub async fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+        configure_std_no_window(&mut cmd);
+        let _ = cmd.output();
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = tokio::process::Command::new("kill");
+        cmd.args(["-9", &pid.to_string()]);
+        let _ = cmd.output().await;
+    }
+}
+
+/// Runs a supervised `yt-dlp` download with live progress parsing, child process tree termination
+/// on pause/cancel, and final output filepath capture.
+pub async fn run_supervised_ytdlp_download<F1, F2, F3>(
+    ytdlp_bin: &Path,
+    ffmpeg_bin: Option<&Path>,
+    url: &str,
+    format_id: Option<&str>,
+    output_dir: &Path,
+    file_name: &str,
+    cookies: Option<&str>,
+    referrer: Option<&str>,
+    user_agent: Option<&str>,
+    is_paused: F1,
+    is_cancelled: F2,
+    mut on_progress: F3,
+) -> FluxaResult<(u64, Option<PathBuf>)>
+where
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(u64, Option<u64>, u64) + Send,
+{
+    let _cookie_guard = if let Some(cookie_str) = cookies.filter(|s| !s.trim().is_empty()) {
+        Some(create_netscape_cookie_file(cookie_str, url)?)
+    } else {
+        None
+    };
+
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args([
+        "--newline",
+        "--continue",
+        "--no-warnings",
+        "--progress-template",
+        "download:fluxa:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.speed)s",
+        "--print",
+        "after_move:filepath",
+    ]);
+
+    if let Some(ffmpeg) = ffmpeg_bin {
+        cmd.arg("--ffmpeg-location").arg(ffmpeg);
+    }
+
+    if let Some(fmt) = format_id.filter(|s| !s.trim().is_empty()) {
+        if fmt.contains('+') || fmt.starts_with("best") || fmt.starts_with("ba") || fmt.starts_with("bv") {
+            cmd.arg("-f").arg(fmt);
+        } else {
+            cmd.arg("-f").arg(format!("{fmt}+ba/best/{fmt}"));
+        }
+    } else {
+        cmd.arg("-f").arg("bv*+ba/b");
+    }
+
+    if let Some(ref guard) = _cookie_guard {
+        cmd.arg("--cookies").arg(guard.path());
+    }
+    if let Some(ref r) = referrer.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("--referer").arg(r);
+    }
+    if let Some(ref ua) = user_agent.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("--user-agent").arg(ua);
+    }
+
+    let out_template = if file_name.is_empty()
+        || file_name.eq_ignore_ascii_case("watch")
+        || file_name.eq_ignore_ascii_case("download")
+    {
+        output_dir.join("%(title)s [%(id)s].%(ext)s")
+    } else if file_name.contains('.') {
+        output_dir.join(file_name)
+    } else {
+        output_dir.join(format!("{file_name}.%(ext)s"))
+    };
+    cmd.arg("-o").arg(&out_template);
+    cmd.arg(url);
+
+    configure_no_window(&mut cmd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| FluxaError::Io(format!("Failed to spawn yt-dlp: {e}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| FluxaError::Protocol("Child stdout missing".into()))?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    let mut last_dl_bytes = 0u64;
+    let mut captured_filepath: Option<PathBuf> = None;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if is_paused() || is_cancelled() {
+                    if let Some(pid) = child.id() {
+                        kill_process_tree(pid).await;
+                    }
+                    let _ = child.kill().await;
+                    return Err(FluxaError::Cancelled);
+                }
+            }
+            line_res = reader.next_line() => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if let Some(pos) = trimmed.find("fluxa:") {
+                            let rest = &trimmed[pos + 6..];
+                            let parts: Vec<&str> = rest.split(':').collect();
+                            if parts.len() >= 3 {
+                                let dl = parts[0].parse::<f64>().unwrap_or(0.0) as u64;
+                                let total = parts[1].parse::<f64>().ok().map(|v| v as u64);
+                                let speed = parts[2].parse::<f64>().unwrap_or(0.0) as u64;
+                                last_dl_bytes = dl;
+                                on_progress(dl, total, speed);
+                            }
+                        } else if !trimmed.is_empty() && !trimmed.starts_with('[') && !trimmed.starts_with("download:") {
+                            let p = PathBuf::from(trimmed);
+                            if p.is_file() || p.parent().map(|dir| dir.exists()).unwrap_or(false) {
+                                captured_filepath = Some(p);
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let status = child.wait().await.map_err(|e| FluxaError::Io(e.to_string()))?;
+    if !status.success() {
+        if is_paused() || is_cancelled() {
+            return Err(FluxaError::Cancelled);
+        }
+        return Err(FluxaError::Protocol("yt-dlp download failed".into()));
+    }
+
+    let final_size = if let Some(ref path) = captured_filepath {
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(last_dl_bytes)
+    } else {
+        last_dl_bytes
+    };
+
+    Ok((final_size, captured_filepath))
+}
+
 /// Executes a `yt-dlp` download job, parsing structured progress lines.
 pub async fn run_ytdlp_download<F>(
     page_url: &str,

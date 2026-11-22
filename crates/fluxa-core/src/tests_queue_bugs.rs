@@ -48,6 +48,7 @@ fn make_queued_req(url: &str, file_name: &str, dir: &TempDir) -> AddDownloadRequ
         conflict_policy: ConflictPolicy::Rename,
         start_mode: StartMode::AddToQueue, // Queued, not auto-started
         post_action: Default::default(),
+        media_type: None,
         media_format_id: None,
         subtitle_langs: None,
         audio_only_format: None,
@@ -1218,6 +1219,7 @@ async fn test_b4_add_download_start_now_on_stopped_queue_starts_immediately() {
         conflict_policy: ConflictPolicy::Rename,
         start_mode: StartMode::StartNow, // User explicitly said "Start Now"
         post_action: Default::default(),
+        media_type: None,
         media_format_id: None,
         subtitle_langs: None,
         audio_only_format: None,

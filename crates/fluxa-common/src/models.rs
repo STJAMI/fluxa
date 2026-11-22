@@ -325,6 +325,10 @@ pub struct DownloadItem {
     pub page_url: Option<String>,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub media_format_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +358,8 @@ pub struct AddDownloadRequest {
     pub start_mode: StartMode,
     #[serde(default)]
     pub post_action: PostDownloadAction,
+    #[serde(default)]
+    pub media_type: Option<String>,
     pub media_format_id: Option<String>,
     pub subtitle_langs: Option<Vec<String>>,
     pub audio_only_format: Option<String>,

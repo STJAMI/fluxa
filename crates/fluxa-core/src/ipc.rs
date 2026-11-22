@@ -198,6 +198,7 @@ pub fn parse_deep_link_or_cli_url(raw: &str) -> FluxaResult<AddDownloadRequest> 
                 StartMode::AddToQueue
             },
             post_action: Default::default(),
+            media_type: None,
             media_format_id: None,
             subtitle_langs: None,
             audio_only_format: None,
@@ -236,6 +237,7 @@ pub fn parse_deep_link_or_cli_url(raw: &str) -> FluxaResult<AddDownloadRequest> 
             conflict_policy: Default::default(),
             start_mode: StartMode::StartNow,
             post_action: Default::default(),
+            media_type: None,
             media_format_id: None,
             subtitle_langs: None,
             audio_only_format: None,

@@ -78,6 +78,8 @@ mod tests {
             notes: String::new(),
             page_url: None,
             revision: 1,
+            media_type: None,
+            media_format_id: None,
         };
 
         let diff_old = ProgressDiff {

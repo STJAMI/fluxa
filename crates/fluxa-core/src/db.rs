@@ -134,7 +134,7 @@ pub fn dpapi_decrypt_from_hex(hex_str: &str) -> Option<String> {
     String::from_utf8(raw).ok()
 }
 
-pub const CURRENT_DB_VERSION: u32 = 1;
+pub const CURRENT_DB_VERSION: u32 = 2;
 
 #[derive(Debug)]
 pub struct StorageDb {
@@ -287,7 +287,9 @@ impl StorageDb {
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 rating INTEGER NOT NULL DEFAULT 0,
                 notes TEXT NOT NULL DEFAULT '',
-                page_url TEXT
+                page_url TEXT,
+                media_type TEXT,
+                media_format_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS segments (
@@ -370,6 +372,36 @@ impl StorageDb {
             "#,
         )
         .map_err(|e| FluxaError::Database(e.to_string()))?;
+
+        let cur_v: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        if cur_v < 2 {
+            let has_media_type: bool = conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('downloads') WHERE name = 'media_type'",
+                    [],
+                    |r| r.get::<_, i64>(0).map(|c| c > 0),
+                )
+                .unwrap_or(false);
+            if !has_media_type {
+                conn.execute_batch("ALTER TABLE downloads ADD COLUMN media_type TEXT;")
+                    .map_err(|e| FluxaError::Database(e.to_string()))?;
+            }
+
+            let has_media_format_id: bool = conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('downloads') WHERE name = 'media_format_id'",
+                    [],
+                    |r| r.get::<_, i64>(0).map(|c| c > 0),
+                )
+                .unwrap_or(false);
+            if !has_media_format_id {
+                conn.execute_batch("ALTER TABLE downloads ADD COLUMN media_format_id TEXT;")
+                    .map_err(|e| FluxaError::Database(e.to_string()))?;
+            }
+        }
 
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_VERSION};"))
             .map_err(|e| FluxaError::Database(e.to_string()))?;
@@ -627,13 +659,13 @@ impl StorageDb {
                 status, kind, mode, category_id, queue_id, max_connections, speed_limit_bps,
                 created_at, completed_at, referer, user_agent, headers_json, cookies_ref,
                 etag, last_modified, checksum_algo, checksum, computed_checksum, error,
-                post_action_json, tags_json, rating, notes, page_url
+                post_action_json, tags_json, rating, notes, page_url, media_type, media_format_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20, COALESCE(?21, (SELECT cookies_ref FROM downloads WHERE id = ?1)),
                 ?22, ?23, ?24, ?25, ?26, ?27,
-                ?28, ?29, ?30, ?31, ?32
+                ?28, ?29, ?30, ?31, ?32, ?33, ?34
             )
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
@@ -665,7 +697,9 @@ impl StorageDb {
                 tags_json = excluded.tags_json,
                 rating = excluded.rating,
                 notes = excluded.notes,
-                page_url = excluded.page_url
+                page_url = excluded.page_url,
+                media_type = excluded.media_type,
+                media_format_id = excluded.media_format_id
             "#,
             params![
                 item.id,
@@ -700,6 +734,8 @@ impl StorageDb {
                 item.rating as i64,
                 item.notes,
                 item.page_url,
+                item.media_type,
+                item.media_format_id,
             ],
         )
         .map_err(|e| FluxaError::Database(e.to_string()))?;
@@ -793,7 +829,7 @@ impl StorageDb {
                        status, kind, mode, category_id, queue_id, max_connections, speed_limit_bps,
                        created_at, completed_at, referer, user_agent, headers_json,
                        etag, last_modified, checksum_algo, checksum, computed_checksum, error,
-                       post_action_json, tags_json, rating, notes, page_url
+                       post_action_json, tags_json, rating, notes, page_url, media_type, media_format_id
                 FROM downloads
                 ORDER BY created_at DESC
                 "#,
@@ -851,6 +887,8 @@ impl StorageDb {
                     notes: r.get(29)?,
                     page_url: r.get(30)?,
                     revision: 0,
+                    media_type: r.get(31)?,
+                    media_format_id: r.get(32)?,
                 })
             })
             .map_err(|e| FluxaError::Database(e.to_string()))?;
@@ -1297,6 +1335,8 @@ mod tests {
             notes: "important release".into(),
             page_url: None,
             revision: 0,
+            media_type: None,
+            media_format_id: None,
         };
 
         db.upsert_download(&item, Some("auth=tok123")).unwrap();
@@ -1328,5 +1368,118 @@ mod tests {
         assert_eq!(loaded[0].segments.len(), 2);
         assert_eq!(loaded[0].downloaded, 500);
         assert_eq!(db.search_downloads("linux").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_inplace_v1_to_v2_migration_preserves_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fluxa.db");
+
+        // 1. Manually create a v1 database with user_version = 1
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA user_version = 1;
+
+                CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    final_url TEXT,
+                    mirrors_json TEXT NOT NULL DEFAULT '[]',
+                    file_name TEXT NOT NULL,
+                    dir TEXT NOT NULL,
+                    size INTEGER,
+                    downloaded INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'https',
+                    mode TEXT NOT NULL DEFAULT 'segmented',
+                    category_id TEXT NOT NULL,
+                    queue_id TEXT,
+                    max_connections INTEGER NOT NULL DEFAULT 8,
+                    speed_limit_bps INTEGER,
+                    created_at INTEGER NOT NULL,
+                    completed_at INTEGER,
+                    referer TEXT,
+                    user_agent TEXT,
+                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    cookies_ref TEXT,
+                    etag TEXT,
+                    last_modified TEXT,
+                    checksum_algo TEXT,
+                    checksum TEXT,
+                    computed_checksum TEXT,
+                    error TEXT,
+                    post_action_json TEXT NOT NULL DEFAULT '{"type":"none"}',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    rating INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT NOT NULL DEFAULT '',
+                    page_url TEXT
+                );
+
+                CREATE TABLE categories (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    extensions TEXT NOT NULL,
+                    default_dir TEXT NOT NULL,
+                    color TEXT NOT NULL,
+                    domain_rules TEXT NOT NULL DEFAULT '[]'
+                );
+
+                CREATE TABLE queues (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    max_parallel INTEGER NOT NULL DEFAULT 4,
+                    schedule_id TEXT,
+                    speed_limit INTEGER
+                );
+
+                CREATE TABLE settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                INSERT INTO downloads (
+                    id, url, file_name, dir, size, downloaded, status, kind, mode,
+                    category_id, created_at
+                ) VALUES (
+                    'v1-download-123', 'https://example.com/v1.iso', 'v1.iso', 'C:\\Downloads',
+                    1048576, 524288, 'downloading', 'https', 'segmented', 'general', 1700000000
+                );
+                "#,
+            ).unwrap();
+        }
+
+        // 2. Open via StorageDb::open
+        let db = StorageDb::open(&db_path).expect("v1 DB must open and upgrade in-place");
+
+        // 3. Verify user_version was bumped to 2
+        let uv: u32 = db.conn.lock().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(uv, 2, "user_version must be bumped to 2");
+
+        // 4. Verify no .legacy- backup was created
+        let backup_exists = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("legacy"));
+        assert!(!backup_exists, "No legacy backup should be created for v1 db");
+
+        // 5. Verify existing row is preserved and has None for new media columns
+        let list = db.list_downloads().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "v1-download-123");
+        assert_eq!(list[0].file_name, "v1.iso");
+        assert_eq!(list[0].media_type, None);
+        assert_eq!(list[0].media_format_id, None);
+
+        // 6. Verify we can update and query media_type and media_format_id
+        let mut item = list[0].clone();
+        item.media_type = Some("ytdlp".into());
+        item.media_format_id = Some("137".into());
+        db.upsert_download(&item, None).unwrap();
+
+        let updated = db.list_downloads().unwrap();
+        assert_eq!(updated[0].media_type.as_deref(), Some("ytdlp"));
+        assert_eq!(updated[0].media_format_id.as_deref(), Some("137"));
     }
 }
