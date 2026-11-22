@@ -16,19 +16,19 @@ use std::thread;
 use chrono::{Datelike, Local, Utc};
 use parking_lot::RwLock;
 
-static LOG_TX: RwLock<Option<Sender<String>>> = RwLock::new(None);
+static LOG_TXS: RwLock<Vec<Sender<String>>> = RwLock::new(Vec::new());
 
 pub const MAX_LOG_SIZE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
 pub const MAX_ROTATIONS: usize = 5;
 
 /// Initializes the background logger thread writing to `<data_dir>/logs/fluxa.log`.
-/// Safe to call multiple times; if called with a new directory, updates destination.
+/// Safe to call multiple times; if called with a new directory, registers a destination.
 pub fn init_logging(data_dir: &Path) {
     let logs_dir = data_dir.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
 
     let (tx, rx) = channel::<String>();
-    *LOG_TX.write() = Some(tx);
+    LOG_TXS.write().push(tx);
 
     let log_file_path = logs_dir.join("fluxa.log");
 
@@ -159,9 +159,8 @@ pub fn log_entry(level: &str, target: &str, message: &str) {
     // Also mirror to stderr so terminal output is immediately visible
     eprintln!("{line}");
 
-    if let Some(tx) = LOG_TX.read().as_ref() {
-        let _ = tx.send(line);
-    }
+    let mut txs = LOG_TXS.write();
+    txs.retain(|tx| tx.send(line.clone()).is_ok());
 }
 
 #[macro_export]

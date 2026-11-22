@@ -762,7 +762,7 @@ pub fn parse_ytdlp_probe_json(json_str: &str, webpage_url: &str) -> FluxaResult<
     })
 }
 
-/// Probes a media URL with `yt-dlp` using cookies (if any) and returns the structured `MediaProbeResult`.
+/// Probes a media URL with `yt-dlp` using smart cookie strategy and returns the structured `MediaProbeResult`.
 pub async fn probe_media_url(
     url: &str,
     cookies: Option<&str>,
@@ -774,33 +774,74 @@ pub async fn probe_media_url(
     let bin = resolve_sidecar("yt-dlp", settings.yt_dlp_path.as_deref(), data_dir)
         .ok_or_else(|| FluxaError::NotFound("yt-dlp not found — install yt-dlp or set its path in Settings -> Media Tools".into()))?;
 
-    let _cookie_guard = if let Some(cookie_str) = cookies.filter(|s| !s.trim().is_empty()) {
-        Some(create_netscape_cookie_file(cookie_str, url)?)
+    let has_cookies = cookies.filter(|s| !s.trim().is_empty()).is_some();
+    let use_cookies = if has_cookies && should_skip_cookies_initially_for_ytdlp(url) {
+        tracing::info!("[yt-dlp probe] YouTube URL detected; probing without cookies initially to avoid session/reload errors");
+        false
     } else {
-        None
+        has_cookies
     };
 
-    let mut cmd = Command::new(bin);
-    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
+    let run_probe = |with_cookies: bool| {
+        let bin = bin.clone();
+        let url = url.to_string();
+        let referrer = referrer.map(|s| s.to_string());
+        let user_agent = user_agent.map(|s| s.to_string());
+        let raw_cookies = cookies.map(|s| s.to_string());
 
-    if let Some(ref guard) = _cookie_guard {
-        cmd.arg("--cookies").arg(guard.path());
-    }
-    if let Some(ref ref_url) = referrer.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--referer").arg(ref_url);
-    }
-    if let Some(ref ua) = user_agent.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--user-agent").arg(ua);
-    }
+        async move {
+            let cookie_guard = if with_cookies {
+                if let Some(cookie_str) = raw_cookies.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(create_netscape_cookie_file(cookie_str, &url)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
-    cmd.arg(url);
-    configure_no_window(&mut cmd);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut cmd = Command::new(&bin);
+            cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
 
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| FluxaError::Io(format!("Failed to execute yt-dlp: {e}")))?;
+            if let Some(ref guard) = cookie_guard {
+                cmd.arg("--cookies").arg(guard.path());
+            }
+            if let Some(ref ref_url) = referrer.as_ref().filter(|s| !s.trim().is_empty()) {
+                cmd.arg("--referer").arg(ref_url);
+            }
+            if let Some(ref ua) = user_agent.as_ref().filter(|s| !s.trim().is_empty()) {
+                cmd.arg("--user-agent").arg(ua);
+            }
+
+            cmd.arg(&url);
+            configure_no_window(&mut cmd);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            let output = cmd
+                .output()
+                .await
+                .map_err(|e| FluxaError::Io(format!("Failed to execute yt-dlp: {e}")))?;
+
+            Ok::<_, FluxaError>(output)
+        }
+    };
+
+    let mut output = run_probe(use_cookies).await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !use_cookies && has_cookies && ytdlp_error_requires_cookie_retry(&stderr) {
+            tracing::info!(
+                "[yt-dlp probe] Unauthenticated YouTube probe failed with auth/age requirement; retrying with provided cookies"
+            );
+            output = run_probe(true).await?;
+        } else if use_cookies && ytdlp_error_should_retry_without_cookies(&stderr) {
+            tracing::info!(
+                "[yt-dlp probe] Probe failed with 'The page needs to be reloaded'; retrying without cookies"
+            );
+            output = run_probe(false).await?;
+        }
+    }
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1161,49 +1202,29 @@ fn sanitize_cmd_args_for_logging(args: &[String]) -> String {
     sanitized.join(" ")
 }
 
-/// Runs a supervised `yt-dlp` download with live progress parsing, child process tree termination
-/// on pause/cancel, and final output filepath capture.
-pub async fn run_supervised_ytdlp_download<F1, F2, F3>(
+async fn run_single_supervised_ytdlp_attempt<F1, F2, F3>(
     ytdlp_bin: &Path,
     ffmpeg_bin: Option<&Path>,
     url: &str,
     format_id: Option<&str>,
-    output_dir: &Path,
-    file_name: &str,
-    cookies: Option<&str>,
+    out_template: &Path,
+    cookie_path: Option<&Path>,
     referrer: Option<&str>,
     user_agent: Option<&str>,
-    is_paused: F1,
-    is_cancelled: F2,
-    mut on_progress: F3,
+    is_paused: &F1,
+    is_cancelled: &F2,
+    on_progress: &mut F3,
 ) -> FluxaResult<(u64, Option<PathBuf>)>
 where
     F1: Fn() -> bool + Send + 'static,
     F2: Fn() -> bool + Send + 'static,
     F3: FnMut(YtDlpProgress) + Send,
 {
-    let _cookie_guard = if let Some(cookie_str) = cookies.filter(|s| !s.trim().is_empty()) {
-        Some(create_netscape_cookie_file(cookie_str, url)?)
-    } else {
-        None
-    };
-
-    let out_template = if file_name.is_empty()
-        || file_name.eq_ignore_ascii_case("watch")
-        || file_name.eq_ignore_ascii_case("download")
-    {
-        output_dir.join("%(title)s [%(id)s].%(ext)s")
-    } else if file_name.contains('.') {
-        output_dir.join(file_name)
-    } else {
-        output_dir.join(format!("{file_name}.%(ext)s"))
-    };
-
     let cmd_args = build_ytdlp_download_args(
         url,
         format_id,
         &out_template.to_string_lossy(),
-        _cookie_guard.as_ref().map(|g| g.path()),
+        cookie_path,
         referrer,
         user_agent,
         ffmpeg_bin,
@@ -1305,6 +1326,117 @@ where
     Ok((final_size, captured_filepath))
 }
 
+/// Runs a supervised `yt-dlp` download with live progress parsing, child process tree termination
+/// on pause/cancel, smart cookie retry strategy, and final output filepath capture.
+pub async fn run_supervised_ytdlp_download<F1, F2, F3>(
+    ytdlp_bin: &Path,
+    ffmpeg_bin: Option<&Path>,
+    url: &str,
+    format_id: Option<&str>,
+    output_dir: &Path,
+    file_name: &str,
+    cookies: Option<&str>,
+    referrer: Option<&str>,
+    user_agent: Option<&str>,
+    is_paused: F1,
+    is_cancelled: F2,
+    mut on_progress: F3,
+) -> FluxaResult<(u64, Option<PathBuf>)>
+where
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(YtDlpProgress) + Send,
+{
+    let out_template = if file_name.is_empty()
+        || file_name.eq_ignore_ascii_case("watch")
+        || file_name.eq_ignore_ascii_case("download")
+    {
+        output_dir.join("%(title)s [%(id)s].%(ext)s")
+    } else if file_name.contains('.') {
+        output_dir.join(file_name)
+    } else {
+        output_dir.join(format!("{file_name}.%(ext)s"))
+    };
+
+    let has_cookies = cookies.filter(|s| !s.trim().is_empty()).is_some();
+    let use_cookies = if has_cookies && should_skip_cookies_initially_for_ytdlp(url) {
+        tracing::info!("[yt-dlp] YouTube URL detected; downloading without cookies initially to avoid session/reload errors");
+        false
+    } else {
+        has_cookies
+    };
+
+    let make_cookie_guard = |with_cookies: bool| -> FluxaResult<Option<tempfile::NamedTempFile>> {
+        if with_cookies {
+            if let Some(cookie_str) = cookies.filter(|s| !s.trim().is_empty()) {
+                return Ok(Some(create_netscape_cookie_file(cookie_str, url)?));
+            }
+        }
+        Ok(None)
+    };
+
+    let mut cookie_guard = make_cookie_guard(use_cookies)?;
+
+    let mut result = run_single_supervised_ytdlp_attempt(
+        ytdlp_bin,
+        ffmpeg_bin,
+        url,
+        format_id,
+        &out_template,
+        cookie_guard.as_ref().map(|g| g.path()),
+        referrer,
+        user_agent,
+        &is_paused,
+        &is_cancelled,
+        &mut on_progress,
+    )
+    .await;
+
+    if let Err(FluxaError::Protocol(ref err_msg)) = result {
+        if !use_cookies && has_cookies && ytdlp_error_requires_cookie_retry(err_msg) {
+            tracing::info!(
+                "[yt-dlp] Unauthenticated download encountered auth/age/members requirement; retrying with provided cookies"
+            );
+            cookie_guard = make_cookie_guard(true)?;
+            result = run_single_supervised_ytdlp_attempt(
+                ytdlp_bin,
+                ffmpeg_bin,
+                url,
+                format_id,
+                &out_template,
+                cookie_guard.as_ref().map(|g| g.path()),
+                referrer,
+                user_agent,
+                &is_paused,
+                &is_cancelled,
+                &mut on_progress,
+            )
+            .await;
+        } else if use_cookies && ytdlp_error_should_retry_without_cookies(err_msg) {
+            tracing::info!(
+                "[yt-dlp] Download failed with 'The page needs to be reloaded'; retrying without cookies"
+            );
+            drop(cookie_guard);
+            result = run_single_supervised_ytdlp_attempt(
+                ytdlp_bin,
+                ffmpeg_bin,
+                url,
+                format_id,
+                &out_template,
+                None,
+                referrer,
+                user_agent,
+                &is_paused,
+                &is_cancelled,
+                &mut on_progress,
+            )
+            .await;
+        }
+    }
+
+    result
+}
+
 /// Executes a `yt-dlp` download job, parsing structured progress lines.
 pub async fn run_ytdlp_download<F>(
     page_url: &str,
@@ -1386,6 +1518,44 @@ pub fn verify_ytdlp_release_bytes(binary_bytes: &[u8], sha256sums_text: &str) ->
         });
     }
     Ok(actual)
+}
+
+/// Determines if yt-dlp should initially skip cookies for a given URL (e.g. YouTube).
+pub fn should_skip_cookies_initially_for_ytdlp(url: &str) -> bool {
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str().map(|h| h.to_lowercase()) {
+            return host == "youtu.be"
+                || host.ends_with(".youtu.be")
+                || host == "youtube.com"
+                || host.ends_with(".youtube.com");
+        }
+    }
+    let lower = url.to_lowercase();
+    lower.contains("youtube.com/") || lower.contains("youtu.be/")
+}
+
+/// Checks if an error from an unauthenticated yt-dlp run indicates authentication,
+/// age restriction, or membership requirements that warrant retrying with cookies.
+pub fn ytdlp_error_requires_cookie_retry(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("sign in to confirm")
+        || lower.contains("login required")
+        || lower.contains("members-only")
+        || lower.contains("private video")
+        || lower.contains("confirm your age")
+        || lower.contains("age-restricted")
+        || lower.contains("requires authentication")
+        || (lower.contains("age") && (lower.contains("verify") || lower.contains("confirm") || lower.contains("restricted") || lower.contains("sign in")))
+        || lower.contains("--cookies")
+        || (lower.contains("cookies") && (lower.contains("pass") || lower.contains("export") || lower.contains("need") || lower.contains("use")))
+}
+
+/// Checks if an error from a yt-dlp run indicates a session / PO-token invalidation
+/// (e.g. "The page needs to be reloaded.") that warrants retrying without cookies.
+pub fn ytdlp_error_should_retry_without_cookies(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("the page needs to be reloaded")
+        || lower.contains("page needs to be reloaded")
 }
 
 #[cfg(test)]
@@ -1614,7 +1784,30 @@ mod tests {
         assert_eq!(p2.percent, Some(12.3));
         assert!(p2.total_bytes.unwrap() > 40_000_000);
         assert!(p2.downloaded_bytes > 5_000_000);
-        assert!(p2.speed_bps > 2_000_000);
+        assert_eq!(p2.speed_bps > 2_000_000, true);
         assert_eq!(p2.eta_secs, Some(15));
+    }
+
+    #[test]
+    fn test_ytdlp_smart_cookie_strategy_heuristics() {
+        // 1. should_skip_cookies_initially_for_ytdlp
+        assert!(should_skip_cookies_initially_for_ytdlp("https://www.youtube.com/watch?v=MMQJ-HjDeL0"));
+        assert!(should_skip_cookies_initially_for_ytdlp("https://youtu.be/abc"));
+        assert!(should_skip_cookies_initially_for_ytdlp("https://music.youtube.com/watch?v=123"));
+        assert!(!should_skip_cookies_initially_for_ytdlp("https://vimeo.com/123456"));
+        assert!(!should_skip_cookies_initially_for_ytdlp("https://example.com/video.mp4"));
+
+        // 2. ytdlp_error_requires_cookie_retry
+        assert!(ytdlp_error_requires_cookie_retry("ERROR: [youtube] xyz: Sign in to confirm your age"));
+        assert!(ytdlp_error_requires_cookie_retry("ERROR: [youtube] xyz: Login required"));
+        assert!(ytdlp_error_requires_cookie_retry("ERROR: [youtube] xyz: This video is only available to channel members-only"));
+        assert!(ytdlp_error_requires_cookie_retry("ERROR: [youtube] xyz: Private video. Sign in to view"));
+        assert!(!ytdlp_error_requires_cookie_retry("ERROR: [youtube] Unable to download webpage: HTTP Error 404: Not Found"));
+        assert!(!ytdlp_error_requires_cookie_retry("ERROR: Connection refused"));
+
+        // 3. ytdlp_error_should_retry_without_cookies
+        assert!(ytdlp_error_should_retry_without_cookies("ERROR: [youtube] YzT9U2PZaUI: The page needs to be reloaded."));
+        assert!(!ytdlp_error_should_retry_without_cookies("ERROR: [youtube] xyz: Sign in to confirm your age"));
+        assert!(!ytdlp_error_should_retry_without_cookies("ERROR: [generic] HTTP Error 503: Service Unavailable"));
     }
 }
