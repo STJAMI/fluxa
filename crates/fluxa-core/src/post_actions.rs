@@ -90,6 +90,21 @@ pub async fn open_file(path: &Path) -> FluxaResult<()> {
     }
 }
 
+/// Builds the exact raw argument string for Windows `explorer.exe` to select and highlight a file.
+///
+/// Windows Explorer requires the syntax `/select,"<path>"` where:
+/// 1. Path separators must be Windows backslashes (`\`).
+/// 2. Verbatim namespace prefixes (`\\?\`) must be stripped.
+/// 3. Double quotes enclose ONLY the path string, NEVER the `/select,` prefix.
+pub fn build_windows_explorer_select_raw_arg(path: &Path) -> String {
+    let mut s = path.to_string_lossy().to_string();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    let normalized = s.replace('/', "\\");
+    format!(r#"/select,"{}""#, normalized)
+}
+
 /// Opens Windows Explorer (or system file manager) highlighting the target file
 /// or displaying the destination directory.
 pub async fn open_folder(path: &Path) -> FluxaResult<()> {
@@ -129,11 +144,18 @@ pub async fn open_folder(path: &Path) -> FluxaResult<()> {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("explorer");
         if select {
-            cmd.arg(format!("/select,{}", target_path.to_string_lossy()));
+            let raw_arg = build_windows_explorer_select_raw_arg(&target_path);
+            cmd.as_std_mut().raw_arg(&raw_arg);
         } else {
-            cmd.arg(target_path.as_os_str());
+            let mut s = target_path.to_string_lossy().to_string();
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                s = stripped.to_string();
+            }
+            let normalized_dir = s.replace('/', "\\");
+            cmd.arg(&normalized_dir);
         }
         cmd.spawn()
             .map_err(|e| FluxaError::Io(format!("Failed to open folder: {e}")))?;
@@ -318,5 +340,21 @@ mod tests {
             "programs",
         );
         assert_eq!(name, "[releases.mozilla.org] installer_programs.exe");
+    }
+
+    #[test]
+    fn test_windows_explorer_select_raw_arg_formatting() {
+        assert_eq!(
+            build_windows_explorer_select_raw_arg(Path::new(r"D:\Downloads\file.bin")),
+            r#"/select,"D:\Downloads\file.bin""#
+        );
+        assert_eq!(
+            build_windows_explorer_select_raw_arg(Path::new("D:/Downloads/subfolder/archive.zip")),
+            r#"/select,"D:\Downloads\subfolder\archive.zip""#
+        );
+        assert_eq!(
+            build_windows_explorer_select_raw_arg(Path::new(r"\\?\D:\Downloads\setup.exe")),
+            r#"/select,"D:\Downloads\setup.exe""#
+        );
     }
 }
