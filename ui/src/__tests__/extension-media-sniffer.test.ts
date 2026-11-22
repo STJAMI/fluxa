@@ -7,6 +7,7 @@ import {
   classifyMediaType,
   TabMediaRegistry,
   resolveMediaTargetForVideo,
+  handleTabUpdated,
 } from '../../../extension/firefox/background/media-sniffer.js';
 // @ts-ignore
 import { handleVideoButtonClick } from '../../../extension/firefox/content/video-button.js';
@@ -267,5 +268,56 @@ describe('Media Sniffer & Stream Detection Unit Tests', () => {
 
     expect(states).toEqual(['sending', 'error']);
     expect(errorDetails).toEqual(['no_stream_detected']);
+  });
+
+  it('detects googlevideo.com/videoplayback without mime or Content-Type, and tabs.onUpdated status loading does not wipe tab media', () => {
+    // 1. googlevideo.com/videoplayback with itag query param (even without mime or Content-Type) is detected
+    const ytUrlWithoutMime = 'https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&ei=456&ip=1.2.3.4&id=xyz123&itag=18&source=youtube';
+    expect(isMediaRequest(ytUrlWithoutMime, undefined)).toBe(true);
+    expect(isMediaRequest(ytUrlWithoutMime, 'application/octet-stream')).toBe(true);
+
+    // 2. tabs.onUpdated with status: 'loading' without a top-level URL change does NOT wipe tab media
+    const registry = new TabMediaRegistry();
+    const tabUrls = new Map();
+    const tabId = 42;
+
+    tabUrls.set(tabId, 'https://www.youtube.com/watch?v=xyz123');
+
+    // Sniff media stream into tab
+    const added = registry.addMedia(tabId, {
+      url: ytUrlWithoutMime,
+      contentType: 'application/octet-stream',
+    });
+    expect(added).toBe(true);
+    expect(registry.getTabMedia(tabId).length).toBe(1);
+
+    // Fire status: 'loading' (e.g. subframe/SPA fetch during playback) -> MUST NOT WIPE MEDIA
+    const clearedOnLoading = handleTabUpdated(registry, tabUrls, tabId, {
+      status: 'loading',
+    });
+    expect(clearedOnLoading).toBe(false);
+    expect(registry.getTabMedia(tabId).length).toBe(1);
+
+    // Fire status: 'complete' without URL change -> MUST NOT WIPE MEDIA
+    const clearedOnComplete = handleTabUpdated(registry, tabUrls, tabId, {
+      status: 'complete',
+    });
+    expect(clearedOnComplete).toBe(false);
+    expect(registry.getTabMedia(tabId).length).toBe(1);
+
+    // Fire status: 'loading' with same URL (e.g. anchor / hash change or duplicate) -> MUST NOT WIPE MEDIA
+    const clearedOnHash = handleTabUpdated(registry, tabUrls, tabId, {
+      url: 'https://www.youtube.com/watch?v=xyz123#t=30s',
+      status: 'loading',
+    });
+    expect(clearedOnHash).toBe(false);
+    expect(registry.getTabMedia(tabId).length).toBe(1);
+
+    // Fire URL change to a DIFFERENT page URL -> MUST CLEAR MEDIA
+    const clearedOnNavigation = handleTabUpdated(registry, tabUrls, tabId, {
+      url: 'https://www.youtube.com/watch?v=otherVideo999',
+    });
+    expect(clearedOnNavigation).toBe(true);
+    expect(registry.getTabMedia(tabId).length).toBe(0);
   });
 });

@@ -138,15 +138,21 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-// Clear stale tab media on navigation
-api.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === 'loading' && mediaRegistry) {
+const tabUrls = new Map();
+
+// Clear stale tab media ONLY on top-frame URL change to a different page
+api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.handleTabUpdated) {
+    FluxaMediaSniffer.handleTabUpdated(mediaRegistry, tabUrls, tabId, changeInfo);
+  } else if (changeInfo.url && mediaRegistry) {
     mediaRegistry.clearTab(tabId);
   }
 });
 
 api.tabs.onRemoved.addListener((tabId) => {
+  tabUrls.delete(tabId);
   if (mediaRegistry) {
+    console.debug('[Fluxa Sniffer] Tab closed: clearing tab media for tab', tabId);
     mediaRegistry.clearTab(tabId);
   }
 });
@@ -165,12 +171,49 @@ if (api.windows && api.windows.onFocusChanged) {
   });
 }
 
-// Sniff media requests from web traffic
+// Sniff media requests from web traffic (onBeforeRequest + onHeadersReceived)
+function handleSniffedRequest(url, contentType, tabId, initiatorUrl) {
+  if (!mediaRegistry || tabId <= 0) return;
+
+  if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.isMediaRequest(url, contentType)) {
+    const mediaType = FluxaMediaSniffer.classifyMediaType(url, contentType);
+    const added = mediaRegistry.addMedia(tabId, {
+      url: url,
+      contentType: contentType,
+      mediaType: mediaType,
+    });
+
+    if (added) {
+      console.debug('[Fluxa Sniffer] Detected media stream:', url, 'contentType:', contentType, 'for tab:', tabId);
+      sendNativeHostMessage({
+        type: 'sniffed_media',
+        media_url: url,
+        page_url: initiatorUrl || '',
+        tab_id: tabId,
+        media_type: mediaType,
+        quality: undefined,
+      });
+    }
+  }
+}
+
+if (api.webRequest && api.webRequest.onBeforeRequest) {
+  api.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      handleSniffedRequest(
+        details.url,
+        '',
+        details.tabId,
+        details.initiator || details.documentUrl || ''
+      );
+    },
+    { urls: ['<all_urls>'] }
+  );
+}
+
 if (api.webRequest && api.webRequest.onHeadersReceived) {
   api.webRequest.onHeadersReceived.addListener(
     (details) => {
-      if (!mediaRegistry || details.tabId <= 0) return;
-
       let contentType = '';
       if (details.responseHeaders) {
         const ctHeader = details.responseHeaders.find(
@@ -180,26 +223,12 @@ if (api.webRequest && api.webRequest.onHeadersReceived) {
           contentType = ctHeader.value;
         }
       }
-
-      if (FluxaMediaSniffer && FluxaMediaSniffer.isMediaRequest(details.url, contentType)) {
-        const mediaType = FluxaMediaSniffer.classifyMediaType(details.url, contentType);
-        const added = mediaRegistry.addMedia(details.tabId, {
-          url: details.url,
-          contentType,
-          mediaType,
-        });
-
-        if (added) {
-          sendNativeHostMessage({
-            type: 'sniffed_media',
-            media_url: details.url,
-            page_url: details.initiator || details.documentUrl || '',
-            tab_id: details.tabId,
-            media_type: mediaType,
-            quality: undefined,
-          });
-        }
-      }
+      handleSniffedRequest(
+        details.url,
+        contentType,
+        details.tabId,
+        details.initiator || details.documentUrl || ''
+      );
     },
     { urls: ['<all_urls>'] },
     ['responseHeaders']

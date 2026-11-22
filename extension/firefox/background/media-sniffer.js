@@ -122,12 +122,25 @@
       }
     }
 
-    // 2. Check adaptive streaming query parameter (e.g. YouTube googlevideo.com with mime=video/mp4)
-    if (searchParams && searchParams.has('mime')) {
-      var mimeParam = searchParams.get('mime');
-      if (mimeParam) {
-        var cleanMime = decodeURIComponent(mimeParam).trim().toLowerCase();
-        if (cleanMime.startsWith('video/') || cleanMime.startsWith('audio/')) {
+    // 2. Check adaptive streaming query parameter (e.g. YouTube googlevideo.com with mime=video/mp4 or itag=...)
+    if (searchParams) {
+      if (searchParams.has('mime')) {
+        var mimeParam = searchParams.get('mime');
+        if (mimeParam) {
+          var cleanMime = decodeURIComponent(mimeParam).trim().toLowerCase();
+          if (cleanMime.startsWith('video/') || cleanMime.startsWith('audio/')) {
+            return true;
+          }
+        }
+      }
+
+      // Check YouTube videoplayback stream even when mime is absent or Content-Type is absent/octet-stream
+      if (searchParams.has('itag')) {
+        var host = '';
+        try {
+          host = new URL(url).hostname.toLowerCase();
+        } catch (e) {}
+        if (host.includes('googlevideo.com') || pathname.includes('/videoplayback')) {
           return true;
         }
       }
@@ -239,6 +252,8 @@
           else if (decodedMime.startsWith('audio/')) label = 'Audio Stream';
           if (itag) label += ' [itag ' + itag + ']';
           itemTitle = label;
+        } else if (itag) {
+          itemTitle = 'YouTube Stream [itag ' + itag + ']';
         }
       } catch (e) {}
     }
@@ -320,6 +335,49 @@
     };
   }
 
+  /**
+   * Handles tab update event, clearing media ONLY on top-level URL navigation to a different page.
+   * Does NOT clear media on status: 'loading' without top-level URL change.
+   * Returns true if tab media was cleared.
+   */
+  function handleTabUpdated(mediaRegistry, tabUrls, tabId, changeInfo) {
+    if (!changeInfo) return false;
+
+    // Only inspect top-frame URL changes
+    if (changeInfo.url) {
+      var oldUrl = tabUrls && tabUrls.get ? (tabUrls.get(tabId) || '') : '';
+      var stripHash = function (u) {
+        if (!u) return '';
+        try {
+          var p = new URL(u);
+          return p.origin + p.pathname + p.search;
+        } catch (e) {
+          return u.split('#')[0];
+        }
+      };
+      var cleanOld = stripHash(oldUrl);
+      var cleanNew = stripHash(changeInfo.url);
+      if (tabUrls && tabUrls.set) {
+        tabUrls.set(tabId, changeInfo.url);
+      }
+
+      if (cleanOld && cleanNew && cleanOld !== cleanNew) {
+        if (mediaRegistry) {
+          console.debug('[Fluxa Sniffer] Navigation: Top-frame URL changed from', cleanOld, 'to', cleanNew, '- clearing tab media for tab', tabId);
+          mediaRegistry.clearTab(tabId);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // status: 'loading' without URL change -> MUST NOT clear media
+    if (changeInfo.status === 'loading') {
+      console.debug('[Fluxa Sniffer] Tab status loading without top-frame URL change; preserving tab media for tab', tabId);
+    }
+    return false;
+  }
+
   var api = {
     MEDIA_EXTENSIONS: MEDIA_EXTENSIONS,
     CHUNK_PATTERNS: CHUNK_PATTERNS,
@@ -329,6 +387,7 @@
     classifyMediaType: classifyMediaType,
     TabMediaRegistry: TabMediaRegistry,
     resolveMediaTargetForVideo: resolveMediaTargetForVideo,
+    handleTabUpdated: handleTabUpdated,
   };
 
   root.FluxaMediaSniffer = api;
