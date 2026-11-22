@@ -179,9 +179,13 @@ pub enum CoreCommand {
     UpdateYtDlpBinary,
     OpenFolder {
         path: String,
+        #[serde(default)]
+        download_id: Option<String>,
     },
     OpenFile {
         path: String,
+        #[serde(default)]
+        download_id: Option<String>,
     },
     LogClientError {
         message: String,

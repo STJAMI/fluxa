@@ -29,8 +29,8 @@ export interface CoreClient {
   ): Promise<CoreCommandMap[K]['result']>;
 
   subscribe(handler: (event: CoreEvent) => void): () => void;
-  revealInFolder(path: string): Promise<void>;
-  openFile(path: string): Promise<void>;
+  revealInFolder(path: string, downloadId?: string): Promise<void>;
+  openFile(path: string, downloadId?: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
   getSnapshot?(): InitialStateSnapshot | undefined;
   simulateTick?(): void;
@@ -98,9 +98,9 @@ export class TauriCoreClient implements CoreClient {
     };
   }
 
-  async revealInFolder(path: string): Promise<void> {
+  async revealInFolder(path: string, downloadId?: string): Promise<void> {
     try {
-      await this.dispatch('open_folder', { path });
+      await this.dispatch('open_folder', { path, download_id: downloadId });
     } catch (err) {
       console.error('[Tauri] revealInFolder failed:', err);
       const msg = err instanceof Error ? err.message : String(err);
@@ -112,9 +112,9 @@ export class TauriCoreClient implements CoreClient {
     }
   }
 
-  async openFile(path: string): Promise<void> {
+  async openFile(path: string, downloadId?: string): Promise<void> {
     try {
-      await this.dispatch('open_file', { path });
+      await this.dispatch('open_file', { path, download_id: downloadId });
     } catch (err) {
       console.error('[Tauri] openFile failed:', err);
       const msg = err instanceof Error ? err.message : String(err);
@@ -1073,14 +1073,14 @@ export class MockCoreClient implements CoreClient {
     return [pattern];
   }
 
-  async revealInFolder(path: string): Promise<void> {
+  async revealInFolder(path: string, downloadId?: string): Promise<void> {
     console.log(`[MockCoreClient] revealInFolder: ${path}`);
-    await this.dispatch('open_folder', { path });
+    await this.dispatch('open_folder', { path, download_id: downloadId });
   }
 
-  async openFile(path: string): Promise<void> {
+  async openFile(path: string, downloadId?: string): Promise<void> {
     console.log(`[MockCoreClient] openFile: ${path}`);
-    await this.dispatch('open_file', { path });
+    await this.dispatch('open_file', { path, download_id: downloadId });
   }
 
   async pickDirectory(): Promise<string | null> {
@@ -1118,11 +1118,31 @@ export const coreClient: CoreClient = {
   subscribe(handler) {
     return getCoreClient().subscribe(handler);
   },
-  async revealInFolder(path: string): Promise<void> {
-    await this.dispatch('open_folder', { path });
+  async revealInFolder(path: string, downloadId?: string): Promise<void> {
+    try {
+      await this.dispatch('open_folder', { path, download_id: downloadId });
+    } catch (err) {
+      console.error('[Tauri] revealInFolder failed:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        const { useFluxaStore } = await import('../store/useFluxaStore');
+        useFluxaStore.getState().showErrorToast(msg, 'Open Folder Failed');
+      } catch {}
+      throw err;
+    }
   },
-  async openFile(path: string): Promise<void> {
-    await this.dispatch('open_file', { path });
+  async openFile(path: string, downloadId?: string): Promise<void> {
+    try {
+      await this.dispatch('open_file', { path, download_id: downloadId });
+    } catch (err) {
+      console.error('[Tauri] openFile failed:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        const { useFluxaStore } = await import('../store/useFluxaStore');
+        useFluxaStore.getState().showErrorToast(msg, 'Open File Failed');
+      } catch {}
+      throw err;
+    }
   },
   pickDirectory() {
     return getCoreClient().pickDirectory();

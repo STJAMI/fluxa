@@ -180,7 +180,7 @@ export const DetailDrawer: React.FC = () => {
         ? `${item.dir}${item.file_name}`
         : `${item.dir}\\${item.file_name}`
       : item.file_name;
-    await coreClient.revealInFolder(fullPath);
+    await coreClient.revealInFolder(fullPath, item.id);
   };
 
   const handleComputeChecksum = async () => {

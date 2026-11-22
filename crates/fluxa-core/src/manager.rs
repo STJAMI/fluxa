@@ -2681,12 +2681,17 @@ impl CoreManager {
             CoreCommand::UpdateYtDlpBinary => {
                 Ok(serde_json::json!({ "status": "up_to_date" }))
             }
-            CoreCommand::OpenFolder { path } => {
+            CoreCommand::OpenFolder { path, download_id } => {
                 let p = std::path::PathBuf::from(&path);
                 if let Ok(downloads) = self.db.list_downloads() {
-                    if let Some(mut item) = downloads.into_iter().find(|d| {
-                        d.status == DownloadStatus::Completed && matches_download_target_path(d, &p)
-                    }) {
+                    let matching_item = if let Some(ref did) = download_id {
+                        downloads.into_iter().find(|d| &d.id == did)
+                    } else {
+                        downloads.into_iter().find(|d| {
+                            d.status == DownloadStatus::Completed && matches_download_target_path(d, &p)
+                        })
+                    };
+                    if let Some(mut item) = matching_item {
                         if !p.exists() {
                             let err_msg = "File not found on disk — it may have been moved or deleted".to_string();
                             crate::log_error!("OpenFolder: Completed download file missing on disk: {}", path);
@@ -2709,12 +2714,17 @@ impl CoreManager {
                     }
                 }
             }
-            CoreCommand::OpenFile { path } => {
+            CoreCommand::OpenFile { path, download_id } => {
                 let p = std::path::PathBuf::from(&path);
                 if let Ok(downloads) = self.db.list_downloads() {
-                    if let Some(mut item) = downloads.into_iter().find(|d| {
-                        d.status == DownloadStatus::Completed && matches_download_target_path(d, &p)
-                    }) {
+                    let matching_item = if let Some(ref did) = download_id {
+                        downloads.into_iter().find(|d| &d.id == did)
+                    } else {
+                        downloads.into_iter().find(|d| {
+                            d.status == DownloadStatus::Completed && matches_download_target_path(d, &p)
+                        })
+                    };
+                    if let Some(mut item) = matching_item {
                         if !p.exists() {
                             let err_msg = "File not found on disk — it may have been moved or deleted".to_string();
                             crate::log_error!("OpenFile: Completed download file missing on disk: {}", path);

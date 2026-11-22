@@ -212,6 +212,7 @@ describe('DetailDrawer Post-Actions', () => {
 
     expect(dispatchSpy).toHaveBeenCalledWith('open_folder', {
       path: 'C:\\Downloads\\test_file.iso',
+      download_id: 'test-item-1',
     });
 
     // 2. DetailDrawer Open Folder
@@ -221,6 +222,7 @@ describe('DetailDrawer Post-Actions', () => {
 
     expect(dispatchSpy).toHaveBeenCalledWith('open_folder', {
       path: 'C:\\Downloads\\ubuntu-24.04.iso',
+      download_id: 'test-item-1',
     });
 
     dispatchSpy.mockRestore();
@@ -285,5 +287,28 @@ describe('DetailDrawer Post-Actions', () => {
     const drawerBadge = screen.getByTestId('drawer-status-badge');
     expect(drawerBadge.textContent).toBe('FILE MISSING');
     expect(screen.getByTestId('detail-drawer-error')).toBeInTheDocument();
+  });
+
+  it('coreClient.revealInFolder and openFile pass download_id and invoke showErrorToast when failed', async () => {
+    const errorToastSpy = vi.spyOn(useFluxaStore.getState(), 'showErrorToast');
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockRejectedValue(new Error('File not found on disk'));
+
+    await expect(coreClient.revealInFolder('C:\\test.iso', 'test-item-1')).rejects.toThrow('File not found on disk');
+
+    expect(dispatchSpy).toHaveBeenCalledWith('open_folder', {
+      path: 'C:\\test.iso',
+      download_id: 'test-item-1',
+    });
+    expect(errorToastSpy).toHaveBeenCalledWith('File not found on disk', 'Open Folder Failed');
+
+    await expect(coreClient.openFile('C:\\test.iso', 'test-item-1')).rejects.toThrow('File not found on disk');
+    expect(dispatchSpy).toHaveBeenCalledWith('open_file', {
+      path: 'C:\\test.iso',
+      download_id: 'test-item-1',
+    });
+    expect(errorToastSpy).toHaveBeenCalledWith('File not found on disk', 'Open File Failed');
+
+    dispatchSpy.mockRestore();
+    errorToastSpy.mockRestore();
   });
 });

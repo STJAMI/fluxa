@@ -213,3 +213,87 @@ fn test_native_host_manifest_no_bom_and_valid_structure() {
     assert_eq!(status.manifest_path, manifest_path.to_string_lossy());
     assert_eq!(status.host_exe_path, host_exe.to_string_lossy());
 }
+
+
+// ─── Test: download_id-based OpenFolder lookup finds item and marks it file-missing ─────────────
+#[tokio::test]
+async fn test_open_folder_with_download_id_marks_file_missing() {
+    let tmp = TempDir::new().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // Insert a completed download whose file does NOT exist on disk
+    let phantom_path = tmp.path().join("phantom_file.bin");
+
+    let item = fluxa_common::DownloadItem {
+        id: "dl-id-open-folder-test".to_string(),
+        url: "https://example.com/phantom_file.bin".to_string(),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "phantom_file.bin".to_string(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(1024),
+        downloaded: 1024,
+        status: fluxa_common::DownloadStatus::Completed,
+        kind: fluxa_common::DownloadKind::Https,
+        mode: fluxa_common::StreamMode::Single,
+        category_id: "other".to_string(),
+        queue_id: None,
+        max_connections: 1,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 0,
+        completed_at: Some(1),
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: fluxa_common::PostDownloadAction::None,
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 0,
+    };
+
+    mgr.db.upsert_download(&item, None).expect("insert completed item");
+
+    // Send OpenFolder with download_id
+    let result = mgr
+        .handle_command(fluxa_common::CoreCommand::OpenFolder {
+            path: phantom_path.to_string_lossy().to_string(),
+            download_id: Some("dl-id-open-folder-test".to_string()),
+        })
+        .await;
+
+    // Must return an error (file doesn't exist)
+    assert!(
+        result.is_err(),
+        "OpenFolder on missing file must return Err; got: {result:?}"
+    );
+
+    // The download must have been updated with an error message
+    let updated = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == "dl-id-open-folder-test")
+        .expect("item still in db");
+
+    assert!(
+        updated.error.is_some(),
+        "Completed download with missing file must have error set after OpenFolder"
+    );
+    assert!(
+        updated.error.as_deref().unwrap_or("").contains("not found"),
+        "Error message must mention 'not found'; got: {:?}",
+        updated.error
+    );
+}

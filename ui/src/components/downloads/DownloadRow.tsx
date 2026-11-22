@@ -124,7 +124,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     const handleDoubleClick = async () => {
       if (item.status === 'completed') {
         const fullPath = `${item.dir}\\${item.file_name}`;
-        await coreClient.openFile(fullPath);
+        await coreClient.openFile(fullPath, item.id);
       } else if (item.status === 'downloading' || item.status === 'retrying') {
         onPause(item.id);
       } else if (item.status === 'paused' || item.status === 'queued') {
@@ -141,7 +141,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           ? `${item.dir}${item.file_name}`
           : `${item.dir}\\${item.file_name}`
         : item.file_name;
-      await coreClient.revealInFolder(fullPath);
+      await coreClient.revealInFolder(fullPath, item.id);
     };
 
     const handleDragStart = (e: React.DragEvent) => {

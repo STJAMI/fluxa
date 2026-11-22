@@ -2470,6 +2470,7 @@ async fn test_open_folder_open_file_and_rename_by_template_post_action() {
     let res_folder = mgr
         .handle_command(CoreCommand::OpenFolder {
             path: ghost_path.to_str().unwrap().into(),
+            download_id: None,
         })
         .await;
     assert!(
@@ -2480,6 +2481,7 @@ async fn test_open_folder_open_file_and_rename_by_template_post_action() {
     let res_file = mgr
         .handle_command(CoreCommand::OpenFile {
             path: ghost_path.to_str().unwrap().into(),
+            download_id: None,
         })
         .await;
     assert!(
@@ -2494,6 +2496,7 @@ async fn test_open_folder_open_file_and_rename_by_template_post_action() {
     let res_open_file = mgr
         .handle_command(CoreCommand::OpenFile {
             path: test_file.to_str().unwrap().into(),
+            download_id: None,
         })
         .await;
     assert!(res_open_file.is_ok(), "OpenFile on existing file must succeed");
@@ -2501,6 +2504,7 @@ async fn test_open_folder_open_file_and_rename_by_template_post_action() {
     let res_open_folder = mgr
         .handle_command(CoreCommand::OpenFolder {
             path: test_file.to_str().unwrap().into(),
+            download_id: None,
         })
         .await;
     assert!(res_open_folder.is_ok(), "OpenFolder on existing file must succeed");
@@ -2508,6 +2512,7 @@ async fn test_open_folder_open_file_and_rename_by_template_post_action() {
     let res_open_dir = mgr
         .handle_command(CoreCommand::OpenFolder {
             path: tmp.path().to_str().unwrap().into(),
+            download_id: None,
         })
         .await;
     assert!(res_open_dir.is_ok(), "OpenFolder on directory must succeed");
@@ -2625,6 +2630,7 @@ async fn test_completed_download_deleted_from_disk_returns_file_missing_and_mark
     let res_folder = mgr
         .handle_command(CoreCommand::OpenFolder {
             path: target_file.to_str().unwrap().into(),
+            download_id: Some(item.id.clone()),
         })
         .await;
     assert!(res_folder.is_ok());
@@ -2632,6 +2638,7 @@ async fn test_completed_download_deleted_from_disk_returns_file_missing_and_mark
     let res_file = mgr
         .handle_command(CoreCommand::OpenFile {
             path: target_file.to_str().unwrap().into(),
+            download_id: Some(item.id.clone()),
         })
         .await;
     assert!(res_file.is_ok());
@@ -2647,6 +2654,7 @@ async fn test_completed_download_deleted_from_disk_returns_file_missing_and_mark
     let res_deleted_folder = mgr
         .handle_command(CoreCommand::OpenFolder {
             path: target_file.to_str().unwrap().into(),
+            download_id: Some(item.id.clone()),
         })
         .await;
     assert!(res_deleted_folder.is_err(), "OpenFolder on deleted completed file must error");
@@ -2678,6 +2686,7 @@ async fn test_completed_download_deleted_from_disk_returns_file_missing_and_mark
     let res_deleted_file = mgr
         .handle_command(CoreCommand::OpenFile {
             path: target_file.to_str().unwrap().into(),
+            download_id: Some(item.id.clone()),
         })
         .await;
     assert!(res_deleted_file.is_err());
