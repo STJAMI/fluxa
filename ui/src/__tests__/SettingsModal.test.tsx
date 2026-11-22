@@ -4,6 +4,7 @@ import { SettingsModal } from '../components/settings/SettingsModal';
 import { useFluxaStore } from '../store/useFluxaStore';
 import { APP_NAME } from '../lib/brand.gen';
 import { coreClient } from '../lib/coreClient';
+import { NativeHostStatus } from '../lib/types.gen';
 
 describe('SettingsModal', () => {
   beforeEach(async () => {
@@ -94,6 +95,56 @@ describe('SettingsModal', () => {
         max_network_retries: 7,
       })
     );
+
+    dispatchSpy.mockRestore();
+  });
+
+  it('navigates to Browser Integration section and renders Native Host status and install action', async () => {
+    const mockStatus: NativeHostStatus = {
+      registered: true,
+      manifest_path: 'C:\\Users\\user\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.json',
+      host_exe_path: 'C:\\dev\\fluxa\\target\\release\\fluxa-host.exe',
+      host_exists: true,
+      valid: true,
+    };
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockImplementation(async (cmd) => {
+      if (cmd === 'get_native_host_status') {
+        return mockStatus as any;
+      }
+      if (cmd === 'install_firefox_native_host') {
+        return { ...mockStatus, registered: true, valid: true } as any;
+      }
+      return { ok: true } as any;
+    });
+
+    render(<SettingsModal />);
+
+    // 1. Navigation item exists
+    const browserNav = screen.getByRole('button', { name: /Browser Integration/i });
+    expect(browserNav).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(browserNav);
+    });
+
+    // 2. Renders section heading
+    expect(screen.getByText(/Browser Integration \(Firefox\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Native Messaging Bridge/i)).toBeInTheDocument();
+
+    // 3. Displays status badge and paths
+    expect(await screen.findByText(/Installed & Registered/i)).toBeInTheDocument();
+    expect(await screen.findByText(mockStatus.host_exe_path)).toBeInTheDocument();
+
+    // 4. Instructions for Firefox about:debugging
+    expect(screen.getByText(/about:debugging/i)).toBeInTheDocument();
+
+    // 5. Install / Repair button triggers command
+    const installBtn = screen.getByRole('button', { name: /Install \/ Repair Bridge/i });
+    expect(installBtn).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(installBtn);
+    });
+
+    expect(dispatchSpy).toHaveBeenCalledWith('install_firefox_native_host');
 
     dispatchSpy.mockRestore();
   });

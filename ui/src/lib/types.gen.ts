@@ -203,6 +203,14 @@ export interface AppSettings {
   default_post_queue_action?: FinishScheduleAction;
 }
 
+export interface NativeHostStatus {
+  registered: boolean;
+  manifest_path: string;
+  host_exe_path: string;
+  host_exists: boolean;
+  valid: boolean;
+}
+
 export interface DownloadItem {
   id: DownloadId;
   url: string;
@@ -411,6 +419,8 @@ export type CoreCommandMap = {
   open_folder: { payload: { path: string }; result: { ok: boolean } };
   open_file: { payload: { path: string }; result: { ok: boolean } };
   log_client_error: { payload: { message: string; stack?: string }; result: { ok: boolean } };
+  get_native_host_status: { payload?: never; result: NativeHostStatus };
+  install_firefox_native_host: { payload?: never; result: NativeHostStatus };
 };
 
 // Wire representation of CoreCommand sent over Tauri IPC

@@ -11,10 +11,11 @@ import {
   Info,
   FolderOpen,
   Check,
+  Globe,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
-import { AppSettings, ConflictPolicy, ThemeMode } from '../../lib/types.gen';
+import { AppSettings, ConflictPolicy, NativeHostStatus, ThemeMode } from '../../lib/types.gen';
 import { APP_NAME, APP_VERSION } from '../../lib/brand.gen';
 
 export const SettingsModal: React.FC = () => {
@@ -25,12 +26,15 @@ export const SettingsModal: React.FC = () => {
   const setTheme = useFluxaStore((s) => s.setTheme);
   const setCompactDensity = useFluxaStore((s) => s.setCompactDensity);
 
-  const [activeSection, setActiveSection] = useState<'general' | 'connection' | 'appearance' | 'notifications' | 'advanced' | 'about'>('general');
+  const [activeSection, setActiveSection] = useState<'general' | 'connection' | 'appearance' | 'browser' | 'notifications' | 'advanced' | 'about'>('general');
   const [searchQuery, setSearchQuery] = useState('');
   const [localSettings, setLocalSettings] = useState<AppSettings>(settings);
   const [saved, setSaved] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [nativeHostStatus, setNativeHostStatus] = useState<NativeHostStatus | null>(null);
+  const [installingHost, setInstallingHost] = useState(false);
+  const [hostActionMessage, setHostActionMessage] = useState<string | null>(null);
 
   React.useEffect(() => {
     setLocalSettings(settings);
@@ -48,6 +52,12 @@ export const SettingsModal: React.FC = () => {
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [settingsOpen, setSettingsOpen]);
+
+  React.useEffect(() => {
+    if (activeSection === 'browser' && settingsOpen) {
+      coreClient.dispatch('get_native_host_status').then(setNativeHostStatus).catch(() => {});
+    }
+  }, [activeSection, settingsOpen]);
 
   if (!settingsOpen) return null;
 
@@ -96,6 +106,7 @@ export const SettingsModal: React.FC = () => {
     { id: 'general', label: 'General', icon: HardDrive },
     { id: 'connection', label: 'Connection', icon: Network },
     { id: 'appearance', label: 'Appearance', icon: Palette },
+    { id: 'browser', label: 'Browser Integration', icon: Globe },
     { id: 'notifications', label: 'Notifications', icon: Bell },
     { id: 'advanced', label: 'Advanced', icon: Shield },
     { id: 'about', label: 'About', icon: Info },
@@ -425,6 +436,113 @@ export const SettingsModal: React.FC = () => {
                     />
                     <span className="text-content-primary">Reduce animations and motion</span>
                   </label>
+                </div>
+              </div>
+            )}
+
+            {/* Browser Integration Section */}
+            {activeSection === 'browser' && (
+              <div className="space-y-4">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-content-muted">
+                    Browser Integration (Firefox)
+                  </h3>
+                  <p className="text-xs text-content-secondary mt-1">
+                    Connect Firefox to Fluxa for automatic download capture, context menus, and stream sniffing via WebExtension Native Messaging.
+                  </p>
+                </div>
+
+                <div className="glass-card p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h4 className="text-xs font-semibold text-content-primary">Native Messaging Bridge</h4>
+                      <p className="text-[11px] text-content-muted font-mono mt-0.5">com.fluxa.host</p>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 text-[11px] font-semibold rounded-full ${
+                        nativeHostStatus?.valid
+                          ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                          : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                      }`}
+                    >
+                      {nativeHostStatus?.valid ? 'Installed & Registered' : 'Not Registered / Missing'}
+                    </span>
+                  </div>
+
+                  <div className="space-y-2 pt-2 border-t border-border text-xs">
+                    <div>
+                      <span className="text-content-muted block mb-0.5">Host Binary:</span>
+                      <span className="font-mono text-[11px] text-content-secondary break-all bg-surface/50 p-1.5 rounded block border border-border">
+                        {nativeHostStatus?.host_exe_path || 'Not detected'}
+                      </span>
+                    </div>
+
+                    <div>
+                      <span className="text-content-muted block mb-0.5">Manifest JSON:</span>
+                      <span className="font-mono text-[11px] text-content-secondary break-all bg-surface/50 p-1.5 rounded block border border-border">
+                        {nativeHostStatus?.manifest_path || 'Not detected'}
+                      </span>
+                    </div>
+
+                    <div className="flex gap-4 pt-1 text-[11px] text-content-secondary">
+                      <span>
+                        Manifest on disk:{' '}
+                        <strong className={nativeHostStatus?.registered ? 'text-emerald-400' : 'text-amber-400'}>
+                          {nativeHostStatus?.registered ? 'Yes' : 'No'}
+                        </strong>
+                      </span>
+                      <span>
+                        Binary exists:{' '}
+                        <strong className={nativeHostStatus?.host_exists ? 'text-emerald-400' : 'text-amber-400'}>
+                          {nativeHostStatus?.host_exists ? 'Yes' : 'No'}
+                        </strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  {hostActionMessage && (
+                    <div className="text-[11px] p-2 rounded bg-surface/70 border border-border text-content-primary">
+                      {hostActionMessage}
+                    </div>
+                  )}
+
+                  <div className="pt-2 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setInstallingHost(true);
+                        setHostActionMessage(null);
+                        try {
+                          const res = await coreClient.dispatch('install_firefox_native_host');
+                          setNativeHostStatus(res);
+                          setHostActionMessage('Native Messaging Host installed and registered successfully in HKCU.');
+                        } catch (err: any) {
+                          setHostActionMessage(`Installation error: ${err?.message || err}`);
+                        } finally {
+                          setInstallingHost(false);
+                        }
+                      }}
+                      disabled={installingHost}
+                      className="gradient-btn h-8 px-4 text-xs font-semibold rounded-control inline-flex items-center gap-1.5"
+                    >
+                      {installingHost ? 'Installing...' : 'Install / Repair Bridge'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="glass-card p-4 space-y-2">
+                  <h4 className="text-xs font-semibold text-content-primary">Firefox Extension Setup</h4>
+                  <ol className="text-xs text-content-secondary space-y-1.5 list-decimal list-inside">
+                    <li>
+                      In Firefox, open a new tab and navigate to <code className="font-mono text-accent-primary bg-surface/80 px-1 py-0.5 rounded">about:debugging</code>
+                    </li>
+                    <li>Click <strong>"This Firefox"</strong> in the left sidebar.</li>
+                    <li>Click <strong>"Load Temporary Add-on..."</strong> button.</li>
+                    <li>Select the <code className="font-mono text-content-primary">manifest.json</code> inside the <code className="font-mono text-content-primary">extension/firefox/</code> folder.</li>
+                  </ol>
+                  <p className="text-[11px] text-content-muted pt-1">
+                    Once loaded, the Fluxa icon appears in the Firefox toolbar, enabling auto-capture, context menus, and video sniffing.
+                  </p>
                 </div>
               </div>
             )}

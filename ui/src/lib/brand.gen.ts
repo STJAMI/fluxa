@@ -8,7 +8,7 @@ export const BRAND = {
   PART_EXTENSION: ".fluxa-part",
   BACKUP_EXTENSION: ".fluxabak",
   NATIVE_HOST_NAME: "com.fluxa.host",
-  EXTENSION_ID: "fluxa@fluxa.app",
+  EXTENSION_ID: "fluxa-extension@fluxa.app",
 } as const;
 
 export const APP_NAME = BRAND.APP_NAME;
