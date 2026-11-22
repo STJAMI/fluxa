@@ -67,6 +67,7 @@ pub struct CoreManager {
     in_flight_tasks: Arc<Mutex<HashSet<DownloadId>>>,
     pub duplicate_worker_spawns: Arc<std::sync::atomic::AtomicU64>,
     pub ipc_pipe_name_override: Arc<parking_lot::Mutex<Option<String>>>,
+    pub torrent_mgr: Arc<fluxa_torrent::TorrentSessionManager>,
 }
 
 pub static TICKER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -141,7 +142,7 @@ impl CoreManager {
         let (event_tx, _) = broadcast::channel(512);
         let mgr = Arc::new(Self {
             db,
-            data_dir,
+            data_dir: data_dir.clone(),
             portable_mode,
             global_limiter: TokenBucketLimiter::new(initial_limit),
             batcher: EventBatcher::new(),
@@ -166,6 +167,7 @@ impl CoreManager {
             in_flight_tasks: Arc::new(Mutex::new(HashSet::new())),
             duplicate_worker_spawns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ipc_pipe_name_override: Arc::new(parking_lot::Mutex::new(None)),
+            torrent_mgr: Arc::new(fluxa_torrent::TorrentSessionManager::new(data_dir.join("torrents"))),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -485,6 +487,8 @@ impl CoreManager {
                     status: DownloadStatus::Paused,
                     error: None,
                     segments: Vec::new(),
+                    upload_speed_bps: None,
+                    peers: None,
                 });
             }
         }
@@ -792,6 +796,8 @@ impl CoreManager {
                 active: true,
                 speed_bps: prog.speed_bps,
             }],
+            upload_speed_bps: None,
+            peers: None,
         });
     }
 
@@ -971,6 +977,10 @@ impl CoreManager {
                 DownloadKind::Hls
             } else if req.media_type.as_deref() == Some("dash") {
                 DownloadKind::Dash
+            } else if req.media_type.as_deref() == Some("torrent") {
+                DownloadKind::Torrent
+            } else if req.media_type.as_deref() == Some("magnet") {
+                DownloadKind::Magnet
             } else if req.media_type.as_deref() == Some("ytdlp") || req.media_format_id.is_some() {
                 DownloadKind::YtDlp
             } else {
@@ -1012,6 +1022,8 @@ impl CoreManager {
             revision: 0,
             media_type: req.media_type,
             media_format_id: req.media_format_id,
+            upload_speed_bps: None,
+            peers: None,
         };
 
         self.unmark_cancelled_or_deleted(&item.id);
@@ -1251,6 +1263,8 @@ impl CoreManager {
                                 active: true,
                                 speed_bps: 0,
                             }],
+                            upload_speed_bps: None,
+                            peers: None,
                         });
                     },
                 )
@@ -1324,6 +1338,8 @@ impl CoreManager {
                                 active: true,
                                 speed_bps: 0,
                             }],
+                            upload_speed_bps: None,
+                            peers: None,
                         });
                     },
                 )
@@ -1339,6 +1355,80 @@ impl CoreManager {
                         let u = item_for_upsert.lock();
                         item.downloaded = u.downloaded;
                         item.size = u.size.or(item.size);
+                        Err(e)
+                    }
+                }
+            } else if item.kind == DownloadKind::Torrent || item.kind == DownloadKind::Magnet {
+                let out_dir = PathBuf::from(&item.dir);
+                let batcher = self.batcher.clone();
+                let id_for_prog = id.clone();
+                let mgr_tor = Arc::clone(self);
+                let ctrl_tor = ctrl.clone();
+                let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
+                let item_upsert_cb = Arc::clone(&item_for_upsert);
+
+                let res = fluxa_torrent::run_supervised_torrent_download(
+                    &self.torrent_mgr,
+                    &item.url,
+                    &out_dir,
+                    {
+                        let c = ctrl_tor.clone();
+                        let m = mgr_tor.clone();
+                        let cid = id.clone();
+                        move || c.is_paused() || m.is_cancelled_or_deleted(&cid)
+                    },
+                    {
+                        let c = ctrl_tor.clone();
+                        let m = mgr_tor.clone();
+                        let cid = id.clone();
+                        move || c.is_cancelled() || m.is_cancelled_or_deleted(&cid)
+                    },
+                    move |stats| {
+                        if ctrl_tor.is_paused() || ctrl_tor.is_cancelled() {
+                            return;
+                        }
+                        {
+                            let mut u = item_upsert_cb.lock();
+                            u.downloaded = stats.downloaded_bytes;
+                            if stats.total_bytes > 0 {
+                                u.size = Some(stats.total_bytes);
+                            }
+                            u.upload_speed_bps = Some(stats.upload_speed_bps);
+                            u.peers = Some(stats.peers);
+                        }
+                        batcher.record_diff(ProgressDiff {
+                            id: id_for_prog.clone(),
+                            revision: mgr_tor.next_revision(&id_for_prog),
+                            downloaded: stats.downloaded_bytes,
+                            size: if stats.total_bytes > 0 {
+                                Some(stats.total_bytes)
+                            } else {
+                                None
+                            },
+                            speed_bps: stats.speed_bps,
+                            eta_secs: None,
+                            status: DownloadStatus::Downloading,
+                            error: None,
+                            segments: vec![],
+                            upload_speed_bps: Some(stats.upload_speed_bps),
+                            peers: Some(stats.peers),
+                        });
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(total_bytes) => {
+                        item.size = Some(total_bytes);
+                        item.downloaded = total_bytes;
+                        Ok((total_bytes, None))
+                    }
+                    Err(e) => {
+                        let u = item_for_upsert.lock();
+                        item.downloaded = u.downloaded;
+                        item.size = u.size.or(item.size);
+                        item.upload_speed_bps = u.upload_speed_bps;
+                        item.peers = u.peers;
                         Err(e)
                     }
                 }
@@ -1513,6 +1603,8 @@ impl CoreManager {
                             status: DownloadStatus::Downloading,
                             error: None,
                             segments,
+                            upload_speed_bps: None,
+                            peers: None,
                         });
                     },
                     move |segs| {
@@ -1599,6 +1691,8 @@ impl CoreManager {
                     status: target_status,
                     error: None,
                     segments: views,
+                    upload_speed_bps: None,
+                    peers: None,
                 });
                 self.cleanup_worker_on_exit(&id, gen, true);
                 return Ok(());
@@ -1667,6 +1761,8 @@ impl CoreManager {
                         status: DownloadStatus::Retrying,
                         error: item.error.clone(),
                         segments: views,
+                        upload_speed_bps: None,
+                        peers: None,
                     });
 
                     // Exponential backoff: 1s, 2s, 4s, 8s... capped at 30s
@@ -1858,6 +1954,8 @@ impl CoreManager {
                     status: DownloadStatus::Completed,
                     error: None,
                     segments: Vec::new(),
+                    upload_speed_bps: None,
+                    peers: None,
                 });
                 if settings.toast_on_complete {
                     let ext = item
@@ -1910,6 +2008,8 @@ impl CoreManager {
                     status: DownloadStatus::LinkExpired,
                     error: item.error.clone(),
                     segments: Vec::new(),
+                    upload_speed_bps: None,
+                    peers: None,
                 });
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
@@ -1940,6 +2040,8 @@ impl CoreManager {
                     status: DownloadStatus::NeedsDecision,
                     error: item.error.clone(),
                     segments: Vec::new(),
+                    upload_speed_bps: None,
+                    peers: None,
                 });
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
@@ -1979,6 +2081,8 @@ impl CoreManager {
                     status: DownloadStatus::Failed,
                     error: item.error.clone(),
                     segments: Vec::new(),
+                    upload_speed_bps: None,
+                    peers: None,
                 });
                 if let Some(ref qid) = item.queue_id {
                     self.pump_queue(qid);
@@ -2187,6 +2291,8 @@ impl CoreManager {
                 status: DownloadStatus::Paused,
                 error: None,
                 segments: views,
+                upload_speed_bps: None,
+                peers: None,
             });
         }
         Ok(())
@@ -2253,6 +2359,8 @@ impl CoreManager {
                 status: DownloadStatus::Queued,
                 error: None,
                 segments: views,
+                upload_speed_bps: None,
+                peers: None,
             });
         }
         Ok(())
@@ -2310,6 +2418,8 @@ impl CoreManager {
                             status: DownloadStatus::Queued,
                             error: None,
                             segments: Vec::new(),
+                            upload_speed_bps: None,
+                            peers: None,
                         });
                         return Ok(());
                     }
@@ -2446,6 +2556,8 @@ impl CoreManager {
                                 status: DownloadStatus::Paused,
                                 error: None,
                                 segments: Vec::new(),
+                                upload_speed_bps: None,
+                                peers: None,
                             });
                         }
                     }

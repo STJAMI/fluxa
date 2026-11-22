@@ -565,6 +565,8 @@ fn test_08_sqlite_persistence_across_restart() {
             revision: 0,
             media_type: None,
             media_format_id: None,
+            upload_speed_bps: None,
+            peers: None,
         };
         db.upsert_download(&item, None).unwrap();
         db.save_segments(&test_id, &[seg1.clone(), seg2.clone()])
@@ -620,6 +622,8 @@ async fn test_09_batched_progress_events_and_coalescing() {
             status: DownloadStatus::Downloading,
             error: None,
             segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
         });
     }
     let flushed = batcher.flush_batch().expect("batch must not be empty");
@@ -781,6 +785,8 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
         revision: 0,
         media_type: None,
         media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
     };
     db.upsert_download(&item, None).unwrap();
     db.save_segments(
@@ -1282,6 +1288,8 @@ fn test_23_worker_path_update_cannot_replace_nonzero_speed_with_zero() {
         status: DownloadStatus::Downloading,
         error: None,
         segments: Vec::new(),
+        upload_speed_bps: None,
+        peers: None,
     });
 
     // 2. Worker path reports updated bytes with speed 0
@@ -1295,6 +1303,8 @@ fn test_23_worker_path_update_cannot_replace_nonzero_speed_with_zero() {
         status: DownloadStatus::Downloading,
         error: None,
         segments: Vec::new(),
+        upload_speed_bps: None,
+        peers: None,
     });
 
     let Some(CoreEvent::ProgressBatch(batch)) = batcher.flush_batch() else {
@@ -2191,6 +2201,8 @@ async fn test_startup_logging_outputs_per_row_summary_and_reconciliation() {
             page_url: None,
             media_type: None,
             media_format_id: None,
+            upload_speed_bps: None,
+            peers: None,
         };
         db.upsert_download(&item, None).unwrap();
     }
@@ -2342,6 +2354,8 @@ fn test_safe_upsert_download_drops_writes_for_cancelled_ids() {
         page_url: None,
         media_type: None,
         media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
     };
 
     // Mark cancelled
@@ -2651,6 +2665,8 @@ async fn test_completed_download_deleted_from_disk_returns_file_missing_and_mark
         revision: 1,
         media_type: None,
         media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
     };
     mgr.db.upsert_download(&item, None).unwrap();
 
@@ -2994,6 +3010,86 @@ async fn test_hls_and_dash_media_type_dispatch_and_pause_preservation() {
 
     let item_dash = mgr.add_download(dash_req).await.unwrap();
     assert_eq!(item_dash.kind, fluxa_common::DownloadKind::Dash, "media_type 'dash' must set DownloadKind::Dash");
+}
+
+#[tokio::test]
+async fn test_torrent_and_magnet_dispatch_and_pause_preservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // 1. Add magnet download
+    let magnet_req = AddDownloadRequest {
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu".into(),
+        mirrors: vec![],
+        file_name: Some("Ubuntu".into()),
+        dir: Some(tmp.path().to_string_lossy().to_string()),
+        category_id: Some("cat-torrents".into()),
+        queue_id: Some("main".into()),
+        max_connections: Some(1),
+        speed_limit_bps: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        cookies: None,
+        auth: None,
+        proxy: None,
+        ignore_tls_errors: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        conflict_policy: ConflictPolicy::Overwrite,
+        start_mode: StartMode::SaveForLater,
+        post_action: Default::default(),
+        media_type: None,
+        media_format_id: None,
+        subtitle_langs: None,
+        audio_only_format: None,
+        selected_file_indices: None,
+        sequential_torrent: None,
+        tags: vec![],
+        notes: None,
+        page_url: None,
+        known_size: None,
+    };
+
+    let item_magnet = mgr.add_download(magnet_req).await.unwrap();
+    assert_eq!(item_magnet.kind, fluxa_common::DownloadKind::Magnet, "magnet URI must classify as DownloadKind::Magnet");
+
+    // 2. Add .torrent download
+    let torrent_req = AddDownloadRequest {
+        url: "http://127.0.0.1:9999/files/sample.torrent".into(),
+        mirrors: vec![],
+        file_name: Some("sample.torrent".into()),
+        dir: Some(tmp.path().to_string_lossy().to_string()),
+        category_id: Some("cat-torrents".into()),
+        queue_id: Some("main".into()),
+        max_connections: Some(1),
+        speed_limit_bps: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        cookies: None,
+        auth: None,
+        proxy: None,
+        ignore_tls_errors: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        conflict_policy: ConflictPolicy::Overwrite,
+        start_mode: StartMode::SaveForLater,
+        post_action: Default::default(),
+        media_type: None,
+        media_format_id: None,
+        subtitle_langs: None,
+        audio_only_format: None,
+        selected_file_indices: None,
+        sequential_torrent: None,
+        tags: vec![],
+        notes: None,
+        page_url: None,
+        known_size: None,
+    };
+
+    let item_torrent = mgr.add_download(torrent_req).await.unwrap();
+    assert_eq!(item_torrent.kind, fluxa_common::DownloadKind::Torrent, ".torrent URL must classify as DownloadKind::Torrent");
 }
 
 

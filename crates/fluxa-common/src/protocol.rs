@@ -25,6 +25,10 @@ pub struct ProgressDiff {
     pub status: DownloadStatus,
     pub error: Option<String>,
     pub segments: Vec<SegmentView>,
+    #[serde(default)]
+    pub upload_speed_bps: Option<u64>,
+    #[serde(default)]
+    pub peers: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

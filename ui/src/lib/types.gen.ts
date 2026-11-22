@@ -282,6 +282,8 @@ export interface DownloadItem {
   revision?: number;
   media_type?: string | null;
   media_format_id?: string | null;
+  upload_speed_bps?: number | null;
+  peers?: number | null;
 }
 
 export interface AddDownloadRequest {
@@ -327,6 +329,8 @@ export interface ProgressDiff {
   status: DownloadStatus;
   error?: string | null;
   segments: SegmentView[];
+  upload_speed_bps?: number | null;
+  peers?: number | null;
 }
 
 export interface ProgressBatchPayload {

@@ -92,6 +92,8 @@ mod tests {
             status: DownloadStatus::Downloading,
             error: None,
             segments: vec![],
+            upload_speed_bps: None,
+            peers: None,
         };
 
         let diff_new = ProgressDiff {
@@ -104,6 +106,8 @@ mod tests {
             status: DownloadStatus::Downloading,
             error: None,
             segments: vec![],
+            upload_speed_bps: None,
+            peers: None,
         };
 
         // Monotonic ordering verification

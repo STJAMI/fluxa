@@ -85,6 +85,7 @@ dirs = "7.0.0"
 tempfile = "3.27.0"
 rand = "0.8.8"
 fastrand = "2.5.0"
+librqbit = { version = "9.1.0", default-features = false, features = ["default-tls"] }
 
 winreg = "0.56.0"
 windows-sys = { version = "0.61.2", features = [

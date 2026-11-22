@@ -329,6 +329,10 @@ pub struct DownloadItem {
     pub media_type: Option<String>,
     #[serde(default)]
     pub media_format_id: Option<String>,
+    #[serde(default)]
+    pub upload_speed_bps: Option<u64>,
+    #[serde(default)]
+    pub peers: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

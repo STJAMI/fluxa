@@ -262,6 +262,8 @@ async fn test_open_folder_with_download_id_marks_file_missing() {
         revision: 0,
         media_type: None,
         media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
     };
 
     mgr.db.upsert_download(&item, None).expect("insert completed item");

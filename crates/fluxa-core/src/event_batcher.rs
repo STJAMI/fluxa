@@ -160,6 +160,8 @@ mod tests {
                 status: DownloadStatus::Downloading,
                 error: None,
                 segments: Vec::new(),
+                upload_speed_bps: None,
+                peers: None,
             });
         }
 
@@ -186,6 +188,8 @@ mod tests {
             status: DownloadStatus::Downloading,
             error: None,
             segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
         });
 
         // Record a non-downloading diff for the same download with nonzero speed/eta
@@ -199,6 +203,8 @@ mod tests {
             status: DownloadStatus::Paused,
             error: None,
             segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
         });
 
         let Some(CoreEvent::ProgressBatch(batch)) = batcher.flush_batch() else {
@@ -220,6 +226,8 @@ mod tests {
             status: DownloadStatus::Completed,
             error: None,
             segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
         });
 
         let Some(CoreEvent::ProgressBatch(batch2)) = batcher.flush_batch() else {
@@ -245,6 +253,8 @@ mod tests {
             status: DownloadStatus::Downloading,
             error: None,
             segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
         });
         let Some(CoreEvent::ProgressBatch(batch)) = batcher.flush_batch() else {
             panic!("expected ProgressBatch");
@@ -281,6 +291,8 @@ mod tests {
             status: DownloadStatus::Downloading,
             error: None,
             segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
         });
         let _ = batcher.flush_batch();
 
@@ -299,6 +311,8 @@ mod tests {
             status: DownloadStatus::Downloading,
             error: None,
             segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
         });
 
         // Batcher must NOT resurrect dl-1 or emit a diff for it!

@@ -4,14 +4,210 @@
 //! Blueprint §4.6 & Phase 6.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 use fluxa_common::{FluxaError, FluxaResult, ProxyConfig, TorrentFileEntry};
 use fluxa_engine::{build_http_client, HttpClientOptions};
+use librqbit::api::TorrentIdOrHash;
+use librqbit::{AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use url::Url;
+
+pub type ManagedTorrentHandle = Arc<ManagedTorrent>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TorrentLiveStats {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub upload_speed_bps: u64,
+    pub peers: u32,
+    pub finished: bool,
+    pub file_progress: Vec<u64>,
+}
+
+#[derive(Clone)]
+pub struct TorrentSessionManager {
+    default_output_dir: PathBuf,
+    session: Arc<RwLock<Option<Arc<Session>>>>,
+}
+
+impl TorrentSessionManager {
+    pub fn new(default_output_dir: PathBuf) -> Self {
+        Self {
+            default_output_dir,
+            session: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub async fn get_or_init_session(
+        &self,
+        custom_output_dir: Option<&Path>,
+    ) -> FluxaResult<Arc<Session>> {
+        let mut guard = self.session.write().await;
+        if let Some(ref s) = *guard {
+            return Ok(Arc::clone(s));
+        }
+
+        let out_dir = custom_output_dir
+            .unwrap_or(&self.default_output_dir)
+            .to_path_buf();
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            return Err(FluxaError::Io(format!(
+                "Failed to create torrent download dir: {e}"
+            )));
+        }
+
+        let opts = SessionOptions::default();
+
+        let session = Session::new_with_opts(out_dir, opts)
+            .await
+            .map_err(|e| FluxaError::Protocol(format!("Failed to initialize BitTorrent session: {e}")))?;
+
+        *guard = Some(Arc::clone(&session));
+        Ok(session)
+    }
+
+    pub async fn add_magnet(
+        &self,
+        magnet_uri: &str,
+        output_folder: &Path,
+    ) -> FluxaResult<ManagedTorrentHandle> {
+        let session = self.get_or_init_session(Some(output_folder)).await?;
+        let mut opts = AddTorrentOptions::default();
+        opts.output_folder = Some(output_folder.to_string_lossy().to_string());
+
+        let res = session
+            .add_torrent(AddTorrent::Url(magnet_uri.into()), Some(opts))
+            .await
+            .map_err(|e| FluxaError::Protocol(format!("Failed to add magnet to session: {e}")))?;
+
+        res.into_handle()
+            .ok_or_else(|| FluxaError::Protocol("Magnet did not return torrent handle".into()))
+    }
+
+    pub async fn add_torrent_file(
+        &self,
+        torrent_path: &Path,
+        output_folder: &Path,
+    ) -> FluxaResult<ManagedTorrentHandle> {
+        let session = self.get_or_init_session(Some(output_folder)).await?;
+        let bytes = std::fs::read(torrent_path)
+            .map_err(|e| FluxaError::Io(format!("Failed to read .torrent file: {e}")))?;
+
+        let mut opts = AddTorrentOptions::default();
+        opts.output_folder = Some(output_folder.to_string_lossy().to_string());
+
+        let res = session
+            .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
+            .await
+            .map_err(|e| FluxaError::Protocol(format!("Failed to add .torrent to session: {e}")))?;
+
+        res.into_handle()
+            .ok_or_else(|| FluxaError::Protocol("Torrent did not return torrent handle".into()))
+    }
+
+    pub fn get_stats(&self, handle: &ManagedTorrentHandle) -> TorrentLiveStats {
+        let s = handle.stats();
+        let (speed_bps, upload_speed_bps, peers) = if let Some(ref l) = s.live {
+            let down = l.download_speed.as_bytes();
+            let up = l.upload_speed.as_bytes();
+            let p_count = l.snapshot.peer_stats.live;
+            (down, up, p_count)
+        } else {
+            (0, 0, 0)
+        };
+
+        TorrentLiveStats {
+            downloaded_bytes: s.progress_bytes,
+            total_bytes: s.total_bytes,
+            speed_bps,
+            upload_speed_bps,
+            peers,
+            finished: s.finished,
+            file_progress: s.file_progress,
+        }
+    }
+
+    pub async fn pause_torrent(&self, handle: &ManagedTorrentHandle) -> FluxaResult<()> {
+        let session = self.get_or_init_session(None).await?;
+        session
+            .pause(handle)
+            .await
+            .map_err(|e| FluxaError::Protocol(format!("Failed to pause torrent: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn unpause_torrent(&self, handle: &ManagedTorrentHandle) -> FluxaResult<()> {
+        let session = self.get_or_init_session(None).await?;
+        session
+            .unpause(handle)
+            .await
+            .map_err(|e| FluxaError::Protocol(format!("Failed to unpause torrent: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn delete_torrent(
+        &self,
+        handle: &ManagedTorrentHandle,
+        delete_files: bool,
+    ) -> FluxaResult<()> {
+        let session = self.get_or_init_session(None).await?;
+        session
+            .delete(TorrentIdOrHash::Hash(handle.info_hash()), delete_files)
+            .await
+            .map_err(|e| FluxaError::Protocol(format!("Failed to delete torrent: {e}")))?;
+        Ok(())
+    }
+}
+
+pub async fn run_supervised_torrent_download<F1, F2, F3>(
+    session_mgr: &TorrentSessionManager,
+    url_or_path: &str,
+    output_dir: &Path,
+    is_paused: F1,
+    is_cancelled: F2,
+    mut on_progress: F3,
+) -> FluxaResult<u64>
+where
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(TorrentLiveStats) + Send,
+{
+    let handle = if url_or_path.starts_with("magnet:") {
+        session_mgr.add_magnet(url_or_path, output_dir).await?
+    } else {
+        let p = Path::new(url_or_path);
+        session_mgr.add_torrent_file(p, output_dir).await?
+    };
+
+    let mut last_bytes;
+
+    loop {
+        if is_paused() {
+            let _ = session_mgr.pause_torrent(&handle).await;
+            return Err(FluxaError::Cancelled);
+        }
+        if is_cancelled() {
+            let _ = session_mgr.delete_torrent(&handle, false).await;
+            return Err(FluxaError::Cancelled);
+        }
+
+        let stats = session_mgr.get_stats(&handle);
+        last_bytes = stats.downloaded_bytes;
+        on_progress(stats.clone());
+
+        if stats.finished {
+            return Ok(stats.total_bytes.max(last_bytes));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MagnetSpec {
@@ -516,5 +712,29 @@ mod tests {
 
         let scheduled = schedule_pieces_for_selected_files(&meta, &[0], true);
         assert_eq!(scheduled, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn test_librqbit_session_manager_add_and_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let piece_data = b"0123456789abcdef0123";
+        let mut sha = Sha1::new();
+        sha.update(piece_data);
+        let p_hash: [u8; 20] = sha.finalize().into();
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi20e4:name8:test.bin12:piece lengthi20e6:pieces20:");
+        raw.extend_from_slice(&p_hash);
+        raw.extend_from_slice(b"ee");
+
+        let torrent_path = dir.path().join("test.torrent");
+        std::fs::write(&torrent_path, raw).unwrap();
+
+        let mgr = TorrentSessionManager::new(dir.path().to_path_buf());
+        let handle = mgr.add_torrent_file(&torrent_path, dir.path()).await.unwrap();
+        let stats = mgr.get_stats(&handle);
+        assert_eq!(stats.downloaded_bytes, 0);
+        assert_eq!(stats.total_bytes, 20);
+        assert!(!stats.finished);
     }
 }

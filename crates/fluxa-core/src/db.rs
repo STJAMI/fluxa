@@ -889,6 +889,8 @@ impl StorageDb {
                     revision: 0,
                     media_type: r.get(31)?,
                     media_format_id: r.get(32)?,
+                    upload_speed_bps: None,
+                    peers: None,
                 })
             })
             .map_err(|e| FluxaError::Database(e.to_string()))?;
@@ -1337,6 +1339,8 @@ mod tests {
             revision: 0,
             media_type: None,
             media_format_id: None,
+            upload_speed_bps: None,
+            peers: None,
         };
 
         db.upsert_download(&item, Some("auth=tok123")).unwrap();
