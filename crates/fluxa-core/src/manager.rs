@@ -70,6 +70,7 @@ pub struct CoreManager {
     pub duplicate_worker_spawns: Arc<std::sync::atomic::AtomicU64>,
     pub ipc_pipe_name_override: Arc<parking_lot::Mutex<Option<String>>>,
     pub torrent_mgr: Arc<fluxa_torrent::TorrentSessionManager>,
+    pub downloads: Arc<parking_lot::RwLock<HashMap<DownloadId, DownloadItem>>>,
 }
 
 pub static TICKER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -142,6 +143,12 @@ impl CoreManager {
             None
         };
         let (event_tx, _) = broadcast::channel(512);
+        let initial_downloads: HashMap<DownloadId, DownloadItem> = db
+            .list_downloads()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.id.clone(), d))
+            .collect();
         let mgr = Arc::new(Self {
             db,
             data_dir: data_dir.clone(),
@@ -170,6 +177,7 @@ impl CoreManager {
             duplicate_worker_spawns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ipc_pipe_name_override: Arc::new(parking_lot::Mutex::new(None)),
             torrent_mgr: Arc::new(fluxa_torrent::TorrentSessionManager::new(data_dir.join("torrents"))),
+            downloads: Arc::new(parking_lot::RwLock::new(initial_downloads)),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -717,6 +725,7 @@ impl CoreManager {
                 item.created_at = cur.created_at;
             }
         }
+        self.downloads.write().insert(item.id.clone(), item.clone());
         self.db.upsert_download(&item, cookies)
     }
 
@@ -735,6 +744,7 @@ impl CoreManager {
             }
         }
         item.revision = self.next_revision(&item.id);
+        self.downloads.write().insert(item.id.clone(), item.clone());
         self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
     }
 
@@ -1547,12 +1557,23 @@ impl CoreManager {
                         };
                         {
                             let mut u = item_upsert_cb.lock();
-                            u.downloaded = effective_downloaded;
-                            if effective_size.is_some() {
-                                u.size = effective_size;
+                            u.downloaded = u.downloaded.max(effective_downloaded);
+                            if let Some(s) = effective_size {
+                                u.size = Some(u.size.unwrap_or(0).max(s));
                             }
                             u.upload_speed_bps = Some(stats.upload_speed_bps);
                             u.peers = Some(stats.peers);
+                        }
+                        {
+                            let mut d_map = mgr_tor.downloads.write();
+                            if let Some(d) = d_map.get_mut(&id_for_prog) {
+                                d.downloaded = d.downloaded.max(effective_downloaded);
+                                if let Some(s) = effective_size {
+                                    d.size = Some(d.size.unwrap_or(0).max(s));
+                                }
+                                d.upload_speed_bps = Some(stats.upload_speed_bps);
+                                d.peers = Some(stats.peers);
+                            }
                         }
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
@@ -2475,12 +2496,14 @@ impl CoreManager {
                 w.ctrl.pause();
             }
         }
-        if let Some(mut item) = self
-            .db
-            .list_downloads()?
-            .into_iter()
-            .find(|d| &d.id == id)
-        {
+        let in_memory_item = self.downloads.read().get(id).cloned();
+        if let Some(mut item) = in_memory_item.or_else(|| {
+            self.db
+                .list_downloads()
+                .ok()?
+                .into_iter()
+                .find(|d| &d.id == id)
+        }) {
             if self.is_cancelled_or_deleted(id) {
                 return Ok(());
             }
@@ -2491,6 +2514,7 @@ impl CoreManager {
             item.status = DownloadStatus::Paused;
             item.speed_bps = 0;
             item.eta_secs = None;
+            self.downloads.write().insert(id.clone(), item.clone());
             self.safe_upsert_download(&item, None)?;
             self.emit_upserted(item.clone());
             let views: Vec<SegmentView> = if !segs.is_empty() {
@@ -2543,12 +2567,14 @@ impl CoreManager {
                 w.ctrl.pause();
             }
         }
-        if let Some(mut item) = self
-            .db
-            .list_downloads()?
-            .into_iter()
-            .find(|d| &d.id == id)
-        {
+        let in_memory_item = self.downloads.read().get(id).cloned();
+        if let Some(mut item) = in_memory_item.or_else(|| {
+            self.db
+                .list_downloads()
+                .ok()?
+                .into_iter()
+                .find(|d| &d.id == id)
+        }) {
             if self.is_cancelled_or_deleted(id) {
                 return Ok(());
             }

@@ -344,10 +344,15 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               updatedDownloads = { ...updatedDownloads };
               changed = true;
             }
-            const safeDownloaded =
-              diff.downloaded === 0 && current.downloaded > 0 && diff.status !== 'failed'
-                ? current.downloaded
-                : diff.downloaded;
+            let safeDownloaded = diff.downloaded;
+            const isDownloadingOrPaused =
+              (current.status === 'downloading' || current.status === 'paused') &&
+              (diff.status === 'downloading' || diff.status === 'paused');
+            if (isDownloadingOrPaused && diff.status !== 'failed') {
+              safeDownloaded = Math.max(current.downloaded, diff.downloaded);
+            } else if (diff.downloaded === 0 && current.downloaded > 0 && diff.status !== 'failed') {
+              safeDownloaded = current.downloaded;
+            }
             updatedDownloads[diff.id] = {
               ...current,
               downloaded: safeDownloaded,
@@ -451,7 +456,19 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
                 diffs: pendingDiffs.diffs.filter((d) => d.id !== item.id),
               };
             }
-            const updatedDownloads = { ...state.downloads, [item.id]: { ...item } };
+            let safeDownloaded = item.downloaded;
+            if (current) {
+              const isDownloadingOrPaused =
+                (current.status === 'downloading' || current.status === 'paused') &&
+                (item.status === 'downloading' || item.status === 'paused');
+              if (isDownloadingOrPaused && item.status !== 'failed') {
+                safeDownloaded = Math.max(current.downloaded, item.downloaded);
+              } else if (item.downloaded === 0 && current.downloaded > 0 && item.status !== 'failed') {
+                safeDownloaded = current.downloaded;
+              }
+            }
+            const nextItem = { ...item, downloaded: safeDownloaded };
+            const updatedDownloads = { ...state.downloads, [item.id]: nextItem };
             const updatedIds = state.downloadIds.includes(item.id)
               ? state.downloadIds
               : [item.id, ...state.downloadIds];

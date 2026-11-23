@@ -268,7 +268,7 @@ where
         session_mgr.add_torrent_file(p, output_dir).await?
     };
 
-    let mut last_bytes;
+    let mut max_downloaded_bytes: u64 = 0;
 
     loop {
         if is_paused() {
@@ -281,13 +281,14 @@ where
         }
 
         let mut stats = session_mgr.get_stats(&handle);
-        last_bytes = stats.downloaded_bytes;
+        max_downloaded_bytes = max_downloaded_bytes.max(stats.downloaded_bytes);
+        stats.downloaded_bytes = max_downloaded_bytes;
 
         let is_finished = stats.finished
             || (stats.total_bytes > 0 && stats.downloaded_bytes >= stats.total_bytes);
         if is_finished {
             stats.finished = true;
-            stats.downloaded_bytes = stats.total_bytes.max(last_bytes);
+            stats.downloaded_bytes = stats.total_bytes.max(max_downloaded_bytes);
             on_progress(stats.clone());
             return Ok(stats.downloaded_bytes);
         }
