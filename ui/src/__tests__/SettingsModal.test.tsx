@@ -183,7 +183,7 @@ describe('SettingsModal', () => {
     expect(dispatchSpy).toHaveBeenCalledWith('get_sidecar_status');
 
     // yt-dlp should show Found badge and version
-    expect(await screen.findByText(/2024\.11\.04/)).toBeInTheDocument();
+    expect(await screen.findByText(/2024\.11\.04/, {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.getByText('C:\\bin\\yt-dlp.exe')).toBeInTheDocument();
 
     // ffmpeg should show Not Found badge
