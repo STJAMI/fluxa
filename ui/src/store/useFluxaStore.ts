@@ -344,9 +344,13 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               updatedDownloads = { ...updatedDownloads };
               changed = true;
             }
+            const safeDownloaded =
+              diff.downloaded === 0 && current.downloaded > 0 && diff.status !== 'failed'
+                ? current.downloaded
+                : diff.downloaded;
             updatedDownloads[diff.id] = {
               ...current,
-              downloaded: diff.downloaded,
+              downloaded: safeDownloaded,
               size: diff.size !== undefined ? diff.size : current.size,
               speed_bps: diff.speed_bps,
               eta_secs: diff.eta_secs,

@@ -1495,6 +1495,8 @@ impl CoreManager {
                 let id_for_prog = id.clone();
                 let mgr_tor = Arc::clone(self);
                 let ctrl_tor = ctrl.clone();
+                let initial_downloaded = item.downloaded;
+                let initial_size = item.size;
                 let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
                 let item_upsert_cb = Arc::clone(&item_for_upsert);
 
@@ -1533,11 +1535,21 @@ impl CoreManager {
                                 mgr_tor.emit_upserted(db_item);
                             }
                         }
+                        let effective_downloaded = if stats.downloaded_bytes == 0 && initial_downloaded > 0 {
+                            initial_downloaded
+                        } else {
+                            stats.downloaded_bytes
+                        };
+                        let effective_size = if stats.total_bytes > 0 {
+                            Some(stats.total_bytes)
+                        } else {
+                            initial_size
+                        };
                         {
                             let mut u = item_upsert_cb.lock();
-                            u.downloaded = stats.downloaded_bytes;
-                            if stats.total_bytes > 0 {
-                                u.size = Some(stats.total_bytes);
+                            u.downloaded = effective_downloaded;
+                            if effective_size.is_some() {
+                                u.size = effective_size;
                             }
                             u.upload_speed_bps = Some(stats.upload_speed_bps);
                             u.peers = Some(stats.peers);
@@ -1545,12 +1557,8 @@ impl CoreManager {
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
                             revision: mgr_tor.next_revision(&id_for_prog),
-                            downloaded: stats.downloaded_bytes,
-                            size: if stats.total_bytes > 0 {
-                                Some(stats.total_bytes)
-                            } else {
-                                None
-                            },
+                            downloaded: effective_downloaded,
+                            size: effective_size,
                             speed_bps: stats.speed_bps,
                             eta_secs: None,
                             status: if stats.finished {
@@ -1579,8 +1587,12 @@ impl CoreManager {
                     Err(e) => {
                         let u = item_for_upsert.lock();
                         item.file_name = u.file_name.clone();
-                        item.downloaded = u.downloaded;
-                        item.size = u.size.or(item.size);
+                        item.downloaded = if u.downloaded > 0 {
+                            u.downloaded
+                        } else {
+                            initial_downloaded.max(item.downloaded)
+                        };
+                        item.size = u.size.or(initial_size).or(item.size);
                         item.upload_speed_bps = u.upload_speed_bps;
                         item.peers = u.peers;
                         Err(e)
