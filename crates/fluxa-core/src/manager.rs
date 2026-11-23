@@ -2496,62 +2496,66 @@ impl CoreManager {
                 w.ctrl.pause();
             }
         }
-        let in_memory_item = self.downloads.read().get(id).cloned();
-        if let Some(mut item) = in_memory_item.or_else(|| {
-            self.db
-                .list_downloads()
-                .ok()?
-                .into_iter()
-                .find(|d| &d.id == id)
-        }) {
-            if self.is_cancelled_or_deleted(id) {
-                return Ok(());
+        let in_memory = self.downloads.read().get(id).cloned();
+        let db_item = self.db.list_downloads().ok().and_then(|all| all.into_iter().find(|d| &d.id == id));
+        let mut item = match (in_memory, db_item) {
+            (Some(mut mem), Some(db)) => {
+                mem.downloaded = mem.downloaded.max(db.downloaded);
+                mem.size = mem.size.or(db.size);
+                mem
             }
-            let segs = self.db.load_segments(id).unwrap_or_default();
-            if !segs.is_empty() {
-                item.downloaded = segs.iter().map(|s| s.downloaded).sum();
-            }
-            item.status = DownloadStatus::Paused;
-            item.speed_bps = 0;
-            item.eta_secs = None;
-            self.downloads.write().insert(id.clone(), item.clone());
-            self.safe_upsert_download(&item, None)?;
-            self.emit_upserted(item.clone());
-            let views: Vec<SegmentView> = if !segs.is_empty() {
-                segs.iter()
-                    .map(|s| SegmentView {
-                        idx: s.idx,
-                        start: s.start,
-                        end: s.end,
-                        downloaded: s.downloaded,
-                        active: false,
-                        speed_bps: 0,
-                    })
-                    .collect()
-            } else {
-                vec![fluxa_common::SegmentView {
-                    idx: 0,
-                    start: 0,
-                    end: item.size.unwrap_or(item.downloaded),
-                    downloaded: item.downloaded,
+            (Some(mem), None) => mem,
+            (None, Some(db)) => db,
+            (None, None) => return Ok(()),
+        };
+
+        if self.is_cancelled_or_deleted(id) {
+            return Ok(());
+        }
+        let segs = self.db.load_segments(id).unwrap_or_default();
+        if !segs.is_empty() {
+            item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+        }
+        item.status = DownloadStatus::Paused;
+        item.speed_bps = 0;
+        item.eta_secs = None;
+        self.downloads.write().insert(id.clone(), item.clone());
+        self.safe_upsert_download(&item, None)?;
+        self.emit_upserted(item.clone());
+        let views: Vec<SegmentView> = if !segs.is_empty() {
+            segs.iter()
+                .map(|s| SegmentView {
+                    idx: s.idx,
+                    start: s.start,
+                    end: s.end,
+                    downloaded: s.downloaded,
                     active: false,
                     speed_bps: 0,
-                }]
-            };
-            self.batcher.record_diff(ProgressDiff {
-                id: id.clone(),
-                revision: self.next_revision(id),
+                })
+                .collect()
+        } else {
+            vec![fluxa_common::SegmentView {
+                idx: 0,
+                start: 0,
+                end: item.size.unwrap_or(item.downloaded),
                 downloaded: item.downloaded,
-                size: item.size,
+                active: false,
                 speed_bps: 0,
-                eta_secs: None,
-                status: DownloadStatus::Paused,
-                error: None,
-                segments: views,
-                upload_speed_bps: None,
-                peers: None,
-            });
-        }
+            }]
+        };
+        self.batcher.record_diff(ProgressDiff {
+            id: id.clone(),
+            revision: self.next_revision(id),
+            downloaded: item.downloaded,
+            size: item.size,
+            speed_bps: 0,
+            eta_secs: None,
+            status: DownloadStatus::Paused,
+            error: None,
+            segments: views,
+            upload_speed_bps: None,
+            peers: None,
+        });
         Ok(())
     }
 
@@ -2567,14 +2571,18 @@ impl CoreManager {
                 w.ctrl.pause();
             }
         }
-        let in_memory_item = self.downloads.read().get(id).cloned();
-        if let Some(mut item) = in_memory_item.or_else(|| {
-            self.db
-                .list_downloads()
-                .ok()?
-                .into_iter()
-                .find(|d| &d.id == id)
-        }) {
+        let in_memory = self.downloads.read().get(id).cloned();
+        let db_item = self.db.list_downloads().ok().and_then(|all| all.into_iter().find(|d| &d.id == id));
+        let mut item = match (in_memory, db_item) {
+            (Some(mut mem), Some(db)) => {
+                mem.downloaded = mem.downloaded.max(db.downloaded);
+                mem.size = mem.size.or(db.size);
+                mem
+            }
+            (Some(mem), None) => mem,
+            (None, Some(db)) => db,
+            (None, None) => return Ok(()),
+        };
             if self.is_cancelled_or_deleted(id) {
                 return Ok(());
             }
@@ -2621,7 +2629,6 @@ impl CoreManager {
                 upload_speed_bps: None,
                 peers: None,
             });
-        }
         Ok(())
     }
 

@@ -3895,3 +3895,176 @@ async fn test_torrent_pause_resume_preserves_downloaded_without_zero_flicker() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_torrent_pause_monotonic_downloaded_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    let id = "test-tor-monotonic-pause".to_string();
+    let item = DownloadItem {
+        id: id.clone(),
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=BigBuckBunny".into(),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "BigBuckBunny".into(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(1_000_000_000),
+        downloaded: 400_000_000,
+        status: DownloadStatus::Downloading,
+        kind: DownloadKind::Torrent,
+        mode: StreamMode::Single,
+        category_id: "cat-torrents".into(),
+        queue_id: None,
+        max_connections: 8,
+        speed_limit_bps: None,
+        speed_bps: 10_000_000,
+        eta_secs: Some(60),
+        created_at: 1000,
+        completed_at: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: Some("torrent".into()),
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.safe_upsert_download(&item, None).unwrap();
+
+    // Advance in-memory progress to 428 MB
+    // On the old code, self.downloads does not exist on CoreManager
+    {
+        let mut d_map = mgr.downloads.write();
+        if let Some(d) = d_map.get_mut(&id) {
+            d.downloaded = 428_000_000;
+        }
+    }
+
+    let mut rx = mgr.subscribe_events();
+    mgr.pause_download(&id).unwrap();
+
+    let mut paused_downloaded = 0;
+    while let Ok(evt) = rx.try_recv() {
+        if let CoreEvent::DownloadUpserted(d) = evt {
+            if d.id == id {
+                paused_downloaded = d.downloaded;
+                assert_eq!(d.status, DownloadStatus::Paused);
+            }
+        }
+    }
+
+    assert_eq!(
+        paused_downloaded, 428_000_000,
+        "pause_download must use latest in-memory monotonic downloaded (428 MB), never stale DB (400 MB)"
+    );
+}
+
+#[tokio::test]
+async fn test_delete_download_completed_file_already_deleted_from_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    let id = "test-completed-del".to_string();
+    let file_path = tmp.path().join("test_done.iso");
+    assert!(!file_path.exists());
+
+    let item = DownloadItem {
+        id: id.clone(),
+        url: "https://example.com/test_done.iso".into(),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "test_done.iso".into(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(50_000_000),
+        downloaded: 50_000_000,
+        status: DownloadStatus::Completed,
+        kind: DownloadKind::Https,
+        mode: StreamMode::Single,
+        category_id: "cat-other".into(),
+        queue_id: None,
+        max_connections: 8,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: Some(2000),
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: None,
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+
+    let mut rx = mgr.subscribe_events();
+
+    // Call delete_download with delete_file_on_disk = true when file was already missing
+    let res = mgr.delete_download(&id, true).await;
+    assert!(res.is_ok(), "delete_download with missing file must succeed");
+
+    let in_db = mgr.db.list_downloads().unwrap().into_iter().any(|d| d.id == id);
+    assert!(!in_db, "item must be removed from DB");
+
+    let mut saw_removed = false;
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            CoreEvent::DownloadRemoved { id: rem_id } => {
+                if rem_id == id {
+                    saw_removed = true;
+                }
+            }
+            CoreEvent::DownloadUpserted(up) => {
+                if up.id == id {
+                    panic!("Must never emit DownloadUpserted when deleting a download");
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_removed, "Must emit DownloadRemoved");
+
+    // Also test with delete_file_on_disk = false
+    let id_false = "test-completed-del-false".to_string();
+    let mut item_false = item.clone();
+    item_false.id = id_false.clone();
+    mgr.db.upsert_download(&item_false, None).unwrap();
+
+    let res_false = mgr.delete_download(&id_false, false).await;
+    assert!(res_false.is_ok(), "delete_download with delete_file_on_disk = false must succeed");
+
+    let in_db_false = mgr.db.list_downloads().unwrap().into_iter().any(|d| d.id == id_false);
+    assert!(!in_db_false, "item_false must be removed from DB");
+}

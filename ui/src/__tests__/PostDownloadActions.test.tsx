@@ -311,4 +311,91 @@ describe('DetailDrawer Post-Actions', () => {
     dispatchSpy.mockRestore();
     errorToastSpy.mockRestore();
   });
+
+  it('useFluxaStore never dips downloaded backward on downloading -> paused transition or during pause', async () => {
+    await useFluxaStore.getState().init();
+    const downloadingItem: DownloadItem = {
+      ...dummyItem,
+      id: 'test-mono-1',
+      status: 'downloading',
+      size: 500_000_000,
+      downloaded: 428_000_000,
+      revision: 1,
+    };
+    useFluxaStore.setState({
+      downloads: { [downloadingItem.id]: downloadingItem },
+      downloadIds: [downloadingItem.id],
+    });
+
+    // 1. Incoming download_upserted with a lower downloaded value on pause (e.g. 413 MB vs 428 MB)
+    const pausedItemWithDip: DownloadItem = {
+      ...downloadingItem,
+      status: 'paused',
+      downloaded: 413_000_000,
+      speed_bps: 0,
+      revision: 2,
+    };
+    useFluxaStore.getState().handleCoreEvent({
+      event: 'download_upserted',
+      payload: pausedItemWithDip,
+    });
+    const stored = useFluxaStore.getState().downloads['test-mono-1'];
+    expect(stored.downloaded).toBe(428_000_000);
+    expect(stored.status).toBe('paused');
+  });
+
+  it('clicking Delete on a completed download row (including one marked File missing) removes it cleanly without calling openFile/openFolder or showing error toast', async () => {
+    const openFileSpy = vi.spyOn(coreClient, 'openFile');
+    const openFolderSpy = vi.spyOn(coreClient, 'revealInFolder');
+    const errorToastSpy = vi.spyOn(useFluxaStore.getState(), 'showErrorToast');
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockResolvedValue({ ok: true });
+
+    const missingItem: DownloadItem = {
+      ...dummyItem,
+      id: 'test-del-missing-1',
+      status: 'completed',
+      dir: 'C:\\Downloads',
+      file_name: 'missing.iso',
+      error: 'File not found on disk — it may have been moved or deleted',
+    };
+    useFluxaStore.setState({
+      downloads: { [missingItem.id]: missingItem },
+      downloadIds: [missingItem.id],
+      selectedIds: [missingItem.id],
+      activeDrawerId: missingItem.id,
+    });
+
+    render(
+      <DownloadRow
+        item={missingItem}
+        selected={true}
+        compact={false}
+        onSelect={vi.fn()}
+        onOpenDrawer={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onDelete={(id, deleteDisk) => useFluxaStore.getState().deleteDownload(id, deleteDisk)}
+      />
+    );
+
+    const deleteBtn = screen.getByTestId('delete-button');
+    fireEvent.click(deleteBtn);
+
+    // Immediate removal from store state without error toast or file open
+    expect(useFluxaStore.getState().downloads['test-del-missing-1']).toBeUndefined();
+    expect(useFluxaStore.getState().activeDrawerId).toBeNull();
+    expect(openFileSpy).not.toHaveBeenCalled();
+    expect(openFolderSpy).not.toHaveBeenCalled();
+    expect(errorToastSpy).not.toHaveBeenCalled();
+    expect(dispatchSpy).toHaveBeenCalledWith('delete_download', {
+      id: 'test-del-missing-1',
+      delete_file_on_disk: false,
+    });
+
+    openFileSpy.mockRestore();
+    openFolderSpy.mockRestore();
+    errorToastSpy.mockRestore();
+    dispatchSpy.mockRestore();
+  });
 });
