@@ -955,16 +955,43 @@ impl CoreManager {
             None
         };
 
-        let file_name = if let Some(ref custom_name) = req.file_name {
-            custom_name.clone()
+        let is_custom_name_placeholder = match req.file_name.as_deref().map(str::trim) {
+            None => true,
+            Some("") => true,
+            Some("magnet-download") => true,
+            Some(s) if (is_torrent || is_magnet) && s.to_ascii_lowercase().ends_with(".torrent") => true,
+            _ => false,
+        };
+
+        let file_name = if let Some(ref meta) = torrent_meta {
+            if !is_custom_name_placeholder {
+                let custom = req.file_name.as_ref().unwrap().trim();
+                let stripped_custom = custom.strip_suffix(".torrent").unwrap_or(custom);
+                let url_filename = filename_from_url(&req.url);
+                let stripped_url = url_filename.strip_suffix(".torrent").unwrap_or(&url_filename);
+                if stripped_custom.is_empty() || stripped_custom == meta.name || stripped_custom == stripped_url {
+                    sanitize_windows_filename(&meta.name)
+                } else {
+                    custom.to_string()
+                }
+            } else {
+                sanitize_windows_filename(&meta.name)
+            }
         } else if let Some(ref spec) = magnet_spec {
-            if let Some(ref dn) = spec.display_name {
-                sanitize_windows_filename(dn)
+            if !is_custom_name_placeholder {
+                req.file_name.as_ref().unwrap().trim().to_string()
+            } else if let Some(ref dn) = spec.display_name {
+                let s = sanitize_windows_filename(dn);
+                if !s.is_empty() {
+                    s
+                } else {
+                    format!("torrent-{}", &spec.info_hash_hex[..8.min(spec.info_hash_hex.len())])
+                }
             } else {
                 format!("torrent-{}", &spec.info_hash_hex[..8.min(spec.info_hash_hex.len())])
             }
-        } else if let Some(ref meta) = torrent_meta {
-            sanitize_windows_filename(&meta.name)
+        } else if !is_custom_name_placeholder {
+            req.file_name.as_ref().unwrap().trim().to_string()
         } else {
             probe_opt
                 .as_ref()
@@ -1448,7 +1475,21 @@ impl CoreManager {
                     }
                 }
             } else if item.kind == DownloadKind::Torrent || item.kind == DownloadKind::Magnet {
-                let out_dir = PathBuf::from(&item.dir).join(&item.file_name);
+                let is_single_file_torrent = if item.kind == DownloadKind::Torrent {
+                    if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&item.url)) {
+                        meta.files.len() == 1
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                let out_dir = if is_single_file_torrent {
+                    PathBuf::from(&item.dir)
+                } else {
+                    PathBuf::from(&item.dir).join(&item.file_name)
+                };
                 let _ = std::fs::create_dir_all(&out_dir);
                 let batcher = self.batcher.clone();
                 let id_for_prog = id.clone();
@@ -1476,6 +1517,21 @@ impl CoreManager {
                     move |stats| {
                         if ctrl_tor.is_paused() || ctrl_tor.is_cancelled() {
                             return;
+                        }
+                        if let Some(ref r_name) = stats.resolved_name {
+                            let clean = sanitize_windows_filename(r_name.trim());
+                            let cur_name = item_upsert_cb.lock().file_name.clone();
+                            if !clean.is_empty()
+                                && (cur_name.starts_with("torrent-") || cur_name == "magnet-download")
+                                && clean != cur_name
+                            {
+                                let mut u = item_upsert_cb.lock();
+                                u.file_name = clean.clone();
+                                let db_item = u.clone();
+                                drop(u);
+                                let _ = mgr_tor.safe_upsert_download(&db_item, None);
+                                mgr_tor.emit_upserted(db_item);
+                            }
                         }
                         {
                             let mut u = item_upsert_cb.lock();
@@ -1513,6 +1569,8 @@ impl CoreManager {
 
                 match res {
                     Ok(total_bytes) => {
+                        let u = item_for_upsert.lock();
+                        item.file_name = u.file_name.clone();
                         item.size = Some(total_bytes);
                         item.downloaded = total_bytes;
                         item.status = DownloadStatus::Completed;
@@ -1520,6 +1578,7 @@ impl CoreManager {
                     }
                     Err(e) => {
                         let u = item_for_upsert.lock();
+                        item.file_name = u.file_name.clone();
                         item.downloaded = u.downloaded;
                         item.size = u.size.or(item.size);
                         item.upload_speed_bps = u.upload_speed_bps;

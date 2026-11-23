@@ -294,9 +294,25 @@ export const AddDownloadDialog: React.FC = () => {
       const isVideo = isVideoDomainOrYtdlp(url, mediaType);
       const chosenFmt = mediaProbeResult?.formats.find((f) => f.format_id === selectedFormatId);
 
+      let effectiveFileName: string | undefined = fileName.trim() || undefined;
+      const isTorrentOrMagnet =
+        mediaType === 'torrent' ||
+        mediaType === 'magnet' ||
+        url.trim().toLowerCase().startsWith('magnet:') ||
+        url.trim().toLowerCase().endsWith('.torrent') ||
+        !!torrentBytesB64;
+      if (effectiveFileName && isTorrentOrMagnet) {
+        if (
+          effectiveFileName.toLowerCase().endsWith('.torrent') ||
+          effectiveFileName === 'magnet-download'
+        ) {
+          effectiveFileName = undefined;
+        }
+      }
+
       const req: AddDownloadRequest = {
         url: url.trim(),
-        file_name: fileName.trim() || undefined,
+        file_name: effectiveFileName,
         dir: destinationDir || undefined,
         category_id: categoryId || undefined,
         queue_id: queueId || undefined,
@@ -462,6 +478,27 @@ export const AddDownloadDialog: React.FC = () => {
                       const cat = categories.find((c) => c.id === 'cat-torrents' || c.id === 'torrents');
                       if (cat) setCategoryId(cat.id);
                     }
+                    if (lower.startsWith('magnet:')) {
+                      setMediaType('magnet');
+                      try {
+                        const rawQuery = val.split('?')[1];
+                        if (rawQuery) {
+                          const params = new URLSearchParams(rawQuery);
+                          const dn = params.get('dn');
+                          if (dn && dn.trim()) {
+                            setFileName(dn.trim());
+                          } else {
+                            const xt = params.get('xt') || '';
+                            const hashMatch =
+                              xt.match(/urn:btih:([a-zA-Z0-9]+)/i) ||
+                              xt.match(/urn:btmh:([a-zA-Z0-9]+)/i);
+                            if (hashMatch && hashMatch[1]) {
+                              setFileName(`torrent-${hashMatch[1].slice(0, 8)}`);
+                            }
+                          }
+                        }
+                      } catch {}
+                    }
                   }}
                   placeholder="https://example.com/file.iso, magnet:?xt=urn:btih:..., ftp://..."
                   className="flex-1 glass-input text-xs"
@@ -479,7 +516,8 @@ export const AddDownloadDialog: React.FC = () => {
                       const file = e.target.files?.[0];
                       if (file) {
                         setUrl(file.name);
-                        setFileName(file.name);
+                        const strippedName = file.name.replace(/\.torrent$/i, '');
+                        setFileName(strippedName);
                         setMediaType('torrent');
                         const cat = categories.find((c) => c.id === 'cat-torrents' || c.id === 'torrents');
                         if (cat) setCategoryId(cat.id);

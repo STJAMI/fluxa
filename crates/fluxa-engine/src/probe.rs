@@ -146,10 +146,36 @@ pub async fn probe_url(
     // Non-HTTP protocols return immediate metadata without an HTTP round-trip
     match parsed_url.scheme() {
         "magnet" => {
+            let mut dn_opt = None;
+            let mut xt_opt = None;
+            for (k, v) in parsed_url.query_pairs() {
+                if k == "dn" && dn_opt.is_none() && !v.trim().is_empty() {
+                    let decoded = percent_decode_str(&v).decode_utf8_lossy().to_string();
+                    let sanitized = sanitize_windows_filename(decoded.trim());
+                    if !sanitized.is_empty() {
+                        dn_opt = Some(sanitized);
+                    }
+                } else if k == "xt" && xt_opt.is_none() {
+                    xt_opt = Some(v.to_string());
+                }
+            }
+            let file_name = if let Some(dn) = dn_opt {
+                dn
+            } else if let Some(xt) = xt_opt {
+                let hash = xt
+                    .strip_prefix("urn:btih:")
+                    .or_else(|| xt.strip_prefix("urn:btmh:"))
+                    .unwrap_or(&xt);
+                let short_hash = &hash[..8.min(hash.len())];
+                format!("torrent-{short_hash}")
+            } else {
+                "torrent-download".to_string()
+            };
+
             return Ok(ProbeResult {
                 url: url_str.to_string(),
                 final_url: url_str.to_string(),
-                file_name: "magnet-download".to_string(),
+                file_name,
                 content_type: Some("application/x-bittorrent".into()),
                 size: None,
                 accept_ranges: false,
@@ -439,5 +465,22 @@ mod tests {
         .unwrap();
         assert_eq!(p_redir.size, Some(8192));
         assert_eq!(p_redir.file_name, "final redirected file.bin");
+    }
+
+    #[tokio::test]
+    async fn test_probe_magnet_extracts_dn_or_hash_and_never_magnet_download() {
+        let res = probe_url(
+            "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny",
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.file_name, "Big Buck Bunny");
+        assert_ne!(res.file_name, "magnet-download");
     }
 }

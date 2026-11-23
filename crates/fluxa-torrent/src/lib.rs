@@ -28,6 +28,8 @@ pub struct TorrentLiveStats {
     pub peers: u32,
     pub finished: bool,
     pub file_progress: Vec<u64>,
+    #[serde(default)]
+    pub resolved_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -184,6 +186,7 @@ impl TorrentSessionManager {
             peers,
             finished: s.finished,
             file_progress: s.file_progress,
+            resolved_name: handle.name(),
         }
     }
 
