@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { expandRenameTemplate } from '../lib/renameTemplate';
 import { AddDownloadDialog } from '../components/dialogs/AddDownloadDialog';
 import { DetailDrawer } from '../components/drawer/DetailDrawer';
 import { DownloadRow } from '../components/downloads/DownloadRow';
+import { PartialMissingDialog } from '../components/dialogs/PartialMissingDialog';
 import { useFluxaStore } from '../store/useFluxaStore';
 import { coreClient } from '../lib/coreClient';
 import { DownloadItem } from '../lib/types.gen';
@@ -396,6 +397,101 @@ describe('DetailDrawer Post-Actions', () => {
     openFileSpy.mockRestore();
     openFolderSpy.mockRestore();
     errorToastSpy.mockRestore();
+    dispatchSpy.mockRestore();
+  });
+});
+
+describe('Partial Missing Dialog and restart_download', () => {
+  it('when resume fails with PARTIAL_FILE_MISSING, PartialMissingDialog opens and clicking Download from Beginning calls restartDownload and resets progress to 0', async () => {
+    const dummyItem: DownloadItem = {
+      id: 'test-partial-missing-1',
+      url: 'https://example.com/test_video.mp4',
+      final_url: null,
+      mirrors: [],
+      file_name: 'test_video.mp4',
+      dir: 'C:\\Downloads',
+      size: 100_000,
+      downloaded: 50_000,
+      status: 'paused',
+      kind: 'https',
+      mode: 'segmented',
+      category_id: 'cat-video',
+      queue_id: null,
+      max_connections: 8,
+      speed_limit_bps: null,
+      speed_bps: 0,
+      eta_secs: null,
+      created_at: 1000,
+      completed_at: null,
+      referer: null,
+      user_agent: null,
+      headers: {},
+      etag: null,
+      last_modified: null,
+      checksum_algo: null,
+      expected_checksum: null,
+      computed_checksum: null,
+      error: 'PARTIAL_FILE_MISSING: Partial file was deleted from disk. Download again from the beginning?',
+      segments: [],
+      post_action: { type: 'none' },
+      tags: [],
+      rating: 0,
+      notes: '',
+      page_url: null,
+      revision: 1,
+    };
+
+    useFluxaStore.setState({
+      downloads: { [dummyItem.id]: dummyItem },
+      downloadIds: [dummyItem.id],
+      partialMissingDialog: { isOpen: false, downloadId: null, fileName: '' },
+    });
+
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockResolvedValue({ ok: true } as any);
+
+    render(<PartialMissingDialog />);
+
+    expect(screen.queryByText(/Partial File Missing/i)).not.toBeInTheDocument();
+
+    // Trigger resumeDownload with item that has PARTIAL_FILE_MISSING
+    await act(async () => {
+      await useFluxaStore.getState().resumeDownload(dummyItem.id);
+    });
+
+    // Dialog should now be open
+    expect(screen.getByText(/Partial File Missing/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Partial file was deleted from disk\. Do you want to download/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText('test_video.mp4')).toBeInTheDocument();
+
+    // Click "Download from Beginning"
+    const restartBtn = screen.getByRole('button', { name: /Download from Beginning/i });
+    await act(async () => {
+      fireEvent.click(restartBtn);
+    });
+
+    // Check dispatch called with restart_download
+    expect(dispatchSpy).toHaveBeenCalledWith('restart_download', { id: dummyItem.id });
+    expect(useFluxaStore.getState().partialMissingDialog.isOpen).toBe(false);
+
+    // Verify monotonic floor is bypassed for status === 'queued' && downloaded === 0
+    act(() => {
+      useFluxaStore.getState().handleCoreEvent({
+        event: 'download_upserted',
+        payload: {
+          ...dummyItem,
+          downloaded: 0,
+          status: 'queued',
+          revision: 2,
+        },
+      });
+    });
+
+    const updated = useFluxaStore.getState().downloads[dummyItem.id];
+    expect(updated.downloaded).toBe(0);
+    expect(updated.status).toBe('queued');
+
     dispatchSpy.mockRestore();
   });
 });

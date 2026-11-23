@@ -157,6 +157,13 @@ interface FluxaState {
   setAddDialogOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setSchedulerOpen: (open: boolean, queueId?: string | null) => void;
+  partialMissingDialog: {
+    isOpen: boolean;
+    downloadId: string | null;
+    fileName: string;
+  };
+  openPartialMissingDialog: (id: DownloadId, fileName: string) => void;
+  closePartialMissingDialog: () => void;
   setTheme: (theme: ThemeMode) => void;
   setCompactDensity: (compact: boolean) => void;
   dismissToast: (id: string) => void;
@@ -258,6 +265,17 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   countdownActive: false,
   countdownAction: null,
   countdownSecondsRemaining: 0,
+  partialMissingDialog: {
+    isOpen: false,
+    downloadId: null,
+    fileName: '',
+  },
+  openPartialMissingDialog: (id: DownloadId, fileName: string) => {
+    set({ partialMissingDialog: { isOpen: true, downloadId: id, fileName } });
+  },
+  closePartialMissingDialog: () => {
+    set({ partialMissingDialog: { isOpen: false, downloadId: null, fileName: '' } });
+  },
   theme: 'dark',
   compactDensity: false,
   initialized: false,
@@ -722,7 +740,21 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
 
   resumeDownload: async (id: DownloadId) => {
-    await coreClient.dispatch('resume_download', { id });
+    const item = get().downloads[id];
+    if (item && item.error && item.error.includes('PARTIAL_FILE_MISSING')) {
+      get().openPartialMissingDialog(id, item.file_name);
+      return;
+    }
+    try {
+      await coreClient.dispatch('resume_download', { id });
+    } catch (err: any) {
+      const errStr = err?.message || String(err);
+      if (errStr.includes('PARTIAL_FILE_MISSING')) {
+        get().openPartialMissingDialog(id, item?.file_name || id);
+      } else {
+        throw err;
+      }
+    }
   },
 
   restartDownload: async (id: DownloadId) => {

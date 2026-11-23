@@ -830,4 +830,41 @@ mod tests {
         assert_eq!(stats.total_bytes, 20);
         assert!(!stats.finished);
     }
+
+    #[tokio::test]
+    async fn test_librqbit_session_manager_delete_torrent_releases_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let piece_data = b"0123456789abcdef0123";
+        let mut sha = Sha1::new();
+        sha.update(piece_data);
+        let p_hash: [u8; 20] = sha.finalize().into();
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi20e4:name8:test.bin12:piece lengthi20e6:pieces20:");
+        raw.extend_from_slice(&p_hash);
+        raw.extend_from_slice(b"ee");
+
+        let torrent_path = dir.path().join("test.torrent");
+        std::fs::write(&torrent_path, raw).unwrap();
+
+        // Write complete payload file before adding
+        let payload_path = dir.path().join("test.bin");
+        std::fs::write(&payload_path, piece_data).unwrap();
+
+        let mgr = TorrentSessionManager::new(dir.path().to_path_buf());
+        let handle = mgr.add_torrent_file(&torrent_path, dir.path()).await.unwrap();
+
+        // Delete from session without deleting files on disk
+        mgr.delete_torrent(&handle, false).await.unwrap();
+
+        // File handle must be released; we should be able to open with write access and remove without sharing violation
+        let open_res = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(false)
+            .open(&payload_path);
+        assert!(open_res.is_ok(), "File must not be locked after delete_torrent");
+
+        let rem_res = std::fs::remove_file(&payload_path);
+        assert!(rem_res.is_ok(), "File must be deletable without sharing violation");
+    }
 }

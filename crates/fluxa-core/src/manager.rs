@@ -2900,6 +2900,11 @@ impl CoreManager {
             }
         }
 
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while self.active_controls.lock().contains_key(id) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
         let mut item = match self.db.list_downloads()?.into_iter().find(|d| &d.id == id) {
             Some(it) => it,
             None => return Err(FluxaError::NotFound(id.clone())),

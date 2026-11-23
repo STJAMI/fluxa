@@ -240,7 +240,9 @@ async fn test_04_cancel_download_deletes_partial_file_and_removes_db_record() {
     req.speed_limit_bps = Some(80_000);
 
     let item = mgr.add_download(req).await.expect("add download");
-    let part_path = fluxa_engine::part_file_path(&tmp.path().join("cancel_test.bin"));
+    let settings = mgr.db.load_settings().unwrap_or_default();
+    let temp_dir = mgr.resolve_temp_dir(&settings);
+    let part_path = temp_dir.join(format!("{}.fluxa.part", item.id));
 
     // Wait until .fluxa-part file is created on disk
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -810,6 +812,12 @@ async fn test_startup_reconciliation_resets_orphaned_downloading_to_paused_and_r
         ],
     )
     .unwrap();
+
+    // Create partial file on disk to simulate existing partial download before kill
+    let temp_dir = tmp.path().join("temp");
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    std::fs::write(temp_dir.join(format!("{download_id}.fluxa.part")), vec![0u8; 16384]).unwrap();
+
     drop(db);
 
     // 2. Open CoreManager afresh — simulates app launch after kill
@@ -3833,6 +3841,10 @@ async fn test_torrent_pause_resume_preserves_downloaded_without_zero_flicker() {
         upload_speed_bps: Some(500_000),
         peers: Some(25),
     };
+    let torrent_folder = tmp.path().join("BigBuckBunny");
+    std::fs::create_dir_all(&torrent_folder).unwrap();
+    std::fs::write(torrent_folder.join("poster.jpg"), b"dummy").unwrap();
+
     mgr.db.upsert_download(&item, None).unwrap();
 
     let mut rx = mgr.subscribe_events();
@@ -4067,4 +4079,284 @@ async fn test_delete_download_completed_file_already_deleted_from_disk() {
 
     let in_db_false = mgr.db.list_downloads().unwrap().into_iter().any(|d| d.id == id_false);
     assert!(!in_db_false, "item_false must be removed from DB");
+}
+
+#[tokio::test]
+async fn test_http_resume_refuses_when_partial_file_deleted_and_restarts_cleanly() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(15, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let total_size = 512 * 1024u64; // 512 KiB
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "http_missing_part.bin", &tmp);
+    req.speed_limit_bps = Some(100_000);
+
+    let item = mgr.add_download(req).await.expect("add download");
+
+    // 1. Wait for partial progress (> 32 KiB)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_progress = false;
+    while tokio::time::Instant::now() < deadline {
+        let segs = mgr.db.load_segments(&item.id).unwrap_or_default();
+        let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+        if downloaded >= 32 * 1024 {
+            saw_progress = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(saw_progress, "must see initial partial progress");
+
+    // 2. Pause download
+    mgr.pause_download(&item.id).expect("pause download");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while mgr.active_controls.lock().contains_key(&item.id) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let paused_item = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .expect("find paused download");
+    assert_eq!(paused_item.status, DownloadStatus::Paused);
+    assert!(paused_item.downloaded > 0, "must have downloaded > 0");
+
+    // 3. Locate and delete the partial file
+    let settings = mgr.db.load_settings().unwrap_or_default();
+    let temp_dir = mgr.resolve_temp_dir(&settings);
+    let dedicated_part = temp_dir.join(format!("{}.fluxa.part", item.id));
+    let legacy_part = tmp.path().join("http_missing_part.bin.fluxa.part");
+
+    let mut deleted_any = false;
+    if dedicated_part.exists() {
+        std::fs::remove_file(&dedicated_part).unwrap();
+        deleted_any = true;
+    }
+    if legacy_part.exists() {
+        std::fs::remove_file(&legacy_part).unwrap();
+        deleted_any = true;
+    }
+    assert!(deleted_any, "At least one .fluxa.part must have existed and been deleted");
+    assert!(!mgr.check_partial_file_exists(&paused_item), "Partial file check must return false");
+
+    // 4. Calling resume_download must fail with PARTIAL_FILE_MISSING
+    let resume_err = mgr.resume_download(&item.id);
+    assert!(resume_err.is_err(), "resume_download must fail when partial file is deleted");
+    let err_str = resume_err.err().unwrap().to_string();
+    assert!(
+        err_str.contains("PARTIAL_FILE_MISSING"),
+        "error must contain PARTIAL_FILE_MISSING, got: {err_str}"
+    );
+
+    let paused_again = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
+    assert_eq!(paused_again.status, DownloadStatus::Paused);
+    assert!(paused_again.error.as_deref().unwrap_or("").contains("PARTIAL_FILE_MISSING"));
+
+    // 5. Calling restart_download resets progress to 0 and re-queues
+    server.control.throttle_chunk_delay_ms.store(0, Ordering::SeqCst);
+    mgr.handle_command(CoreCommand::SetDownloadSpeedLimit {
+        id: item.id.clone(),
+        limit_bps: None,
+    })
+    .await
+    .unwrap();
+
+    mgr.restart_download(&item.id).await.expect("restart download");
+
+    let restarted = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
+    assert_eq!(restarted.downloaded, 0);
+    assert!(restarted.segments.is_empty());
+    assert_eq!(restarted.error, None);
+
+    // 6. Download must complete to 100% and match hash
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut finished = false;
+    let mut last_state = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+            last_state = Some((d.status, d.downloaded, d.error.clone()));
+            if d.status == DownloadStatus::Completed {
+                assert_eq!(d.downloaded, total_size);
+                finished = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(finished, "restarted download did not complete, last state: {:?}", last_state);
+
+    let final_path = tmp.path().join("http_missing_part.bin");
+    assert!(final_path.exists());
+    let expected_hash = expected_sha256_for_size(total_size);
+    let actual_hash = compute_file_checksum(&final_path, ChecksumAlgo::Sha256).unwrap();
+    assert_eq!(actual_hash, expected_hash);
+}
+
+#[tokio::test]
+async fn test_torrent_resume_refuses_when_files_deleted_and_restarts_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let id = "test-torrent-del-part".to_string();
+    let item = DownloadItem {
+        id: id.clone(),
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=ubuntu-iso".into(),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "ubuntu-iso".into(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(1_000_000),
+        downloaded: 400_000,
+        status: DownloadStatus::Paused,
+        kind: DownloadKind::Torrent,
+        mode: StreamMode::Single,
+        category_id: "cat-other".into(),
+        queue_id: None,
+        max_connections: 8,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: None,
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+    {
+        let mut dls = mgr.downloads.write();
+        dls.insert(id.clone(), item.clone());
+    }
+
+    // Verify disk has no partial file/folder
+    assert!(!mgr.check_partial_file_exists(&item));
+
+    // Calling resume_download must fail with PARTIAL_FILE_MISSING
+    let res = mgr.resume_download(&id);
+    assert!(res.is_err());
+    let err_msg = res.err().unwrap().to_string();
+    assert!(err_msg.contains("PARTIAL_FILE_MISSING"));
+
+    // Check item remains paused with PARTIAL_FILE_MISSING error
+    let in_db = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == id).unwrap();
+    assert_eq!(in_db.status, DownloadStatus::Paused);
+    assert!(in_db.error.as_deref().unwrap_or("").contains("PARTIAL_FILE_MISSING"));
+
+    // Calling restart_download resets downloaded to 0 and re-queues
+    mgr.restart_download(&id).await.expect("restart torrent");
+
+    let restarted = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == id).unwrap();
+    assert_eq!(restarted.downloaded, 0);
+    assert!(matches!(restarted.status, DownloadStatus::Downloading | DownloadStatus::Queued));
+    assert_eq!(restarted.error, None);
+}
+
+#[tokio::test]
+async fn test_custom_temp_dir_creates_part_file_and_moves_cross_device_on_completion() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(15, Ordering::SeqCst);
+
+    let tmp_data = tempfile::tempdir().unwrap();
+    let tmp_temp = tempfile::tempdir().unwrap();
+    let tmp_target = tempfile::tempdir().unwrap();
+
+    let db = Arc::new(StorageDb::open_in_memory().expect("open test db"));
+    let mut settings = db.load_settings().expect("load default settings");
+    settings.proxy = ProxyConfig::none();
+    settings.temp_dir = tmp_temp.path().to_string_lossy().to_string();
+    settings.default_download_dir = tmp_target.path().to_string_lossy().to_string();
+    db.save_settings(&settings).expect("save settings");
+
+    let mgr = CoreManager::new(db, tmp_data.path().to_path_buf(), false);
+
+    let total_size = 512 * 1024u64; // 512 KiB
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "temp_dir_test.bin", &tmp_target);
+    req.speed_limit_bps = Some(120_000);
+
+    let item = mgr.add_download(req).await.expect("add download");
+
+    // Wait for partial progress (> 32 KiB)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_progress = false;
+    let expected_part = tmp_temp.path().join(format!("{}.fluxa.part", item.id));
+    while tokio::time::Instant::now() < deadline {
+        let segs = mgr.db.load_segments(&item.id).unwrap_or_default();
+        let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+        if downloaded >= 32 * 1024 {
+            // While downloading, check that .fluxa.part is in the configured temp_dir
+            assert!(
+                expected_part.exists(),
+                "Part file must exist in custom temp_dir while downloading"
+            );
+            saw_progress = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(saw_progress, "must see progress");
+
+    // Remove throttle to allow completion
+    server.control.throttle_chunk_delay_ms.store(0, Ordering::SeqCst);
+    mgr.handle_command(CoreCommand::SetDownloadSpeedLimit {
+        id: item.id.clone(),
+        limit_bps: None,
+    })
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut finished = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+            if d.status == DownloadStatus::Completed {
+                assert_eq!(d.downloaded, total_size);
+                finished = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(finished, "download did not complete");
+
+    // After completion, part file in temp_dir must be cleaned up / moved
+    assert!(!expected_part.exists(), "Part file in temp_dir must be removed on completion");
+
+    // Target file must exist in destination dir
+    let final_dest = tmp_target.path().join("temp_dir_test.bin");
+    assert!(final_dest.exists(), "Target file must exist in download dir");
+    assert_eq!(std::fs::metadata(&final_dest).unwrap().len(), total_size);
+
+    // Verify file is NOT locked by fluxa
+    let open_write = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(false)
+        .open(&final_dest);
+    assert!(open_write.is_ok(), "Completed file must not be locked");
+
+    let remove_res = std::fs::remove_file(&final_dest);
+    assert!(remove_res.is_ok(), "Completed file must be deletable without sharing violation");
 }

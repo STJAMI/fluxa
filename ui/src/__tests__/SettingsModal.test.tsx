@@ -211,4 +211,33 @@ describe('SettingsModal', () => {
 
     dispatchSpy.mockRestore();
   });
+
+  it('renders and saves Temporary / Incomplete Downloads Folder (temp_dir)', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockResolvedValue({ ok: true } as any);
+
+    render(<SettingsModal />);
+
+    // General section is displayed by default
+    const tempInput = screen.getByLabelText(/Temporary \/ Incomplete Downloads Folder/i) as HTMLInputElement;
+    expect(tempInput).toBeInTheDocument();
+
+    act(() => {
+      fireEvent.change(tempInput, { target: { value: 'D:\\FluxaTemp' } });
+    });
+    expect(tempInput.value).toBe('D:\\FluxaTemp');
+
+    const saveBtn = screen.getByRole('button', { name: 'Save Changes' });
+    await act(async () => {
+      fireEvent.click(saveBtn);
+    });
+
+    expect(dispatchSpy).toHaveBeenCalledWith(
+      'update_settings',
+      expect.objectContaining({
+        temp_dir: 'D:\\FluxaTemp',
+      })
+    );
+
+    dispatchSpy.mockRestore();
+  });
 });
