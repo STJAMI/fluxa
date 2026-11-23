@@ -75,7 +75,8 @@ where
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    read_ftp_reply(&mut reader).await?;
+    // Initial server greeting (can be multi-line RFC 959 banner)
+    read_ftp_response(&mut reader).await?;
     send_ftp_cmd(&mut write_half, &mut reader, &format!("USER {user}")).await?;
     let _ = send_ftp_cmd(&mut write_half, &mut reader, &format!("PASS {pass}")).await?;
     send_ftp_cmd(&mut write_half, &mut reader, "TYPE I").await?;
@@ -83,13 +84,16 @@ where
     // Query remote file size via SIZE command
     let size_reply = send_ftp_cmd(&mut write_half, &mut reader, &format!("SIZE {remote_path}")).await;
     let remote_size = match size_reply {
-        Ok(ref reply) if reply.starts_with("213 ") => {
-            reply.strip_prefix("213 ").and_then(|s| s.trim().parse::<u64>().ok())
+        Ok((code, ref reply)) if code == 213 => {
+            reply
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
         }
         _ => None,
     };
 
-    let pasv_reply = send_ftp_cmd(&mut write_half, &mut reader, "PASV").await?;
+    let (_pasv_code, pasv_reply) = send_ftp_cmd(&mut write_half, &mut reader, "PASV").await?;
     let data_addr = parse_pasv_addr(&pasv_reply, host)?;
 
     let mut data_stream = TcpStream::connect(&data_addr)
@@ -97,8 +101,8 @@ where
         .map_err(|e| FluxaError::Network(format!("FTP PASV connect failed: {e}")))?;
 
     if resume_offset > 0 {
-        let rest_reply = send_ftp_cmd(&mut write_half, &mut reader, &format!("REST {resume_offset}")).await?;
-        if rest_reply.starts_with(['4', '5']) {
+        let (rest_code, rest_reply) = send_ftp_cmd(&mut write_half, &mut reader, &format!("REST {resume_offset}")).await?;
+        if (400..=599).contains(&rest_code) {
             return Err(FluxaError::Protocol(format!("FTP REST failed: {}", rest_reply.trim())));
         }
     }
@@ -145,56 +149,132 @@ where
     }
 
     writer.finalize_to(final_path)?;
-    let _ = read_ftp_reply(&mut reader).await;
+    let _ = read_ftp_response(&mut reader).await;
     let _ = send_ftp_cmd(&mut write_half, &mut reader, "QUIT").await;
     Ok(offset)
 }
 
-async fn read_ftp_reply(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> FluxaResult<String> {
+/// Reads a complete FTP response according to RFC 959, including multi-line responses.
+///
+/// Multi-line responses start with `xyz-text\r\n` and end with `xyz text\r\n`
+/// (same 3-digit code followed by space or end-of-line).
+pub async fn read_ftp_response<R>(reader: &mut R) -> FluxaResult<(u16, String)>
+where
+    R: AsyncBufReadExt + Unpin,
+{
     let mut line = String::new();
-    reader.read_line(&mut line).await?;
-    if line.starts_with(['4', '5']) {
-        return Err(FluxaError::Protocol(format!("FTP error: {}", line.trim())));
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Err(FluxaError::Network(
+            "FTP connection closed by remote host".into(),
+        ));
     }
-    Ok(line)
+
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.len() < 3 {
+        return Err(FluxaError::Protocol(format!(
+            "Malformed FTP response: {line:?}"
+        )));
+    }
+
+    let code_digits = &trimmed[..3];
+    let code: u16 = code_digits
+        .parse()
+        .map_err(|_| FluxaError::Protocol(format!("Invalid FTP status code: {line:?}")))?;
+
+    let mut full_text = line.clone();
+
+    // Check if this is the start of an RFC 959 multi-line response (e.g. "220-...")
+    if trimmed.len() >= 4 && trimmed.as_bytes()[3] == b'-' {
+        loop {
+            let mut next_line = String::new();
+            let bytes_read = reader.read_line(&mut next_line).await?;
+            if bytes_read == 0 {
+                return Err(FluxaError::Network(
+                    "FTP connection closed during multiline response".into(),
+                ));
+            }
+            full_text.push_str(&next_line);
+            let next_trimmed = next_line.trim_end_matches(['\r', '\n']);
+            // The multiline response terminates ONLY when a line begins with the same 3-digit code
+            // followed by a space ' ' (or end of line).
+            if next_trimmed.len() >= 3 && &next_trimmed[..3] == code_digits {
+                if next_trimmed.len() == 3 || next_trimmed.as_bytes()[3] == b' ' {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (400..=599).contains(&code) {
+        return Err(FluxaError::Protocol(format!(
+            "FTP error {code}: {}",
+            full_text.trim()
+        )));
+    }
+
+    Ok((code, full_text))
 }
 
 async fn send_ftp_cmd(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     cmd: &str,
-) -> FluxaResult<String> {
+) -> FluxaResult<(u16, String)> {
     writer
         .write_all(format!("{cmd}\r\n").as_bytes())
         .await?;
     writer.flush().await?;
-    read_ftp_reply(reader).await
+    read_ftp_response(reader).await
 }
 
 pub fn parse_pasv_addr(pasv_line: &str, fallback_host: &str) -> FluxaResult<String> {
-    let start = pasv_line
-        .find('(')
-        .ok_or_else(|| FluxaError::Protocol("Invalid PASV response".into()))?;
-    let end = pasv_line[start..]
-        .find(')')
-        .ok_or_else(|| FluxaError::Protocol("Invalid PASV response".into()))?
-        + start;
-    let nums: Vec<u16> = pasv_line[start + 1..end]
-        .split(',')
-        .filter_map(|s| s.trim().parse::<u16>().ok())
-        .collect();
-    if nums.len() != 6 {
-        return Err(FluxaError::Protocol("PASV tuple must have 6 numbers".into()));
+    let candidate = if let (Some(start), Some(end)) = (pasv_line.find('('), pasv_line.rfind(')')) {
+        if start < end {
+            &pasv_line[start + 1..end]
+        } else {
+            pasv_line
+        }
+    } else {
+        pasv_line
+    };
+
+    let mut parts: Vec<u16> = Vec::new();
+    for token in candidate.split(|c: char| c == ',' || c == ' ' || c == '(' || c == ')' || c == '.') {
+        let t = token.trim();
+        if let Ok(n) = t.parse::<u16>() {
+            parts.push(n);
+        } else if !parts.is_empty() && parts.len() < 6 {
+            parts.clear();
+        } else if parts.len() == 6 {
+            break;
+        }
     }
-    let ip = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
+
+    if parts.len() < 6 {
+        let comma_nums: Vec<u16> = candidate
+            .split(',')
+            .filter_map(|s| {
+                let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+                digits.parse::<u16>().ok()
+            })
+            .collect();
+        if comma_nums.len() == 6 {
+            parts = comma_nums;
+        }
+    }
+
+    if parts.len() != 6 {
+        return Err(FluxaError::Protocol("Invalid PASV response".into()));
+    }
+
+    let ip = format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]);
     let host = if ip == "0.0.0.0" {
         fallback_host
     } else {
         ip.as_str()
     };
-    let port = nums[4] * 256 + nums[5];
+    let port = parts[4] * 256 + parts[5];
     Ok(format!("{host}:{port}"))
 }
 

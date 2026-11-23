@@ -796,6 +796,33 @@ impl MockFtpServer {
         }
     }
 
+    pub async fn spawn_with_multiline_banners(file_bytes: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let file_data = Arc::new(file_bytes);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let Ok((stream, _)) = accept_res else { break };
+                        let data = Arc::clone(&file_data);
+                        tokio::spawn(async move {
+                            handle_mock_ftp_client_multiline(stream, data).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            shutdown_tx: Some(shutdown_tx),
+        }
+    }
+
     pub fn url(&self, path: &str) -> String {
         let clean_path = if path.starts_with('/') { path } else { &format!("/{path}") };
         format!("ftp://127.0.0.1:{}{}", self.addr.port(), clean_path)
@@ -910,6 +937,123 @@ async fn handle_mock_ftp_client(stream: tokio::net::TcpStream, file_data: Arc<Ve
                     }
                 }
                 rest_offset = 0;
+            }
+            "QUIT" => {
+                let _ = write_half.write_all(b"221 Goodbye\r\n").await;
+                let _ = write_half.flush().await;
+                break;
+            }
+            _ => {
+                let _ = write_half.write_all(b"502 Command not implemented\r\n").await;
+                let _ = write_half.flush().await;
+            }
+        }
+    }
+}
+
+async fn handle_mock_ftp_client_multiline(stream: tokio::net::TcpStream, file_data: Arc<Vec<u8>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // Multiline greeting banner
+    let greeting = b"220-Welcome to Fluxa RFC 959 Server\r\n220-Notice: All transfers logged\r\n220 Ready for commands\r\n";
+    if write_half.write_all(greeting).await.is_err() {
+        return;
+    }
+    let _ = write_half.flush().await;
+
+    let mut rest_offset = 0u64;
+    let mut pasv_listener: Option<TcpListener> = None;
+
+    let mut line = String::new();
+    while let Ok(n) = reader.read_line(&mut line).await {
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim().to_string();
+        line.clear();
+        let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
+        let cmd = parts[0].to_ascii_uppercase();
+        let arg = if parts.len() > 1 { parts[1] } else { "" };
+
+        match cmd.as_str() {
+            "USER" => {
+                let _ = write_half.write_all(b"331 Password required\r\n").await;
+                let _ = write_half.flush().await;
+            }
+            "PASS" => {
+                let pass_reply = b"230-User logged in successfully\r\n230-Disk quota: unlimited\r\n230 Authorized\r\n";
+                let _ = write_half.write_all(pass_reply).await;
+                let _ = write_half.flush().await;
+            }
+            "TYPE" => {
+                let _ = write_half.write_all(b"200 Type set to I\r\n").await;
+                let _ = write_half.flush().await;
+            }
+            "SIZE" => {
+                let resp = format!("213 {}\r\n", file_data.len());
+                let _ = write_half.write_all(resp.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+            "PASV" => {
+                match TcpListener::bind("127.0.0.1:0").await {
+                    Ok(pl) => {
+                        let p = pl.local_addr().unwrap().port();
+                        let p1 = p / 256;
+                        let p2 = p % 256;
+                        let resp = format!("227 Entering Passive Mode (127,0,0,1,{},{}).\r\n", p1, p2);
+                        pasv_listener = Some(pl);
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                        let _ = write_half.flush().await;
+                    }
+                    Err(_) => {
+                        let _ = write_half.write_all(b"425 Cannot open data connection\r\n").await;
+                        let _ = write_half.flush().await;
+                    }
+                }
+            }
+            "REST" => {
+                if let Ok(off) = arg.parse::<u64>() {
+                    rest_offset = off;
+                    let resp = format!("350 Restarting at {}\r\n", off);
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                } else {
+                    let _ = write_half.write_all(b"501 Syntax error in parameters\r\n").await;
+                    let _ = write_half.flush().await;
+                }
+            }
+            "RETR" => {
+                let pl = pasv_listener.take();
+                if let Some(listener) = pl {
+                    let _ = write_half.write_all(b"150 Opening BINARY mode data connection\r\n").await;
+                    let _ = write_half.flush().await;
+
+                    let data_slice = if (rest_offset as usize) < file_data.len() {
+                        file_data[rest_offset as usize..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+
+                    match tokio::time::timeout(Duration::from_secs(5), listener.accept()).await {
+                        Ok(Ok((mut data_socket, _))) => {
+                            let _ = data_socket.write_all(&data_slice).await;
+                            let _ = data_socket.flush().await;
+                            let _ = data_socket.shutdown().await;
+                            let _ = write_half.write_all(b"226 Transfer complete\r\n").await;
+                            let _ = write_half.flush().await;
+                        }
+                        _ => {
+                            let _ = write_half.write_all(b"426 Connection closed; transfer aborted\r\n").await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                    rest_offset = 0;
+                } else {
+                    let _ = write_half.write_all(b"425 Use PASV first\r\n").await;
+                    let _ = write_half.flush().await;
+                }
             }
             "QUIT" => {
                 let _ = write_half.write_all(b"221 Goodbye\r\n").await;
