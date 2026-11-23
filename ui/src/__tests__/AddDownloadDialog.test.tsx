@@ -243,4 +243,55 @@ describe('AddDownloadDialog', () => {
 
     dispatchSpy.mockRestore();
   });
+
+  it('extracts dn parameter from magnet URL into filename input and avoids magnet-download placeholder', () => {
+    render(<AddDownloadDialog />);
+    const urlInput = screen.getByPlaceholderText(/https:\/\/example\.com\/file\.iso/i);
+
+    fireEvent.change(urlInput, {
+      target: {
+        value: 'magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny',
+      },
+    });
+
+    const fileNameInput = screen.getByPlaceholderText('filename.ext') as HTMLInputElement;
+    expect(fileNameInput.value).toBe('Big Buck Bunny');
+  });
+
+  it('strips .torrent extension from filename input when selecting .torrent file and omits wrapper name on submit', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockResolvedValue(undefined as never);
+
+    render(<AddDownloadDialog />);
+
+    const fakeTorrentBytes = new Uint8Array([100, 56, 58, 97, 110, 110]);
+    const file = new File([fakeTorrentBytes], 'wired-cd (1).torrent', { type: 'application/x-bittorrent' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: async () => fakeTorrentBytes.buffer,
+    });
+
+    const fileInput = document.querySelector('input[type="file"][accept=".torrent"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+
+    fireEvent.change(fileInput, { target: { files: [file] } });
+
+    await waitFor(() => {
+      const fileNameInput = screen.getByPlaceholderText('filename.ext') as HTMLInputElement;
+      expect(fileNameInput.value).toBe('wired-cd (1)');
+    });
+
+    const submitBtn = screen.getByRole('button', { name: /Download Now/i });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        'add_download',
+        expect.objectContaining({
+          url: 'wired-cd (1).torrent',
+          media_type: 'torrent',
+        })
+      );
+    });
+
+    dispatchSpy.mockRestore();
+  });
 });

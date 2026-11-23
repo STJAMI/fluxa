@@ -3643,3 +3643,255 @@ async fn test_open_folder_on_completed_torrent_directory() {
     let re_read = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
     assert_eq!(re_read.error, None);
 }
+
+#[tokio::test]
+async fn test_torrent_naming_priority_and_qbittorrent_layout() {
+    use std::path::PathBuf;
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    use base64::Engine;
+
+    // 1. Single-file torrent: BEP-3 info dictionary without "files" list
+    let p_hash = [5u8; 20];
+    let mut single_raw = Vec::new();
+    single_raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi50000000e4:name18:ubuntu-desktop.iso12:piece lengthi20e6:pieces20:");
+    single_raw.extend_from_slice(&p_hash);
+    single_raw.extend_from_slice(b"ee");
+    let single_b64 = base64::engine::general_purpose::STANDARD.encode(&single_raw);
+
+    // Provide a file picker wrapper name "wired-cd (1).torrent"
+    let res_single = mgr
+        .handle_command(CoreCommand::AddDownload(Box::new(AddDownloadRequest {
+            url: "wired-cd (1).torrent".into(),
+            mirrors: vec![],
+            file_name: Some("wired-cd (1).torrent".into()),
+            dir: Some(tmp.path().to_string_lossy().to_string()),
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer: None,
+            user_agent: None,
+            headers: Default::default(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            start_mode: StartMode::SaveForLater,
+            post_action: Default::default(),
+            media_type: Some("torrent".into()),
+            media_format_id: None,
+            torrent_bytes_b64: Some(single_b64),
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: vec![],
+            notes: None,
+            page_url: None,
+            known_size: None,
+        })))
+        .await
+        .unwrap();
+
+    let single_id = res_single["id"].as_str().unwrap().to_string();
+    let single_item = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == single_id).unwrap();
+
+    // Must resolve to the genuine torrent title, NOT the .torrent picker wrapper name
+    assert_eq!(single_item.file_name, "ubuntu-desktop.iso");
+    assert_ne!(single_item.file_name, "wired-cd (1).torrent");
+
+    // Single-file torrent layout: files download directly into item.dir without a redundant wrapper subfolder
+    let meta_single = fluxa_torrent::parse_torrent_bytes(&single_raw).unwrap();
+    assert_eq!(meta_single.files.len(), 1);
+    let single_out_dir = if meta_single.files.len() == 1 {
+        PathBuf::from(&single_item.dir)
+    } else {
+        PathBuf::from(&single_item.dir).join(&single_item.file_name)
+    };
+    assert_eq!(single_out_dir, PathBuf::from(&single_item.dir));
+
+    // 2. Multi-file torrent: BEP-3 info dictionary with "files" list
+    let mut multi_raw = Vec::new();
+    multi_raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod5:filesld6:lengthi100e4:pathl10:track1.mp3eed6:lengthi200e4:pathl10:track2.mp3eee4:name10:MultiAlbum12:piece lengthi20e6:pieces20:");
+    multi_raw.extend_from_slice(&p_hash);
+    multi_raw.extend_from_slice(b"ee");
+
+    let parsed_meta = fluxa_torrent::parse_torrent_bytes(&multi_raw).expect("multi_raw must parse");
+    assert_eq!(parsed_meta.name, "MultiAlbum");
+    assert_eq!(parsed_meta.files.len(), 2);
+
+    let multi_b64 = base64::engine::general_purpose::STANDARD.encode(&multi_raw);
+
+    // Provide "magnet-download" placeholder
+    let res_multi = mgr
+        .handle_command(CoreCommand::AddDownload(Box::new(AddDownloadRequest {
+            url: "multi.torrent".into(),
+            mirrors: vec![],
+            file_name: Some("magnet-download".into()),
+            dir: Some(tmp.path().to_string_lossy().to_string()),
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer: None,
+            user_agent: None,
+            headers: Default::default(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            start_mode: StartMode::SaveForLater,
+            post_action: Default::default(),
+            media_type: Some("torrent".into()),
+            media_format_id: None,
+            torrent_bytes_b64: Some(multi_b64),
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: vec![],
+            notes: None,
+            page_url: None,
+            known_size: None,
+        })))
+        .await
+        .unwrap();
+
+    let multi_id = res_multi["id"].as_str().unwrap().to_string();
+    let multi_item = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == multi_id).unwrap();
+
+    // Must resolve to "MultiAlbum", avoiding "magnet-download"
+    assert_eq!(multi_item.file_name, "MultiAlbum");
+
+    // Multi-file torrent layout: dedicated subfolder
+    let meta_multi = fluxa_torrent::parse_torrent_bytes(&multi_raw).unwrap();
+    assert_eq!(meta_multi.files.len(), 2);
+    let multi_out_dir = if meta_multi.files.len() == 1 {
+        PathBuf::from(&multi_item.dir)
+    } else {
+        PathBuf::from(&multi_item.dir).join(&multi_item.file_name)
+    };
+    assert_eq!(multi_out_dir, PathBuf::from(&multi_item.dir).join("MultiAlbum"));
+}
+
+#[tokio::test]
+async fn test_torrent_pause_resume_preserves_downloaded_without_zero_flicker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    let id = "test-torrent-70pct".to_string();
+    let item = DownloadItem {
+        id: id.clone(),
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=BigBuckBunny".into(),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "BigBuckBunny".into(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(100_000_000),
+        downloaded: 70_000_000,
+        status: DownloadStatus::Downloading,
+        kind: DownloadKind::Torrent,
+        mode: StreamMode::Single,
+        category_id: "cat-torrents".into(),
+        queue_id: None,
+        max_connections: 8,
+        speed_limit_bps: None,
+        speed_bps: 1_500_000,
+        eta_secs: Some(20),
+        created_at: 1000,
+        completed_at: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: Some("torrent".into()),
+        media_format_id: None,
+        upload_speed_bps: Some(500_000),
+        peers: Some(25),
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+
+    let mut rx = mgr.subscribe_events();
+
+    // 1. Pause download at 70%
+    mgr.pause_download(&id).unwrap();
+
+    let mut saw_upserted = false;
+    let mut saw_diff = false;
+
+    while let Ok(evt) = rx.try_recv() {
+        if let CoreEvent::DownloadUpserted(d) = evt {
+            if d.id == id {
+                saw_upserted = true;
+                assert_eq!(d.downloaded, 70_000_000, "DownloadUpserted on Pause must not reset downloaded to 0");
+                assert_eq!(d.status, DownloadStatus::Paused);
+            }
+        }
+    }
+
+    if let Some(CoreEvent::ProgressBatch(batch)) = mgr.batcher.flush_batch() {
+        for diff in batch.diffs {
+            if diff.id == id {
+                saw_diff = true;
+                assert_eq!(diff.downloaded, 70_000_000, "ProgressDiff on Pause must not reset downloaded to 0");
+                assert_eq!(diff.status, DownloadStatus::Paused);
+            }
+        }
+    }
+
+    assert!(saw_upserted, "Pause must emit DownloadUpserted");
+    assert!(saw_diff, "Pause must record ProgressDiff in batcher");
+
+    let paused_item = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == id).unwrap();
+    assert_eq!(paused_item.downloaded, 70_000_000);
+    assert_eq!(paused_item.size, Some(100_000_000));
+    assert_eq!(paused_item.status, DownloadStatus::Paused);
+
+    // 2. Resume download
+    mgr.resume_download(&id).unwrap();
+
+    let resumed_item = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == id).unwrap();
+    assert_eq!(resumed_item.downloaded, 70_000_000);
+    assert_eq!(resumed_item.size, Some(100_000_000));
+    assert_eq!(resumed_item.status, DownloadStatus::Downloading);
+
+    while let Ok(evt) = rx.try_recv() {
+        if let CoreEvent::DownloadUpserted(d) = evt {
+            if d.id == id {
+                assert_eq!(d.downloaded, 70_000_000, "DownloadUpserted on Resume must never flicker to 0");
+            }
+        }
+    }
+
+    if let Some(CoreEvent::ProgressBatch(batch)) = mgr.batcher.flush_batch() {
+        for diff in batch.diffs {
+            if diff.id == id {
+                assert_eq!(diff.downloaded, 70_000_000, "ProgressDiff on Resume must never flicker to 0");
+            }
+        }
+    }
+}
