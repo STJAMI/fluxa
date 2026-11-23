@@ -755,6 +755,16 @@ impl StorageDb {
         hex_opt.flatten().and_then(|h| dpapi_decrypt_from_hex(&h))
     }
 
+    pub fn delete_segments(&self, download_id: &DownloadId) -> FluxaResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM segments WHERE download_id = ?1",
+            params![download_id],
+        )
+        .map_err(|e| FluxaError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn save_segments(&self, download_id: &DownloadId, segments: &[SegmentRecord]) -> FluxaResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn

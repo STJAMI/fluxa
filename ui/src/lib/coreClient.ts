@@ -804,6 +804,21 @@ export class MockCoreClient implements CoreClient {
         return { ok: true } as CoreCommandMap[K]['result'];
       }
 
+      case 'restart_download': {
+        const { id } = payload as { id: DownloadId };
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        if (item) {
+          item.status = 'downloading';
+          item.error = null;
+          item.downloaded = 0;
+          item.speed_bps = 20_000_000;
+          item.segments = this.createMockSegments(item.size || 100_000_000, 0, item.max_connections, 20_000_000);
+          item.revision = this.nextRevision(item.id);
+          this.emit({ event: 'download_upserted', payload: item });
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
       case 'update_download_meta': {
         const { id, tags, rating, notes, post_action } = payload as {
           id: DownloadId;

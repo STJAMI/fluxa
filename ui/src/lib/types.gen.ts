@@ -417,6 +417,7 @@ export type CoreCommandMap = {
   cancel_download: { payload: { id: DownloadId; delete_partial_file: boolean }; result: { ok: boolean } };
   delete_download: { payload: { id: DownloadId; delete_file_on_disk: boolean }; result: { ok: boolean } };
   retry_download: { payload: { id: DownloadId }; result: { ok: boolean } };
+  restart_download: { payload: { id: DownloadId }; result: { ok: boolean } };
   refresh_expired_link: {
     payload: { id: DownloadId; new_url: string; cookies?: string | null; headers: Record<string, string> };
     result: { ok: boolean };

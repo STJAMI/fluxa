@@ -85,6 +85,9 @@ pub enum CoreCommand {
     RetryDownload {
         id: DownloadId,
     },
+    RestartDownload {
+        id: DownloadId,
+    },
     RefreshExpiredLink {
         id: DownloadId,
         new_url: String,

@@ -1309,6 +1309,40 @@ impl CoreManager {
                 return Ok(());
             }
 
+            if item.downloaded > 0 && !self.check_partial_file_exists(&item) {
+                let err_msg = "PARTIAL_FILE_MISSING: Partial file was deleted from disk. Download again from the beginning?".to_string();
+                item.status = DownloadStatus::Paused;
+                item.error = Some(err_msg.clone());
+                item.speed_bps = 0;
+                item.eta_secs = None;
+                {
+                    let mut d_map = self.downloads.write();
+                    if let Some(d) = d_map.get_mut(&id) {
+                        d.status = DownloadStatus::Paused;
+                        d.error = Some(err_msg.clone());
+                        d.speed_bps = 0;
+                        d.eta_secs = None;
+                    }
+                }
+                self.safe_upsert_download(&item, None)?;
+                self.emit_upserted(item.clone());
+                self.batcher.record_diff(ProgressDiff {
+                    id: id.clone(),
+                    revision: self.next_revision(&id),
+                    downloaded: item.downloaded,
+                    size: item.size,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    status: DownloadStatus::Paused,
+                    error: Some(err_msg.clone()),
+                    segments: Vec::new(),
+                    upload_speed_bps: None,
+                    peers: None,
+                });
+                self.cleanup_worker_on_exit(&id, gen, true);
+                return Err(FluxaError::Io(err_msg));
+            }
+
             item.status = DownloadStatus::Downloading;
             item.error = None;
             self.safe_upsert_download(&item, None)?;
@@ -2640,6 +2674,39 @@ impl CoreManager {
             return Ok(());
         };
 
+        if item.downloaded > 0 && !self.check_partial_file_exists(&item) {
+            let err_msg = "PARTIAL_FILE_MISSING: Partial file was deleted from disk. Download again from the beginning?".to_string();
+            item.status = DownloadStatus::Paused;
+            item.error = Some(err_msg.clone());
+            item.speed_bps = 0;
+            item.eta_secs = None;
+            {
+                let mut d_map = self.downloads.write();
+                if let Some(d) = d_map.get_mut(id) {
+                    d.status = DownloadStatus::Paused;
+                    d.error = Some(err_msg.clone());
+                    d.speed_bps = 0;
+                    d.eta_secs = None;
+                }
+            }
+            self.safe_upsert_download(&item, None)?;
+            self.emit_upserted(item.clone());
+            self.batcher.record_diff(ProgressDiff {
+                id: id.clone(),
+                revision: self.next_revision(id),
+                downloaded: item.downloaded,
+                size: item.size,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Paused,
+                error: Some(err_msg.clone()),
+                segments: Vec::new(),
+                upload_speed_bps: None,
+                peers: None,
+            });
+            return Err(FluxaError::Io(err_msg));
+        }
+
         let maybe_spawn = {
             let mut controls = self.active_controls.lock();
             if let Some(worker) = controls.get_mut(id) {
@@ -2718,6 +2785,158 @@ impl CoreManager {
                 let _ = mgr.execute_download_task(id_cloned, gen, ctrl).await;
             });
         }
+        Ok(())
+    }
+
+    pub fn check_partial_file_exists(&self, item: &DownloadItem) -> bool {
+        if item.downloaded == 0 {
+            return true;
+        }
+
+        let final_path = if item.dir.is_empty() {
+            PathBuf::from(&item.file_name)
+        } else {
+            PathBuf::from(&item.dir).join(&item.file_name)
+        };
+        if final_path.exists() {
+            return true;
+        }
+
+        if item.kind == DownloadKind::Torrent || item.kind == DownloadKind::Magnet {
+            let is_single_file = if item.kind == DownloadKind::Torrent {
+                if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&item.url)) {
+                    meta.files.len() == 1
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_single_file {
+                return final_path.exists();
+            } else {
+                let out_dir = final_path;
+                if out_dir.is_dir() {
+                    if let Ok(mut entries) = std::fs::read_dir(&out_dir) {
+                        return entries.next().is_some();
+                    }
+                }
+                return false;
+            }
+        }
+
+        if item.kind == DownloadKind::Hls {
+            let ts_temp = final_path.with_extension("fluxa-hls.ts");
+            let meta_temp = final_path.with_extension("fluxa-hls.json");
+            return ts_temp.exists() || meta_temp.exists();
+        }
+
+        if item.kind == DownloadKind::Dash {
+            let m4s_temp = final_path.with_extension("fluxa-dash-video.m4s");
+            let meta_temp = final_path.with_extension("fluxa-dash.json");
+            return m4s_temp.exists() || meta_temp.exists();
+        }
+
+        if item.kind == DownloadKind::YtDlp
+            || item.media_type.as_deref() == Some("ytdlp")
+            || item.media_format_id.is_some()
+        {
+            let dir = std::path::Path::new(&item.dir);
+            if dir.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with(&item.file_name) && name.contains(".part") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        let part_path = fluxa_engine::part_file_path(&final_path);
+        if part_path.exists() {
+            return true;
+        }
+
+        let temp_dir = self.data_dir.join("temp");
+        let temp_part_id = temp_dir.join(format!("{}.fluxa-part", item.id));
+        let temp_part_name = temp_dir.join(format!("{}.fluxa-part", item.file_name));
+        if temp_part_id.exists() || temp_part_name.exists() {
+            return true;
+        }
+
+        false
+    }
+
+    pub async fn restart_download(self: &Arc<Self>, id: &DownloadId) -> FluxaResult<()> {
+        {
+            let mut controls = self.active_controls.lock();
+            if let Some(worker) = controls.get_mut(id) {
+                worker.stopping = true;
+                worker.relaunch_on_exit = false;
+                worker.ctrl.cancel();
+            }
+        }
+
+        let mut item = match self.db.list_downloads()?.into_iter().find(|d| &d.id == id) {
+            Some(it) => it,
+            None => return Err(FluxaError::NotFound(id.clone())),
+        };
+
+        if item.kind == DownloadKind::Torrent || item.kind == DownloadKind::Magnet {
+            if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&item.url) {
+                let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, false).await;
+            } else if std::path::Path::new(&item.url).exists() {
+                if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&item.url)) {
+                    let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, false).await;
+                }
+            }
+        }
+
+        let _ = self.db.delete_segments(id);
+
+        item.downloaded = 0;
+        item.error = None;
+        item.status = DownloadStatus::Queued;
+        item.speed_bps = 0;
+        item.eta_secs = None;
+        item.segments = Vec::new();
+        item.upload_speed_bps = None;
+        item.peers = None;
+
+        {
+            let mut d_map = self.downloads.write();
+            if let Some(d) = d_map.get_mut(id) {
+                d.downloaded = 0;
+                d.error = None;
+                d.status = DownloadStatus::Queued;
+                d.speed_bps = 0;
+                d.eta_secs = None;
+                d.segments = Vec::new();
+                d.upload_speed_bps = None;
+                d.peers = None;
+            }
+        }
+
+        self.safe_upsert_download(&item, None)?;
+        self.emit_upserted(item.clone());
+        self.batcher.record_diff(ProgressDiff {
+            id: id.clone(),
+            revision: self.next_revision(id),
+            downloaded: 0,
+            size: item.size,
+            speed_bps: 0,
+            eta_secs: None,
+            status: DownloadStatus::Queued,
+            error: None,
+            segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
+        });
+
+        self.resume_download(id)?;
         Ok(())
     }
 
@@ -3020,6 +3239,10 @@ impl CoreManager {
             }
             CoreCommand::RetryDownload { id } => {
                 self.spawn_download_worker(id);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            CoreCommand::RestartDownload { id } => {
+                self.restart_download(&id).await?;
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::RefreshExpiredLink {

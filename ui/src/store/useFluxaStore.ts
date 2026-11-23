@@ -172,6 +172,7 @@ interface FluxaState {
   // Core Commands
   pauseDownload: (id: DownloadId) => Promise<void>;
   resumeDownload: (id: DownloadId) => Promise<void>;
+  restartDownload: (id: DownloadId) => Promise<void>;
   cancelDownload: (id: DownloadId, deleteFile?: boolean) => Promise<void>;
   deleteDownload: (id: DownloadId, deleteDisk?: boolean) => Promise<void>;
   retryDownload: (id: DownloadId) => Promise<void>;
@@ -353,7 +354,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               (diff.status === 'downloading' || diff.status === 'paused');
             if (isDownloadingOrPaused && diff.status !== 'failed') {
               safeDownloaded = Math.max(current.downloaded, diff.downloaded);
-            } else if (diff.downloaded === 0 && current.downloaded > 0 && diff.status !== 'failed') {
+            } else if (diff.downloaded === 0 && current.downloaded > 0 && diff.status !== 'failed' && diff.status !== 'queued') {
               safeDownloaded = current.downloaded;
             }
             updatedDownloads[diff.id] = {
@@ -466,7 +467,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
                 (item.status === 'downloading' || item.status === 'paused');
               if (isDownloadingOrPaused && item.status !== 'failed') {
                 safeDownloaded = Math.max(current.downloaded, item.downloaded);
-              } else if (item.downloaded === 0 && current.downloaded > 0 && item.status !== 'failed') {
+              } else if (item.downloaded === 0 && current.downloaded > 0 && item.status !== 'failed' && item.status !== 'queued') {
                 safeDownloaded = current.downloaded;
               }
             }
@@ -721,6 +722,38 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
   resumeDownload: async (id: DownloadId) => {
     await coreClient.dispatch('resume_download', { id });
+  },
+
+  restartDownload: async (id: DownloadId) => {
+    if (pendingDiffs) {
+      pendingDiffs = {
+        ...pendingDiffs,
+        diffs: pendingDiffs.diffs.filter((d) => d.id !== id),
+      };
+    }
+    set((state) => {
+      const cur = state.downloads[id];
+      if (!cur) return state;
+      return {
+        downloads: {
+          ...state.downloads,
+          [id]: {
+            ...cur,
+            downloaded: 0,
+            status: 'queued',
+            error: null,
+            speed_bps: 0,
+            eta_secs: null,
+            segments: [],
+          },
+        },
+      };
+    });
+    try {
+      await coreClient.dispatch('restart_download', { id });
+    } catch (err) {
+      console.error('Failed to restart download:', err);
+    }
   },
 
   cancelDownload: async (id: DownloadId, deleteFile = true) => {
