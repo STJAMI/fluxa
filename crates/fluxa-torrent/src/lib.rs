@@ -290,6 +290,7 @@ where
             stats.finished = true;
             stats.downloaded_bytes = stats.total_bytes.max(max_downloaded_bytes);
             on_progress(stats.clone());
+            let _ = session_mgr.delete_torrent(&handle, false).await;
             return Ok(stats.downloaded_bytes);
         }
 

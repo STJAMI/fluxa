@@ -440,14 +440,17 @@ where
     (persist_cb.lock())(&segments_snapshot);
 
     if control.is_cancelled() {
+        drop(writer);
         return Err(FluxaError::Cancelled);
     }
 
     if let Some(err) = fatal_err {
+        drop(writer);
         return Err(err);
     }
 
     if control.is_paused() {
+        drop(writer);
         return Ok(JobOutcome {
             final_path,
             total_bytes: segments_snapshot.iter().map(|s| s.downloaded).sum(),
@@ -1033,6 +1036,8 @@ where
     (persist_cb.lock())(&seg_rec);
 
     if control.is_paused() {
+        drop(write_buf);
+        drop(writer);
         return Ok(JobOutcome {
             final_path,
             total_bytes: offset,
@@ -1041,6 +1046,7 @@ where
         });
     }
 
+    drop(write_buf);
     writer.finalize_to(&final_path)?;
     let verified_checksum = if let Some(algo) = cfg.checksum_algo {
         if let Some(ref expected) = cfg.expected_checksum {

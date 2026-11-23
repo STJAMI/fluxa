@@ -117,6 +117,7 @@ where
         if let Some(c) = ctrl {
             if c.is_paused() || c.is_cancelled() {
                 writer.sync_all()?;
+                drop(writer);
                 return Err(FluxaError::Cancelled);
             }
         }
@@ -135,6 +136,7 @@ where
                 }
             } => {
                 writer.sync_all()?;
+                drop(writer);
                 return Err(FluxaError::Cancelled);
             }
         };
