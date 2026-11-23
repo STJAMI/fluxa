@@ -34,6 +34,7 @@ pub struct TorrentLiveStats {
 pub struct TorrentSessionManager {
     default_output_dir: PathBuf,
     session: Arc<RwLock<Option<Arc<Session>>>>,
+    active_handles: Arc<RwLock<BTreeMap<String, ManagedTorrentHandle>>>,
 }
 
 impl TorrentSessionManager {
@@ -41,6 +42,7 @@ impl TorrentSessionManager {
         Self {
             default_output_dir,
             session: Arc::new(RwLock::new(None)),
+            active_handles: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -62,7 +64,14 @@ impl TorrentSessionManager {
             )));
         }
 
-        let opts = SessionOptions::default();
+        let opts = SessionOptions {
+            persistence: None,
+            dht: Some(librqbit::DhtSessionConfig {
+                persistence: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
 
         let session = Session::new_with_opts(out_dir, opts)
             .await
@@ -79,6 +88,7 @@ impl TorrentSessionManager {
     ) -> FluxaResult<ManagedTorrentHandle> {
         let session = self.get_or_init_session(Some(output_folder)).await?;
         let opts = AddTorrentOptions {
+            overwrite: true,
             output_folder: Some(output_folder.to_string_lossy().to_string()),
             ..Default::default()
         };
@@ -88,8 +98,14 @@ impl TorrentSessionManager {
             .await
             .map_err(|e| FluxaError::Protocol(format!("Failed to add magnet to session: {e}")))?;
 
-        res.into_handle()
-            .ok_or_else(|| FluxaError::Protocol("Magnet did not return torrent handle".into()))
+        let handle = res
+            .into_handle()
+            .ok_or_else(|| FluxaError::Protocol("Magnet did not return torrent handle".into()))?;
+
+        let _ = session.unpause(&handle).await;
+        let hex_hash = handle.info_hash().as_string();
+        self.active_handles.write().await.insert(hex_hash, Arc::clone(&handle));
+        Ok(handle)
     }
 
     pub async fn add_torrent_file(
@@ -102,6 +118,7 @@ impl TorrentSessionManager {
             .map_err(|e| FluxaError::Io(format!("Failed to read .torrent file: {e}")))?;
 
         let opts = AddTorrentOptions {
+            overwrite: true,
             output_folder: Some(output_folder.to_string_lossy().to_string()),
             ..Default::default()
         };
@@ -111,8 +128,41 @@ impl TorrentSessionManager {
             .await
             .map_err(|e| FluxaError::Protocol(format!("Failed to add .torrent to session: {e}")))?;
 
-        res.into_handle()
-            .ok_or_else(|| FluxaError::Protocol("Torrent did not return torrent handle".into()))
+        let handle = res
+            .into_handle()
+            .ok_or_else(|| FluxaError::Protocol("Torrent did not return torrent handle".into()))?;
+
+        let _ = session.unpause(&handle).await;
+        let hex_hash = handle.info_hash().as_string();
+        self.active_handles.write().await.insert(hex_hash, Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    pub async fn add_torrent_bytes(
+        &self,
+        bytes: Vec<u8>,
+        output_folder: &Path,
+    ) -> FluxaResult<ManagedTorrentHandle> {
+        let session = self.get_or_init_session(Some(output_folder)).await?;
+        let opts = AddTorrentOptions {
+            overwrite: true,
+            output_folder: Some(output_folder.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+
+        let res = session
+            .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
+            .await
+            .map_err(|e| FluxaError::Protocol(format!("Failed to add .torrent bytes to session: {e}")))?;
+
+        let handle = res
+            .into_handle()
+            .ok_or_else(|| FluxaError::Protocol("Torrent did not return torrent handle".into()))?;
+
+        let _ = session.unpause(&handle).await;
+        let hex_hash = handle.info_hash().as_string();
+        self.active_handles.write().await.insert(hex_hash, Arc::clone(&handle));
+        Ok(handle)
     }
 
     pub fn get_stats(&self, handle: &ManagedTorrentHandle) -> TorrentLiveStats {
@@ -160,11 +210,37 @@ impl TorrentSessionManager {
         handle: &ManagedTorrentHandle,
         delete_files: bool,
     ) -> FluxaResult<()> {
+        let hex_hash = handle.info_hash().as_string();
+        self.active_handles.write().await.remove(&hex_hash);
         let session = self.get_or_init_session(None).await?;
         session
             .delete(TorrentIdOrHash::Hash(handle.info_hash()), delete_files)
             .await
             .map_err(|e| FluxaError::Protocol(format!("Failed to delete torrent: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn delete_torrent_by_hash(
+        &self,
+        info_hash_hex: &str,
+        delete_files: bool,
+    ) -> FluxaResult<()> {
+        let clean_hex = info_hash_hex.trim().to_ascii_lowercase();
+        self.active_handles.write().await.remove(&clean_hex);
+
+        let session = self.get_or_init_session(None).await?;
+        let match_target = session.with_torrents(|iter| {
+            for (id, handle) in iter {
+                if handle.info_hash().as_string().eq_ignore_ascii_case(&clean_hex) {
+                    return Some((id, Arc::clone(handle)));
+                }
+            }
+            None
+        });
+
+        if let Some((id, _handle)) = match_target {
+            let _ = session.delete(TorrentIdOrHash::Id(id), delete_files).await;
+        }
         Ok(())
     }
 }
@@ -197,18 +273,23 @@ where
             return Err(FluxaError::Cancelled);
         }
         if is_cancelled() {
-            let _ = session_mgr.delete_torrent(&handle, false).await;
+            let _ = session_mgr.delete_torrent(&handle, true).await;
             return Err(FluxaError::Cancelled);
         }
 
-        let stats = session_mgr.get_stats(&handle);
+        let mut stats = session_mgr.get_stats(&handle);
         last_bytes = stats.downloaded_bytes;
-        on_progress(stats.clone());
 
-        if stats.finished {
-            return Ok(stats.total_bytes.max(last_bytes));
+        let is_finished = stats.finished
+            || (stats.total_bytes > 0 && stats.downloaded_bytes >= stats.total_bytes);
+        if is_finished {
+            stats.finished = true;
+            stats.downloaded_bytes = stats.total_bytes.max(last_bytes);
+            on_progress(stats.clone());
+            return Ok(stats.downloaded_bytes);
         }
 
+        on_progress(stats);
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
@@ -345,6 +426,12 @@ pub struct TorrentMeta {
     pub total_size: u64,
     pub trackers: Vec<String>,
     pub web_seeds: Vec<String>,
+}
+
+/// Parses a `.torrent` file from disk and computes its exact SHA-1 `info_hash`.
+pub fn parse_torrent_file(path: &Path) -> FluxaResult<TorrentMeta> {
+    let bytes = std::fs::read(path).map_err(|e| FluxaError::Io(format!("Failed to read .torrent file {}: {e}", path.display())))?;
+    parse_torrent_bytes(&bytes)
 }
 
 /// Parses a `.torrent` file and computes its exact SHA-1 `info_hash`.

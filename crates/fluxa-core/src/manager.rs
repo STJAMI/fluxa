@@ -16,8 +16,8 @@ use fluxa_common::{
 };
 use fluxa_engine::{
     classify_download_kind, compute_file_checksum, filename_from_url, probe_url,
-    resolve_output_path, run_http_download_job, EngineJobConfig, HierarchicalLimiter,
-    JobControlHandle, TokenBucketLimiter,
+    resolve_output_path, run_http_download_job, sanitize_windows_filename, EngineJobConfig,
+    HierarchicalLimiter, JobControlHandle, TokenBucketLimiter,
 };
 use fluxa_media::download_hls_stream;
 use parking_lot::Mutex;
@@ -924,11 +924,37 @@ impl CoreManager {
         .await
         .ok();
 
-        let file_name = req
-            .file_name
-            .clone()
-            .or_else(|| probe_opt.as_ref().map(|p| p.file_name.clone()))
-            .unwrap_or_else(|| filename_from_url(&req.url));
+        let is_magnet = req.media_type.as_deref() == Some("magnet") || req.url.starts_with("magnet:");
+        let is_torrent = req.media_type.as_deref() == Some("torrent") || req.url.ends_with(".torrent");
+
+        let magnet_spec = if is_magnet {
+            fluxa_torrent::parse_magnet_uri(&req.url).ok()
+        } else {
+            None
+        };
+
+        let torrent_meta = if is_torrent && std::path::Path::new(&req.url).exists() {
+            fluxa_torrent::parse_torrent_file(std::path::Path::new(&req.url)).ok()
+        } else {
+            None
+        };
+
+        let file_name = if let Some(ref custom_name) = req.file_name {
+            custom_name.clone()
+        } else if let Some(ref spec) = magnet_spec {
+            if let Some(ref dn) = spec.display_name {
+                sanitize_windows_filename(dn)
+            } else {
+                format!("torrent-{}", &spec.info_hash_hex[..8.min(spec.info_hash_hex.len())])
+            }
+        } else if let Some(ref meta) = torrent_meta {
+            sanitize_windows_filename(&meta.name)
+        } else {
+            probe_opt
+                .as_ref()
+                .map(|p| p.file_name.clone())
+                .unwrap_or_else(|| filename_from_url(&req.url))
+        };
 
         let ext = file_name
             .rsplit_once('.')
@@ -938,7 +964,17 @@ impl CoreManager {
         let category_id = req
             .category_id
             .clone()
-            .unwrap_or_else(|| match_category_for_extension(&ext, &categories));
+            .unwrap_or_else(|| {
+                if is_magnet || is_torrent {
+                    categories
+                        .iter()
+                        .find(|c| c.id == "cat-torrents" || c.id == "torrents")
+                        .map(|c| c.id.clone())
+                        .unwrap_or_else(|| match_category_for_extension(&ext, &categories))
+                } else {
+                    match_category_for_extension(&ext, &categories)
+                }
+            });
 
         let dir = req.dir.clone().unwrap_or_else(|| {
             categories
@@ -965,6 +1001,14 @@ impl CoreManager {
             StartMode::SaveForLater => DownloadStatus::Paused,
         };
 
+        let size = if let Some(ref meta) = torrent_meta {
+            Some(meta.total_size)
+        } else if let Some(ref spec) = magnet_spec {
+            spec.exact_length.or(req.known_size)
+        } else {
+            probe_opt.as_ref().and_then(|p| p.size).or(req.known_size)
+        };
+
         let item = DownloadItem {
             id: Uuid::new_v4().to_string(),
             url: req.url.clone(),
@@ -972,10 +1016,14 @@ impl CoreManager {
             mirrors: req.mirrors.clone(),
             file_name: final_file_name,
             dir,
-            size: probe_opt.as_ref().and_then(|p| p.size).or(req.known_size),
+            size,
             downloaded: 0,
             status,
-            kind: if req.media_type.as_deref() == Some("hls") {
+            kind: if is_magnet {
+                DownloadKind::Magnet
+            } else if is_torrent {
+                DownloadKind::Torrent
+            } else if req.media_type.as_deref() == Some("hls") {
                 DownloadKind::Hls
             } else if req.media_type.as_deref() == Some("dash") {
                 DownloadKind::Dash
@@ -1363,7 +1411,8 @@ impl CoreManager {
                     }
                 }
             } else if item.kind == DownloadKind::Torrent || item.kind == DownloadKind::Magnet {
-                let out_dir = PathBuf::from(&item.dir);
+                let out_dir = PathBuf::from(&item.dir).join(&item.file_name);
+                let _ = std::fs::create_dir_all(&out_dir);
                 let batcher = self.batcher.clone();
                 let id_for_prog = id.clone();
                 let mgr_tor = Arc::clone(self);
@@ -1411,7 +1460,11 @@ impl CoreManager {
                             },
                             speed_bps: stats.speed_bps,
                             eta_secs: None,
-                            status: DownloadStatus::Downloading,
+                            status: if stats.finished {
+                                DownloadStatus::Completed
+                            } else {
+                                DownloadStatus::Downloading
+                            },
                             error: None,
                             segments: vec![],
                             upload_speed_bps: Some(stats.upload_speed_bps),
@@ -1425,6 +1478,7 @@ impl CoreManager {
                     Ok(total_bytes) => {
                         item.size = Some(total_bytes);
                         item.downloaded = total_bytes;
+                        item.status = DownloadStatus::Completed;
                         Ok((total_bytes, None))
                     }
                     Err(e) => {
@@ -2734,8 +2788,20 @@ impl CoreManager {
                     }
                 }
                 self.batcher.remove_download(&id);
-                if delete_partial_file {
-                    if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
+                if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
+                    if d.kind == DownloadKind::Torrent || d.kind == DownloadKind::Magnet {
+                        if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&d.url) {
+                            let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, true).await;
+                        } else if std::path::Path::new(&d.url).exists() {
+                            if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&d.url)) {
+                                let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, true).await;
+                            }
+                        }
+                        if delete_partial_file {
+                            let subfolder = PathBuf::from(&d.dir).join(&d.file_name);
+                            let _ = std::fs::remove_dir_all(subfolder);
+                        }
+                    } else if delete_partial_file {
                         let target = PathBuf::from(&d.dir).join(&d.file_name);
                         let part = fluxa_engine::part_file_path(&target);
                         let _ = std::fs::remove_file(part);
@@ -2764,16 +2830,30 @@ impl CoreManager {
                 }
                 self.batcher.remove_download(&id);
                 if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
-                    let full = PathBuf::from(&d.dir).join(&d.file_name);
-                    let part = fluxa_engine::part_file_path(&full);
-                    let _ = std::fs::remove_file(part);
-                    let _ = std::fs::remove_file(full.with_extension("fluxa-hls.ts"));
-                    let _ = std::fs::remove_file(full.with_extension("fluxa-hls.meta"));
-                    let _ = std::fs::remove_file(full.with_extension("fluxa-dash.meta"));
-                    let _ = std::fs::remove_file(full.with_extension("fluxa-dash-video.m4s"));
-                    let _ = std::fs::remove_file(full.with_extension("fluxa-dash-audio.m4s"));
-                    if delete_file_on_disk {
-                        let _ = std::fs::remove_file(full);
+                    if d.kind == DownloadKind::Torrent || d.kind == DownloadKind::Magnet {
+                        if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&d.url) {
+                            let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, delete_file_on_disk).await;
+                        } else if std::path::Path::new(&d.url).exists() {
+                            if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&d.url)) {
+                                let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, delete_file_on_disk).await;
+                            }
+                        }
+                        if delete_file_on_disk {
+                            let subfolder = PathBuf::from(&d.dir).join(&d.file_name);
+                            let _ = std::fs::remove_dir_all(subfolder);
+                        }
+                    } else {
+                        let full = PathBuf::from(&d.dir).join(&d.file_name);
+                        let part = fluxa_engine::part_file_path(&full);
+                        let _ = std::fs::remove_file(part);
+                        let _ = std::fs::remove_file(full.with_extension("fluxa-hls.ts"));
+                        let _ = std::fs::remove_file(full.with_extension("fluxa-hls.meta"));
+                        let _ = std::fs::remove_file(full.with_extension("fluxa-dash.meta"));
+                        let _ = std::fs::remove_file(full.with_extension("fluxa-dash-video.m4s"));
+                        let _ = std::fs::remove_file(full.with_extension("fluxa-dash-audio.m4s"));
+                        if delete_file_on_disk {
+                            let _ = std::fs::remove_file(full);
+                        }
                     }
                 }
                 self.db.delete_download(&id)?;
@@ -3491,7 +3571,10 @@ pub fn matches_download_target_path(item: &DownloadItem, target: &std::path::Pat
 fn normalize_path_for_compare(p: &std::path::Path) -> String {
     let s = p.to_string_lossy();
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let s = s.replace('/', "\\");
+    let mut s = s.replace('/', "\\");
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
     #[cfg(windows)]
     {
         s.to_lowercase()
