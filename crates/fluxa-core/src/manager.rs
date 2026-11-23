@@ -1283,6 +1283,8 @@ impl CoreManager {
             return Ok(());
         }
         let settings = self.db.load_settings()?;
+        let temp_dir = self.resolve_temp_dir(&settings);
+        let _ = std::fs::create_dir_all(&temp_dir);
         if settings.prevent_sleep_while_downloading {
             self.get_power_controller().set_prevent_sleep(true);
         }
@@ -1734,12 +1736,14 @@ impl CoreManager {
                 let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
                 let item_upsert_cb = Arc::clone(&item_for_upsert);
 
+                let temp_part = temp_dir.join(format!("{}.fluxa.part", id));
                 let res = fluxa_engine::download_ftp_with_resume(
                     &item.url,
                     &out_path,
                     resume_offset,
                     &limiter,
                     Some(&ctrl_ftp),
+                    Some(&temp_part),
                     move |bytes, total_size_opt| {
                         if ctrl_ftp_cb.is_paused() || ctrl_ftp_cb.is_cancelled() {
                             return;
@@ -1817,6 +1821,7 @@ impl CoreManager {
                     write_motw: settings.write_mark_of_the_web,
                     max_segment_retries: 5,
                     chunk_stall_timeout: *self.chunk_stall_timeout_override.read(),
+                    temp_dir: Some(temp_dir.clone()),
                 };
 
                 let batcher = self.batcher.clone();
@@ -2860,14 +2865,29 @@ impl CoreManager {
             return true;
         }
 
-        let temp_dir = self.data_dir.join("temp");
-        let temp_part_id = temp_dir.join(format!("{}.fluxa-part", item.id));
-        let temp_part_name = temp_dir.join(format!("{}.fluxa-part", item.file_name));
-        if temp_part_id.exists() || temp_part_name.exists() {
+        let temp_dir = if let Ok(settings) = self.db.load_settings() {
+            self.resolve_temp_dir(&settings)
+        } else {
+            self.data_dir.join("temp")
+        };
+        let temp_part_id = temp_dir.join(format!("{}.fluxa.part", item.id));
+        let temp_part_id2 = temp_dir.join(format!("{}.fluxa-part", item.id));
+        let temp_part_name = temp_dir.join(format!("{}.fluxa.part", item.file_name));
+        let temp_part_name2 = temp_dir.join(format!("{}.fluxa-part", item.file_name));
+        if temp_part_id.exists() || temp_part_id2.exists() || temp_part_name.exists() || temp_part_name2.exists() {
             return true;
         }
 
         false
+    }
+
+    pub fn resolve_temp_dir(&self, settings: &fluxa_common::AppSettings) -> PathBuf {
+        let trimmed = settings.temp_dir.trim();
+        if !trimmed.is_empty() {
+            PathBuf::from(trimmed)
+        } else {
+            self.data_dir.join("temp")
+        }
     }
 
     pub async fn restart_download(self: &Arc<Self>, id: &DownloadId) -> FluxaResult<()> {
@@ -2977,6 +2997,17 @@ impl CoreManager {
                 let _ = std::fs::remove_file(full.with_extension("fluxa-dash.meta"));
                 let _ = std::fs::remove_file(full.with_extension("fluxa-dash-video.m4s"));
                 let _ = std::fs::remove_file(full.with_extension("fluxa-dash-audio.m4s"));
+                if let Ok(settings) = self.db.load_settings() {
+                    let temp_dir = self.resolve_temp_dir(&settings);
+                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.id)));
+                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.id)));
+                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.file_name)));
+                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.file_name)));
+                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.ts", d.file_name)));
+                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.meta", d.file_name)));
+                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash-video.m4s", d.file_name)));
+                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash.meta", d.file_name)));
+                }
                 if delete_file_on_disk {
                     if let Err(e) = std::fs::remove_file(&full) {
                         if e.kind() != std::io::ErrorKind::NotFound {
@@ -3223,6 +3254,17 @@ impl CoreManager {
                         let _ = std::fs::remove_file(target.with_extension("fluxa-dash.meta"));
                         let _ = std::fs::remove_file(target.with_extension("fluxa-dash-video.m4s"));
                         let _ = std::fs::remove_file(target.with_extension("fluxa-dash-audio.m4s"));
+                        if let Ok(settings) = self.db.load_settings() {
+                            let temp_dir = self.resolve_temp_dir(&settings);
+                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.id)));
+                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.id)));
+                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.file_name)));
+                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.file_name)));
+                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.ts", d.file_name)));
+                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.meta", d.file_name)));
+                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash-video.m4s", d.file_name)));
+                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash.meta", d.file_name)));
+                        }
                     }
                 }
                 self.downloads.write().remove(&id);

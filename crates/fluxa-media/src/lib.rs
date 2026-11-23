@@ -645,7 +645,10 @@ where
         if output_path.exists() {
             let _ = std::fs::remove_file(output_path);
         }
-        std::fs::rename(&ts_temp, output_path)?;
+        if let Err(_) = std::fs::rename(&ts_temp, output_path) {
+            std::fs::copy(&ts_temp, output_path)?;
+            let _ = std::fs::remove_file(&ts_temp);
+        }
     }
 
     Ok(total_bytes)
@@ -776,7 +779,10 @@ where
         if output_path.exists() {
             let _ = std::fs::remove_file(output_path);
         }
-        std::fs::rename(&m4s_temp, output_path)?;
+        if let Err(_) = std::fs::rename(&m4s_temp, output_path) {
+            std::fs::copy(&m4s_temp, output_path)?;
+            let _ = std::fs::remove_file(&m4s_temp);
+        }
     }
 
     Ok(total_bytes)

@@ -598,6 +598,7 @@ impl StorageDb {
             default_post_queue_action: FinishScheduleAction::None,
             yt_dlp_path: None,
             ffmpeg_path: None,
+            temp_dir: String::new(),
         }
     }
 

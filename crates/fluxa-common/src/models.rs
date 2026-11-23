@@ -570,12 +570,15 @@ pub struct AppSettings {
     pub yt_dlp_path: Option<String>,
     #[serde(default)]
     pub ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub temp_dir: String,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             default_download_dir: "C:\\Downloads".into(),
+            temp_dir: String::new(),
             default_connections: 8,
             max_global_connections: 64,
             global_speed_limit_bps: None,

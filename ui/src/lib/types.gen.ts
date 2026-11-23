@@ -203,6 +203,7 @@ export interface AppSettings {
   default_post_queue_action?: FinishScheduleAction;
   yt_dlp_path?: string | null;
   ffmpeg_path?: string | null;
+  temp_dir?: string;
 }
 
 export interface SidecarStatus {

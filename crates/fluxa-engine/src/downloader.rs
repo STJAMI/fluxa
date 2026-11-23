@@ -53,6 +53,7 @@ pub struct EngineJobConfig {
     pub write_motw: bool,
     pub max_segment_retries: u8,
     pub chunk_stall_timeout: Option<Duration>,
+    pub temp_dir: Option<PathBuf>,
 }
 
 impl EngineJobConfig {
@@ -61,7 +62,19 @@ impl EngineJobConfig {
     }
 
     pub fn part_path(&self) -> PathBuf {
-        part_file_path(&self.final_path())
+        if let Some(ref t) = self.temp_dir {
+            let by_id = t.join(format!("{}.fluxa.part", self.id));
+            if by_id.exists() {
+                return by_id;
+            }
+            let legacy_part = part_file_path(&self.final_path());
+            if legacy_part.exists() {
+                return legacy_part;
+            }
+            by_id
+        } else {
+            part_file_path(&self.final_path())
+        }
     }
 }
 
@@ -1107,6 +1120,7 @@ mod tests {
             write_motw: true,
             max_segment_retries: 5,
             chunk_stall_timeout: None,
+            temp_dir: None,
         }
     }
 

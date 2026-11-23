@@ -206,6 +206,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   schedules: [],
   settings: {
     default_download_dir: '',
+    temp_dir: '',
     default_connections: 8,
     max_global_connections: 32,
     global_speed_limit_bps: null,

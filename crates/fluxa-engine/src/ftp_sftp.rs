@@ -32,6 +32,7 @@ pub async fn download_ftp_with_resume<F>(
     resume_offset: u64,
     limiter: &HierarchicalLimiter,
     ctrl: Option<&JobControlHandle>,
+    temp_part_path: Option<&Path>,
     mut on_progress: F,
 ) -> FluxaResult<u64>
 where
@@ -108,7 +109,17 @@ where
     }
     send_ftp_cmd(&mut write_half, &mut reader, &format!("RETR {remote_path}")).await?;
 
-    let part_path = part_file_path(final_path);
+    let part_path = if let Some(t) = temp_part_path {
+        if t.exists() {
+            t.to_path_buf()
+        } else if part_file_path(final_path).exists() {
+            part_file_path(final_path)
+        } else {
+            t.to_path_buf()
+        }
+    } else {
+        part_file_path(final_path)
+    };
     let writer = PositionalFileWriter::open_or_create(&part_path, None)?;
     let mut offset = resume_offset;
     let mut buf = vec![0u8; 64 * 1024];
@@ -314,6 +325,7 @@ mod tests {
             0,
             &limiter,
             None,
+            None,
             |_bytes, _size| {},
         )
         .await;
@@ -348,6 +360,7 @@ mod tests {
             0,
             &limiter,
             None,
+            None,
             |_bytes, size_opt| {
                 if size_opt.is_some() {
                     observed_size = size_opt;
@@ -373,6 +386,7 @@ mod tests {
             &target_resume,
             4096,
             &limiter,
+            None,
             None,
             |_bytes, _size| {},
         )
@@ -401,6 +415,7 @@ mod tests {
             &target,
             0,
             &limiter,
+            None,
             None,
             |_bytes, _size| {},
         )

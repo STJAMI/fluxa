@@ -87,6 +87,13 @@ export const SettingsModal: React.FC = () => {
     }
   };
 
+  const handlePickTempDirectory = async () => {
+    const dir = await coreClient.pickDirectory();
+    if (dir) {
+      setLocalSettings((prev) => ({ ...prev, temp_dir: dir }));
+    }
+  };
+
   const handleSave = async () => {
     const rawRetries = Number(localSettings.max_network_retries);
     const sanitizedRetries = isNaN(rawRetries) ? 0 : Math.max(0, Math.min(20, Math.floor(rawRetries)));
@@ -218,6 +225,33 @@ export const SettingsModal: React.FC = () => {
                       <FolderOpen className="w-4 h-4" />
                     </button>
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-content-secondary font-medium mb-1">
+                    Temporary / Incomplete Downloads Folder
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Default (%APPDATA%\Fluxa\temp)"
+                      value={localSettings.temp_dir || ''}
+                      onChange={(e) => setLocalSettings({ ...localSettings, temp_dir: e.target.value })}
+                      className="flex-1 glass-input text-xs font-mono"
+                      aria-label="Temporary / Incomplete Downloads Folder"
+                    />
+                    <button
+                      type="button"
+                      onClick={handlePickTempDirectory}
+                      className="glass-btn h-9 w-9 p-0 shrink-0 text-content-secondary hover:text-content-primary"
+                      title="Browse temporary folder"
+                    >
+                      <FolderOpen className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-content-tertiary mt-1">
+                    Incomplete (.fluxa.part) and segment files are stored here and moved to destination on completion.
+                  </p>
                 </div>
 
                 <div className="space-y-2.5 pt-2 border-t border-border">

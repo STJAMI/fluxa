@@ -239,11 +239,33 @@ impl PositionalFileWriter {
     pub fn finalize_to(self, final_path: &Path) -> FluxaResult<()> {
         self.file.sync_all()?;
         drop(self.file);
-        if final_path.exists() {
-            let _ = std::fs::remove_file(final_path);
-        }
-        std::fs::rename(&self.part_path, final_path)?;
+        move_file_cross_device(&self.part_path, final_path)?;
         Ok(())
+    }
+}
+
+/// Moves a file from `src` to `dst`, seamlessly falling back to `std::fs::copy` +
+/// `std::fs::remove_file` when the paths cross volume/device boundaries (e.g. Windows error 17).
+pub fn move_file_cross_device(src: &Path, dst: &Path) -> FluxaResult<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dst.exists() {
+        let _ = std::fs::remove_file(dst);
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            std::fs::copy(src, dst).map_err(|copy_err| {
+                FluxaError::Io(format!(
+                    "Failed to move file across devices from {} to {}: rename ({rename_err}), copy ({copy_err})",
+                    src.display(),
+                    dst.display()
+                ))
+            })?;
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
     }
 }
 
