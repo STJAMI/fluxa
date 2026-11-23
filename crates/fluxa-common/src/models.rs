@@ -365,6 +365,8 @@ pub struct AddDownloadRequest {
     #[serde(default)]
     pub media_type: Option<String>,
     pub media_format_id: Option<String>,
+    #[serde(default)]
+    pub torrent_bytes_b64: Option<String>,
     pub subtitle_langs: Option<Vec<String>>,
     pub audio_only_format: Option<String>,
     pub selected_file_indices: Option<Vec<usize>>,

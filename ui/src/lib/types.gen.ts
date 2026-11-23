@@ -282,6 +282,7 @@ export interface DownloadItem {
   revision?: number;
   media_type?: string | null;
   media_format_id?: string | null;
+  torrent_bytes_b64?: string | null;
   upload_speed_bps?: number | null;
   peers?: number | null;
 }
@@ -309,6 +310,7 @@ export interface AddDownloadRequest {
   post_action?: PostDownloadAction;
   media_type?: string | null;
   media_format_id?: string | null;
+  torrent_bytes_b64?: string | null;
   subtitle_langs?: string[] | null;
   audio_only_format?: string | null;
   selected_file_indices?: number[] | null;

@@ -92,6 +92,7 @@ export const AddDownloadDialog: React.FC = () => {
   const [mediaProbeResult, setMediaProbeResult] = useState<MediaProbeResult | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState<string | null>(null);
   const [mediaType, setMediaType] = useState<string | null>(null);
+  const [torrentBytesB64, setTorrentBytesB64] = useState<string | null>(null);
 
   // Batch pattern state
   const [batchPattern, setBatchPattern] = useState('');
@@ -130,6 +131,7 @@ export const AddDownloadDialog: React.FC = () => {
     setConnections(settings.default_connections || 8);
     setQueueId(settings.default_queue_id || 'main');
     setStartMode('start_now');
+    setTorrentBytesB64(null);
 
     const pending = useFluxaStore.getState().pendingCaptureRequest;
     if (pending) {
@@ -310,6 +312,7 @@ export const AddDownloadDialog: React.FC = () => {
         user_agent: capturedMeta.user_agent || undefined,
         media_type: mediaType || (isVideo ? 'ytdlp' : undefined),
         media_format_id: selectedFormatId || undefined,
+        torrent_bytes_b64: torrentBytesB64 || undefined,
       };
 
       await coreClient.dispatch('add_download', req);
@@ -355,6 +358,7 @@ export const AddDownloadDialog: React.FC = () => {
     setMediaProbeResult(null);
     setSelectedFormatId(null);
     setMediaType(null);
+    setTorrentBytesB64(null);
     setBatchPattern('');
     setExpandedUrls([]);
     setExpectedChecksum('');
@@ -452,6 +456,7 @@ export const AddDownloadDialog: React.FC = () => {
                   onChange={(e) => {
                     const val = e.target.value;
                     setUrl(val);
+                    setTorrentBytesB64(null);
                     const lower = val.trim().toLowerCase();
                     if (lower.startsWith('magnet:') || lower.endsWith('.torrent')) {
                       const cat = categories.find((c) => c.id === 'cat-torrents' || c.id === 'torrents');
@@ -470,7 +475,7 @@ export const AddDownloadDialog: React.FC = () => {
                   <input
                     type="file"
                     accept=".torrent"
-                    onChange={(e) => {
+                    onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (file) {
                         setUrl(file.name);
@@ -478,6 +483,20 @@ export const AddDownloadDialog: React.FC = () => {
                         setMediaType('torrent');
                         const cat = categories.find((c) => c.id === 'cat-torrents' || c.id === 'torrents');
                         if (cat) setCategoryId(cat.id);
+                        try {
+                          const buffer = await file.arrayBuffer();
+                          const bytes = new Uint8Array(buffer);
+                          let binary = '';
+                          const chunkSize = 8192;
+                          for (let i = 0; i < bytes.length; i += chunkSize) {
+                            const chunk = bytes.subarray(i, i + chunkSize);
+                            binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
+                          }
+                          const b64 = btoa(binary);
+                          setTorrentBytesB64(b64);
+                        } catch (err) {
+                          console.error('Failed to read .torrent file:', err);
+                        }
                       }
                     }}
                     className="hidden"

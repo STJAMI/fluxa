@@ -924,8 +924,22 @@ impl CoreManager {
         .await
         .ok();
 
+        let torrent_bytes_opt: Option<Vec<u8>> = if let Some(ref b64) = req.torrent_bytes_b64 {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
+        } else if req.url.starts_with("data:") && req.url.contains(";base64,") {
+            if let Some((_, b64)) = req.url.split_once(";base64,") {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let is_magnet = req.media_type.as_deref() == Some("magnet") || req.url.starts_with("magnet:");
-        let is_torrent = req.media_type.as_deref() == Some("torrent") || req.url.ends_with(".torrent");
+        let is_torrent = torrent_bytes_opt.is_some() || req.media_type.as_deref() == Some("torrent") || req.url.ends_with(".torrent");
 
         let magnet_spec = if is_magnet {
             fluxa_torrent::parse_magnet_uri(&req.url).ok()
@@ -933,7 +947,9 @@ impl CoreManager {
             None
         };
 
-        let torrent_meta = if is_torrent && std::path::Path::new(&req.url).exists() {
+        let torrent_meta = if let Some(ref bytes) = torrent_bytes_opt {
+            fluxa_torrent::parse_torrent_bytes(bytes).ok()
+        } else if is_torrent && std::path::Path::new(&req.url).exists() {
             fluxa_torrent::parse_torrent_file(std::path::Path::new(&req.url)).ok()
         } else {
             None
@@ -1009,9 +1025,30 @@ impl CoreManager {
             probe_opt.as_ref().and_then(|p| p.size).or(req.known_size)
         };
 
+        let download_id = Uuid::new_v4().to_string();
+        let final_url = if let Some(ref bytes) = torrent_bytes_opt {
+            let torrents_dir = self.data_dir.join("torrents");
+            let _ = std::fs::create_dir_all(&torrents_dir);
+            let saved_path = torrents_dir.join(format!("{}.torrent", &download_id));
+            let _ = std::fs::write(&saved_path, bytes);
+            saved_path.to_string_lossy().to_string()
+        } else if is_torrent && std::path::Path::new(&req.url).exists() {
+            let torrents_dir = self.data_dir.join("torrents");
+            let _ = std::fs::create_dir_all(&torrents_dir);
+            let saved_path = torrents_dir.join(format!("{}.torrent", &download_id));
+            if let Ok(bytes) = std::fs::read(&req.url) {
+                let _ = std::fs::write(&saved_path, bytes);
+                saved_path.to_string_lossy().to_string()
+            } else {
+                req.url.clone()
+            }
+        } else {
+            req.url.clone()
+        };
+
         let item = DownloadItem {
-            id: Uuid::new_v4().to_string(),
-            url: req.url.clone(),
+            id: download_id,
+            url: final_url,
             final_url: probe_opt.as_ref().map(|p| p.final_url.clone()),
             mirrors: req.mirrors.clone(),
             file_name: final_file_name,
@@ -2800,6 +2837,7 @@ impl CoreManager {
                         if delete_partial_file {
                             let subfolder = PathBuf::from(&d.dir).join(&d.file_name);
                             let _ = std::fs::remove_dir_all(subfolder);
+                            let _ = std::fs::remove_file(self.data_dir.join("torrents").join(format!("{id}.torrent")));
                         }
                     } else if delete_partial_file {
                         let target = PathBuf::from(&d.dir).join(&d.file_name);
@@ -2841,6 +2879,7 @@ impl CoreManager {
                         if delete_file_on_disk {
                             let subfolder = PathBuf::from(&d.dir).join(&d.file_name);
                             let _ = std::fs::remove_dir_all(subfolder);
+                            let _ = std::fs::remove_file(self.data_dir.join("torrents").join(format!("{id}.torrent")));
                         }
                     } else {
                         let full = PathBuf::from(&d.dir).join(&d.file_name);
@@ -3415,6 +3454,7 @@ impl CoreManager {
                     post_action: Default::default(),
                     media_type,
                     media_format_id: None,
+                    torrent_bytes_b64: None,
                     subtitle_langs: None,
                     audio_only_format: None,
                     selected_file_indices: None,
@@ -3497,6 +3537,7 @@ impl CoreManager {
                         post_action: Default::default(),
                         media_type: None,
                         media_format_id: None,
+                        torrent_bytes_b64: None,
                         subtitle_langs: None,
                         audio_only_format: None,
                         selected_file_indices: None,

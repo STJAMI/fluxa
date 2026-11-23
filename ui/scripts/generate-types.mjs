@@ -298,7 +298,9 @@ export interface AddDownloadRequest {
   conflict_policy?: ConflictPolicy;
   start_mode?: StartMode;
   post_action?: PostDownloadAction;
+  media_type?: string | null;
   media_format_id?: string | null;
+  torrent_bytes_b64?: string | null;
   subtitle_langs?: string[] | null;
   audio_only_format?: string | null;
   selected_file_indices?: number[] | null;
