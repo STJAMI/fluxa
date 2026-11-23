@@ -235,6 +235,10 @@ export const DetailDrawer: React.FC = () => {
     setTags(tags.filter((t) => t !== tagToRemove));
   };
 
+  if (!item) {
+    return null;
+  }
+
   return (
     <aside data-testid="detail-drawer" className="w-96 border-l border-border bg-surface backdrop-blur-glass flex flex-col h-full shrink-0 select-none z-20 animate-in slide-in-from-right-4 duration-200">
       {/* Drawer Header */}

@@ -192,6 +192,9 @@ interface FluxaState {
 
 let isStoreInitializing = false;
 let unsubscribeCoreEvents: (() => void) | null = null;
+let pendingDiffs: ProgressBatchPayload | null = null;
+let rafHandle = 0;
+const removedTombstones = new Set<string>();
 
 export const useFluxaStore = create<FluxaState>((set, get) => ({
   downloads: {},
@@ -298,9 +301,9 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
       // rAF-batch accumulator: coalesce all progress_batch events that arrive
       // within a single animation frame into one Zustand setState call.
-      let pendingDiffs: ProgressBatchPayload | null = null;
-      let rafHandle = 0;
-      const removedTombstones = new Set<string>();
+      pendingDiffs = null;
+      rafHandle = 0;
+      removedTombstones.clear();
 
       const flushPendingDiffs = () => {
         rafHandle = 0;
@@ -725,7 +728,39 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
 
   deleteDownload: async (id: DownloadId, deleteDisk = false) => {
-    await coreClient.dispatch('delete_download', { id, delete_file_on_disk: deleteDisk });
+    const state = get();
+    removedTombstones.add(id);
+    setTimeout(() => {
+      removedTombstones.delete(id);
+    }, 60000);
+    if (pendingDiffs) {
+      pendingDiffs = {
+        ...pendingDiffs,
+        diffs: pendingDiffs.diffs.filter((d) => d.id !== id),
+      };
+    }
+    const updatedDownloads = { ...state.downloads };
+    delete updatedDownloads[id];
+    const updatedIds = state.downloadIds.filter((itemId) => itemId !== id);
+    const updatedSelected = state.selectedIds.filter((itemId) => itemId !== id);
+    const updatedDrawer = state.activeDrawerId === id ? null : state.activeDrawerId;
+    const metrics = computeActiveMetrics(updatedDownloads);
+
+    set({
+      downloads: updatedDownloads,
+      downloadIds: updatedIds,
+      selectedIds: updatedSelected,
+      activeDrawerId: updatedDrawer,
+      globalSpeedBps: metrics.globalSpeedBps,
+      activeCount: metrics.activeCount,
+      sidebarCounts: computeSidebarCounts(updatedDownloads),
+    });
+
+    try {
+      await coreClient.dispatch('delete_download', { id, delete_file_on_disk: deleteDisk });
+    } catch (err) {
+      console.error('[useFluxaStore] deleteDownload error:', err);
+    }
   },
 
   retryDownload: async (id: DownloadId) => {

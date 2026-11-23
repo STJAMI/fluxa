@@ -2714,6 +2714,58 @@ impl CoreManager {
         Ok(())
     }
 
+    pub async fn delete_download(&self, id: &DownloadId, delete_file_on_disk: bool) -> FluxaResult<()> {
+        self.mark_cancelled_or_deleted(id);
+        {
+            let mut controls = self.active_controls.lock();
+            if let Some(w) = controls.get_mut(id) {
+                w.stopping = true;
+                w.ctrl.cancel();
+            }
+        }
+        self.batcher.remove_download(id);
+        if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| &x.id == id) {
+            if d.kind == DownloadKind::Torrent || d.kind == DownloadKind::Magnet {
+                if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&d.url) {
+                    let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, delete_file_on_disk).await;
+                } else if std::path::Path::new(&d.url).exists() {
+                    if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&d.url)) {
+                        let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, delete_file_on_disk).await;
+                    }
+                }
+                if delete_file_on_disk {
+                    let subfolder = PathBuf::from(&d.dir).join(&d.file_name);
+                    if let Err(e) = std::fs::remove_dir_all(&subfolder) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            let _ = std::fs::remove_file(&subfolder);
+                        }
+                    }
+                    let _ = std::fs::remove_file(self.data_dir.join("torrents").join(format!("{id}.torrent")));
+                }
+            } else {
+                let full = PathBuf::from(&d.dir).join(&d.file_name);
+                let part = fluxa_engine::part_file_path(&full);
+                let _ = std::fs::remove_file(part);
+                let _ = std::fs::remove_file(full.with_extension("fluxa-hls.ts"));
+                let _ = std::fs::remove_file(full.with_extension("fluxa-hls.meta"));
+                let _ = std::fs::remove_file(full.with_extension("fluxa-dash.meta"));
+                let _ = std::fs::remove_file(full.with_extension("fluxa-dash-video.m4s"));
+                let _ = std::fs::remove_file(full.with_extension("fluxa-dash-audio.m4s"));
+                if delete_file_on_disk {
+                    if let Err(e) = std::fs::remove_file(&full) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            let _ = std::fs::remove_dir_all(&full);
+                        }
+                    }
+                }
+            }
+        }
+        self.downloads.write().remove(id);
+        self.db.delete_download(id)?;
+        self.emit(CoreEvent::DownloadRemoved { id: id.clone() });
+        Ok(())
+    }
+
     /// Executes any `CoreCommand` sent by the UI and returns a JSON-serializable response.
     pub async fn handle_command(
         self: &Arc<Self>,
@@ -2947,6 +2999,7 @@ impl CoreManager {
                         let _ = std::fs::remove_file(target.with_extension("fluxa-dash-audio.m4s"));
                     }
                 }
+                self.downloads.write().remove(&id);
                 self.db.delete_download(&id)?;
                 self.emit(CoreEvent::DownloadRemoved { id });
                 Ok(serde_json::json!({ "ok": true }))
@@ -2955,45 +3008,7 @@ impl CoreManager {
                 id,
                 delete_file_on_disk,
             } => {
-                self.mark_cancelled_or_deleted(&id);
-                {
-                    let mut controls = self.active_controls.lock();
-                    if let Some(w) = controls.get_mut(&id) {
-                        w.stopping = true;
-                        w.ctrl.cancel();
-                    }
-                }
-                self.batcher.remove_download(&id);
-                if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
-                    if d.kind == DownloadKind::Torrent || d.kind == DownloadKind::Magnet {
-                        if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&d.url) {
-                            let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, delete_file_on_disk).await;
-                        } else if std::path::Path::new(&d.url).exists() {
-                            if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&d.url)) {
-                                let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, delete_file_on_disk).await;
-                            }
-                        }
-                        if delete_file_on_disk {
-                            let subfolder = PathBuf::from(&d.dir).join(&d.file_name);
-                            let _ = std::fs::remove_dir_all(subfolder);
-                            let _ = std::fs::remove_file(self.data_dir.join("torrents").join(format!("{id}.torrent")));
-                        }
-                    } else {
-                        let full = PathBuf::from(&d.dir).join(&d.file_name);
-                        let part = fluxa_engine::part_file_path(&full);
-                        let _ = std::fs::remove_file(part);
-                        let _ = std::fs::remove_file(full.with_extension("fluxa-hls.ts"));
-                        let _ = std::fs::remove_file(full.with_extension("fluxa-hls.meta"));
-                        let _ = std::fs::remove_file(full.with_extension("fluxa-dash.meta"));
-                        let _ = std::fs::remove_file(full.with_extension("fluxa-dash-video.m4s"));
-                        let _ = std::fs::remove_file(full.with_extension("fluxa-dash-audio.m4s"));
-                        if delete_file_on_disk {
-                            let _ = std::fs::remove_file(full);
-                        }
-                    }
-                }
-                self.db.delete_download(&id)?;
-                self.emit(CoreEvent::DownloadRemoved { id });
+                self.delete_download(&id, delete_file_on_disk).await?;
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::RetryDownload { id } => {

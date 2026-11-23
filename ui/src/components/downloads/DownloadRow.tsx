@@ -121,7 +121,9 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
       setContextMenuPos({ x: e.clientX, y: e.clientY });
     };
 
-    const handleDoubleClick = async () => {
+    const handleDoubleClick = async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      e.preventDefault();
       if (item.status === 'completed') {
         const fullPath = `${item.dir}\\${item.file_name}`;
         await coreClient.openFile(fullPath, item.id);
@@ -136,6 +138,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
     const handleOpenFolder = async (e: React.MouseEvent) => {
       e.stopPropagation();
+      e.preventDefault();
       const fullPath = item.dir
         ? item.dir.endsWith('\\') || item.dir.endsWith('/')
           ? `${item.dir}${item.file_name}`
@@ -349,6 +352,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                 data-testid="pause-button"
                 onClick={(e) => {
                   e.stopPropagation();
+                  e.preventDefault();
                   onPause(item.id);
                 }}
                 className="glass-btn-sm h-7 w-7 p-0 rounded-control text-content-secondary hover:text-status-warning hover:bg-status-warning/10"
@@ -370,6 +374,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                 data-testid="resume-button"
                 onClick={(e) => {
                   e.stopPropagation();
+                  e.preventDefault();
                   item.status === 'failed' ? onRetry(item.id) : onResume(item.id);
                 }}
                 className="glass-btn-sm h-7 w-7 p-0 rounded-control text-content-secondary hover:text-status-success hover:bg-status-success/10"
@@ -383,6 +388,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               data-testid="details-button"
               onClick={(e) => {
                 e.stopPropagation();
+                e.preventDefault();
                 onOpenDrawer(item.id);
               }}
               className="glass-btn-sm h-7 w-7 p-0 rounded-control text-content-secondary hover:text-content-primary hover:bg-surface-hover"
@@ -395,6 +401,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               data-testid="delete-button"
               onClick={(e) => {
                 e.stopPropagation();
+                e.preventDefault();
                 onDelete(item.id, false);
               }}
               className="glass-btn-sm h-7 w-7 p-0 rounded-control text-content-secondary hover:text-status-error hover:bg-status-error/10"
