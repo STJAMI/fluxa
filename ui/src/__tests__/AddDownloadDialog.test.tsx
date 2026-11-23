@@ -205,4 +205,42 @@ describe('AddDownloadDialog', () => {
     const categorySelect = screen.getByDisplayValue('Torrents') as HTMLSelectElement;
     expect(categorySelect.value).toBe('cat-torrents');
   });
+
+  it('reads .torrent file selection into base64 and includes in add_download payload', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockResolvedValue(undefined as never);
+
+    render(<AddDownloadDialog />);
+
+    const fakeTorrentBytes = new Uint8Array([100, 56, 58, 97, 110, 110]);
+    const file = new File([fakeTorrentBytes], 'wired-cd.torrent', { type: 'application/x-bittorrent' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: async () => fakeTorrentBytes.buffer,
+    });
+
+    const fileInput = document.querySelector('input[type="file"][accept=".torrent"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+
+    fireEvent.change(fileInput, { target: { files: [file] } });
+
+    await waitFor(() => {
+      const urlInput = screen.getByPlaceholderText(/https:\/\/example\.com\/file\.iso/i) as HTMLInputElement;
+      expect(urlInput.value).toBe('wired-cd.torrent');
+    });
+
+    const submitBtn = screen.getByRole('button', { name: /Download Now/i });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        'add_download',
+        expect.objectContaining({
+          url: 'wired-cd.torrent',
+          media_type: 'torrent',
+          torrent_bytes_b64: btoa('d8:ann'),
+        })
+      );
+    });
+
+    dispatchSpy.mockRestore();
+  });
 });

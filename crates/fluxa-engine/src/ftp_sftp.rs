@@ -381,4 +381,32 @@ mod tests {
         let resumed_bytes = std::fs::read(&target_resume).unwrap();
         assert_eq!(resumed_bytes, test_data);
     }
+
+    #[tokio::test]
+    async fn test_multiline_ftp_banner_downloads_cleanly() {
+        let test_data = (0..4096).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let ftp_server = fluxa_testserver::MockFtpServer::spawn_with_multiline_banners(test_data.clone()).await;
+
+        let limiter = HierarchicalLimiter::new(
+            crate::limiter::TokenBucketLimiter::new(None),
+            None,
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("multiline.bin");
+
+        let downloaded = download_ftp_with_resume(
+            &ftp_server.url("/pub/multiline.bin"),
+            &target,
+            0,
+            &limiter,
+            None,
+            |_bytes, _size| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(downloaded, 4096);
+        let on_disk = std::fs::read(&target).unwrap();
+        assert_eq!(on_disk, test_data);
+    }
 }

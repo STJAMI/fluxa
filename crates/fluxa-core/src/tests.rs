@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use fluxa_common::{
     AddDownloadRequest, ChecksumAlgo, ConflictPolicy, CoreCommand, CoreEvent, DownloadItem,
-    DownloadStatus, FinishScheduleAction, PostDownloadAction, ProgressDiff, ProxyConfig, QueueConfig, ScheduleConfig,
-    SegmentRecord, StartMode,
+    DownloadKind, DownloadStatus, FinishScheduleAction, PostDownloadAction, ProgressDiff,
+    ProxyConfig, QueueConfig, ScheduleConfig, SegmentRecord, StartMode, StreamMode,
 };
 use fluxa_engine::compute_file_checksum;
 use fluxa_testserver::{expected_sha256_for_size, TestServerHandle};
@@ -82,6 +82,7 @@ fn sample_request(url: &str, file_name: &str, dir: &TempDir) -> AddDownloadReque
         post_action: Default::default(),
         media_type: None,
         media_format_id: None,
+        torrent_bytes_b64: None,
         subtitle_langs: None,
         audio_only_format: None,
         selected_file_indices: None,
@@ -2957,6 +2958,7 @@ async fn test_hls_and_dash_media_type_dispatch_and_pause_preservation() {
         post_action: Default::default(),
         media_type: Some("hls".into()),
         media_format_id: None,
+        torrent_bytes_b64: None,
         subtitle_langs: None,
         audio_only_format: None,
         selected_file_indices: None,
@@ -2994,6 +2996,7 @@ async fn test_hls_and_dash_media_type_dispatch_and_pause_preservation() {
         post_action: Default::default(),
         media_type: Some("dash".into()),
         media_format_id: Some("1080p".into()),
+        torrent_bytes_b64: None,
         subtitle_langs: None,
         audio_only_format: None,
         selected_file_indices: None,
@@ -3037,6 +3040,7 @@ async fn test_torrent_and_magnet_dispatch_and_pause_preservation() {
         post_action: Default::default(),
         media_type: None,
         media_format_id: None,
+        torrent_bytes_b64: None,
         subtitle_langs: None,
         audio_only_format: None,
         selected_file_indices: None,
@@ -3074,6 +3078,7 @@ async fn test_torrent_and_magnet_dispatch_and_pause_preservation() {
         post_action: Default::default(),
         media_type: None,
         media_format_id: None,
+        torrent_bytes_b64: None,
         subtitle_langs: None,
         audio_only_format: None,
         selected_file_indices: None,
@@ -3121,6 +3126,7 @@ async fn test_ftp_dispatch_download_and_pause_preservation() {
         post_action: Default::default(),
         media_type: None,
         media_format_id: None,
+        torrent_bytes_b64: None,
         subtitle_langs: None,
         audio_only_format: None,
         selected_file_indices: None,
@@ -3186,6 +3192,7 @@ async fn test_real_world_phase_d2_offline_integration() {
         post_action: Default::default(),
         media_type: None,
         media_format_id: None,
+        torrent_bytes_b64: None,
         subtitle_langs: None,
         audio_only_format: None,
         selected_file_indices: None,
@@ -3264,4 +3271,375 @@ async fn test_real_world_phase_d2_offline_integration() {
     assert_eq!(dash_spec.segment_urls.len(), 2);
     assert_eq!(dash_spec.segment_urls[0], "https://example.com/dash/video_0.m4s");
     assert_eq!(dash_spec.segment_urls[1], "https://example.com/dash/video_1.m4s");
+}
+
+#[tokio::test]
+async fn test_torrent_subfolder_isolation_and_no_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    // Two torrents with different names ("BBB" and "Cosmos") but both containing "poster.jpg"
+    let p_hash = [0u8; 20];
+    let mut raw_a = Vec::new();
+    raw_a.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi20e4:name3:BBB12:piece lengthi20e6:pieces20:");
+    raw_a.extend_from_slice(&p_hash);
+    raw_a.extend_from_slice(b"ee");
+
+    let mut raw_b = Vec::new();
+    raw_b.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi20e4:name6:Cosmos12:piece lengthi20e6:pieces20:");
+    raw_b.extend_from_slice(&p_hash);
+    raw_b.extend_from_slice(b"ee");
+
+    use base64::Engine;
+    let b64_a = base64::engine::general_purpose::STANDARD.encode(&raw_a);
+    let b64_b = base64::engine::general_purpose::STANDARD.encode(&raw_b);
+
+    let res_a = mgr
+        .handle_command(CoreCommand::AddDownload(Box::new(AddDownloadRequest {
+            url: "bbb.torrent".into(),
+            mirrors: vec![],
+            file_name: None,
+            dir: Some(tmp.path().to_string_lossy().to_string()),
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer: None,
+            user_agent: None,
+            headers: Default::default(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            start_mode: StartMode::SaveForLater,
+            post_action: Default::default(),
+            media_type: Some("torrent".into()),
+            media_format_id: None,
+            torrent_bytes_b64: Some(b64_a),
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: vec![],
+            notes: None,
+            page_url: None,
+            known_size: None,
+        })))
+        .await
+        .unwrap();
+
+    let res_b = mgr
+        .handle_command(CoreCommand::AddDownload(Box::new(AddDownloadRequest {
+            url: "cosmos.torrent".into(),
+            mirrors: vec![],
+            file_name: None,
+            dir: Some(tmp.path().to_string_lossy().to_string()),
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer: None,
+            user_agent: None,
+            headers: Default::default(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            start_mode: StartMode::SaveForLater,
+            post_action: Default::default(),
+            media_type: Some("torrent".into()),
+            media_format_id: None,
+            torrent_bytes_b64: Some(b64_b),
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: vec![],
+            notes: None,
+            page_url: None,
+            known_size: None,
+        })))
+        .await
+        .unwrap();
+
+    let id_a = res_a["id"].as_str().unwrap().to_string();
+    let id_b = res_b["id"].as_str().unwrap().to_string();
+
+    let item_a = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == id_a).unwrap();
+    let item_b = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == id_b).unwrap();
+
+    assert_eq!(item_a.file_name, "BBB");
+    assert_eq!(item_b.file_name, "Cosmos");
+    assert_eq!(item_a.kind, DownloadKind::Torrent);
+    assert_eq!(item_b.kind, DownloadKind::Torrent);
+
+    // Each torrent's isolated subfolder
+    let subfolder_a = std::path::Path::new(&item_a.dir).join(&item_a.file_name);
+    let subfolder_b = std::path::Path::new(&item_b.dir).join(&item_b.file_name);
+    std::fs::create_dir_all(&subfolder_a).unwrap();
+    std::fs::create_dir_all(&subfolder_b).unwrap();
+
+    // Writing poster.jpg in both folders does not collide
+    std::fs::write(subfolder_a.join("poster.jpg"), b"poster A").unwrap();
+    std::fs::write(subfolder_b.join("poster.jpg"), b"poster B").unwrap();
+    assert_eq!(std::fs::read(subfolder_a.join("poster.jpg")).unwrap(), b"poster A");
+    assert_eq!(std::fs::read(subfolder_b.join("poster.jpg")).unwrap(), b"poster B");
+}
+
+#[tokio::test]
+async fn test_torrent_pause_delete_readd_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    let p_hash = [1u8; 20];
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi20e4:name12:LifecycleDoc12:piece lengthi20e6:pieces20:");
+    raw.extend_from_slice(&p_hash);
+    raw.extend_from_slice(b"ee");
+
+    let torrent_file = tmp.path().join("lifecycle.torrent");
+    std::fs::write(&torrent_file, &raw).unwrap();
+
+    // 1. Add download
+    let res = mgr
+        .handle_command(CoreCommand::AddDownload(Box::new(AddDownloadRequest {
+            url: torrent_file.to_string_lossy().to_string(),
+            mirrors: vec![],
+            file_name: None,
+            dir: Some(tmp.path().to_string_lossy().to_string()),
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer: None,
+            user_agent: None,
+            headers: Default::default(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            start_mode: StartMode::SaveForLater,
+            post_action: Default::default(),
+            media_type: Some("torrent".into()),
+            media_format_id: None,
+            torrent_bytes_b64: None,
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: vec![],
+            notes: None,
+            page_url: None,
+            known_size: None,
+        })))
+        .await
+        .unwrap();
+
+    let id = res["id"].as_str().unwrap().to_string();
+
+    // 2. Pause download
+    let _ = mgr.handle_command(CoreCommand::PauseDownload { id: id.clone() }).await;
+
+    // 3. Delete download (cancel & clean session)
+    let del_res = mgr
+        .handle_command(CoreCommand::DeleteDownload {
+            id: id.clone(),
+            delete_file_on_disk: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_res["ok"], true);
+
+    // 4. Re-add the exact same torrent
+    let res_readd = mgr
+        .handle_command(CoreCommand::AddDownload(Box::new(AddDownloadRequest {
+            url: torrent_file.to_string_lossy().to_string(),
+            mirrors: vec![],
+            file_name: None,
+            dir: Some(tmp.path().to_string_lossy().to_string()),
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer: None,
+            user_agent: None,
+            headers: Default::default(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            start_mode: StartMode::SaveForLater,
+            post_action: Default::default(),
+            media_type: Some("torrent".into()),
+            media_format_id: None,
+            torrent_bytes_b64: None,
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: vec![],
+            notes: None,
+            page_url: None,
+            known_size: None,
+        })))
+        .await
+        .unwrap();
+
+    let new_id = res_readd["id"].as_str().unwrap();
+    assert_ne!(new_id, id);
+    let item_readded = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == new_id).unwrap();
+    assert_eq!(item_readded.file_name, "LifecycleDoc");
+}
+
+#[tokio::test]
+async fn test_add_download_with_base64_torrent_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    let p_hash = [2u8; 20];
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi42e4:name12:wired-cd.iso12:piece lengthi20e6:pieces20:");
+    raw.extend_from_slice(&p_hash);
+    raw.extend_from_slice(b"ee");
+
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+
+    // Provide non-existent relative name in url to prove WebView2 os error 2 is bypassed
+    let res = mgr
+        .handle_command(CoreCommand::AddDownload(Box::new(AddDownloadRequest {
+            url: "wired-cd.torrent".into(),
+            mirrors: vec![],
+            file_name: None,
+            dir: Some(tmp.path().to_string_lossy().to_string()),
+            category_id: None,
+            queue_id: None,
+            max_connections: None,
+            speed_limit_bps: None,
+            referer: None,
+            user_agent: None,
+            headers: Default::default(),
+            cookies: None,
+            auth: None,
+            proxy: None,
+            ignore_tls_errors: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            start_mode: StartMode::SaveForLater,
+            post_action: Default::default(),
+            media_type: Some("torrent".into()),
+            media_format_id: None,
+            torrent_bytes_b64: Some(b64),
+            subtitle_langs: None,
+            audio_only_format: None,
+            selected_file_indices: None,
+            sequential_torrent: None,
+            tags: vec![],
+            notes: None,
+            page_url: None,
+            known_size: None,
+        })))
+        .await
+        .unwrap();
+
+    let id = res["id"].as_str().unwrap().to_string();
+    let item = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == id).unwrap();
+
+    assert_eq!(item.file_name, "wired-cd.iso");
+    assert_eq!(item.size, Some(42));
+    assert_eq!(item.kind, DownloadKind::Torrent);
+
+    // Verify stored .torrent file exists under <data_dir>/torrents/<id>.torrent
+    let stored_torrent = tmp.path().join("torrents").join(format!("{id}.torrent"));
+    assert!(stored_torrent.exists(), "Stored .torrent file must exist");
+    assert_eq!(std::fs::read(&stored_torrent).unwrap(), raw);
+}
+
+#[tokio::test]
+async fn test_open_folder_on_completed_torrent_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("fluxa.db");
+    let db = StorageDb::open(&db_path).unwrap();
+    let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
+
+    crate::post_actions::enable_test_launcher_recording();
+
+    let dir = tmp.path().to_string_lossy().to_string();
+    let torrent_folder = tmp.path().join("Big Buck Bunny");
+    std::fs::create_dir_all(&torrent_folder).unwrap();
+    std::fs::write(torrent_folder.join("bbb.mp4"), b"video content").unwrap();
+
+    let item = DownloadItem {
+        id: "torrent-test-openfolder".into(),
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big%20Buck%20Bunny".into(),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "Big Buck Bunny".into(),
+        dir: dir.clone(),
+        size: Some(1024),
+        downloaded: 1024,
+        status: DownloadStatus::Completed,
+        kind: DownloadKind::Torrent,
+        mode: StreamMode::Single,
+        category_id: "cat-torrents".into(),
+        queue_id: None,
+        max_connections: 8,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: Some(2000),
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: Some("torrent".into()),
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+
+    let open_res = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: torrent_folder.to_string_lossy().to_string(),
+            download_id: Some(item.id.clone()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(open_res["ok"], true);
+    let re_read = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id).unwrap();
+    assert_eq!(re_read.error, None);
 }
