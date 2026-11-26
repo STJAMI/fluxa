@@ -378,3 +378,62 @@ pub enum HostToExtensionMessage {
 pub type GrabberPreviewList = Vec<GrabbedFileCandidate>;
 #[allow(dead_code)]
 pub type LinkCheckList = Vec<LinkCheckItem>;
+
+/// Validates URLs and parameters in incoming extension messages (Blueprint §11).
+pub fn validate_extension_message(msg: &ExtensionToHostMessage) -> crate::FluxaResult<()> {
+    match msg {
+        ExtensionToHostMessage::Ping => Ok(()),
+        ExtensionToHostMessage::Handshake { extension_version } => {
+            if extension_version.is_empty() || extension_version.len() > 32 {
+                return Err(crate::FluxaError::SecurityViolation(
+                    "Invalid extension_version".into(),
+                ));
+            }
+            Ok(())
+        }
+        ExtensionToHostMessage::CaptureDownload { url, file_name, .. } => {
+            validate_downloadable_url(url)?;
+            if let Some(name) = file_name {
+                if name.len() > 255 {
+                    return Err(crate::FluxaError::SecurityViolation(format!(
+                        "Invalid captured filename: length {} exceeds limit (255)",
+                        name.len()
+                    )));
+                }
+                if name.contains("..") || name.contains('/') || name.contains('\\') {
+                    return Err(crate::FluxaError::SecurityViolation(format!(
+                        "Invalid captured filename: path traversal characters not allowed in '{name}'"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        ExtensionToHostMessage::SniffedMedia(item) => validate_downloadable_url(&item.media_url),
+        ExtensionToHostMessage::GetTabMedia { .. } => Ok(()),
+        ExtensionToHostMessage::BatchLinks { urls, .. } => {
+            if urls.len() > 5000 {
+                return Err(crate::FluxaError::SecurityViolation(
+                    "Batch link count exceeds safety limit".into(),
+                ));
+            }
+            for u in urls {
+                validate_downloadable_url(u)?;
+            }
+            Ok(())
+        }
+        ExtensionToHostMessage::SupplyRefreshedLink { new_url, .. } => {
+            validate_downloadable_url(new_url)
+        }
+    }
+}
+
+fn validate_downloadable_url(url_str: &str) -> crate::FluxaResult<()> {
+    let parsed = url::Url::parse(url_str)
+        .map_err(|e| crate::FluxaError::SecurityViolation(format!("Invalid URL '{url_str}': {e}")))?;
+    match parsed.scheme() {
+        "http" | "https" | "ftp" | "ftps" | "sftp" | "magnet" => Ok(()),
+        other => Err(crate::FluxaError::SecurityViolation(format!(
+            "Invalid URL scheme '{other}': disallowed scheme from extension"
+        ))),
+    }
+}

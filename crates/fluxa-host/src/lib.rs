@@ -14,10 +14,9 @@ use fluxa_common::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
-use url::Url;
 
 /// Maximum allowed Native Messaging frame size (1 MiB) to prevent memory exhaustion.
-pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
+pub use fluxa_common::{validate_extension_message, MAX_NATIVE_MESSAGE_BYTES};
 
 /// Reads a single 32-bit length-prefixed Native Messaging JSON frame from `reader`.
 pub fn read_native_frame<R: Read>(reader: &mut R) -> FluxaResult<Option<ExtensionToHostMessage>> {
@@ -56,65 +55,6 @@ pub fn write_native_frame<W: Write>(
     writer.write_all(&json)?;
     writer.flush()?;
     Ok(())
-}
-
-/// Validates URLs and parameters in incoming extension messages (Blueprint §11).
-pub fn validate_extension_message(msg: &ExtensionToHostMessage) -> FluxaResult<()> {
-    match msg {
-        ExtensionToHostMessage::Ping => Ok(()),
-        ExtensionToHostMessage::Handshake { extension_version } => {
-            if extension_version.is_empty() || extension_version.len() > 32 {
-                return Err(FluxaError::SecurityViolation(
-                    "Invalid extension_version".into(),
-                ));
-            }
-            Ok(())
-        }
-        ExtensionToHostMessage::CaptureDownload { url, file_name, .. } => {
-            validate_downloadable_url(url)?;
-            if let Some(name) = file_name {
-                if name.len() > 255 {
-                    return Err(FluxaError::SecurityViolation(format!(
-                        "Invalid captured filename: length {} exceeds limit (255)",
-                        name.len()
-                    )));
-                }
-                if name.contains("..") || name.contains('/') || name.contains('\\') {
-                    return Err(FluxaError::SecurityViolation(format!(
-                        "Invalid captured filename: path traversal characters not allowed in '{name}'"
-                    )));
-                }
-            }
-            Ok(())
-        }
-        ExtensionToHostMessage::SniffedMedia(item) => validate_downloadable_url(&item.media_url),
-        ExtensionToHostMessage::GetTabMedia { .. } => Ok(()),
-        ExtensionToHostMessage::BatchLinks { urls, .. } => {
-            if urls.len() > 5000 {
-                return Err(FluxaError::SecurityViolation(
-                    "Batch link count exceeds safety limit".into(),
-                ));
-            }
-            for u in urls {
-                validate_downloadable_url(u)?;
-            }
-            Ok(())
-        }
-        ExtensionToHostMessage::SupplyRefreshedLink { new_url, .. } => {
-            validate_downloadable_url(new_url)
-        }
-    }
-}
-
-fn validate_downloadable_url(url_str: &str) -> FluxaResult<()> {
-    let parsed = Url::parse(url_str)
-        .map_err(|e| FluxaError::SecurityViolation(format!("Invalid URL '{url_str}': {e}")))?;
-    match parsed.scheme() {
-        "http" | "https" | "ftp" | "ftps" | "sftp" | "magnet" => Ok(()),
-        other => Err(FluxaError::SecurityViolation(format!(
-            "Invalid URL scheme '{other}': disallowed scheme from extension"
-        ))),
-    }
 }
 
 /// Forwards an `ExtensionToHostMessage` to the running `fluxa` core over the Windows Named Pipe,

@@ -21,6 +21,7 @@ tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 url.workspace = true
+percent-encoding.workspace = true
 regex.workspace = true
 glob.workspace = true
 dom_query.workspace = true

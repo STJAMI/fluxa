@@ -825,14 +825,18 @@ pub async fn merge_video_audio_ffmpeg(
         &output_path.to_string_lossy(),
     ]);
     configure_no_window(&mut cmd);
-    let status = cmd
+    let child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .status()
-        .await
+        .spawn()
         .map_err(|e| FluxaError::Io(format!("Failed to invoke ffmpeg: {e}")))?;
+    assign_child_to_job(&child);
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| FluxaError::Io(format!("Failed to wait for ffmpeg: {e}")))?;
 
-    if !status.success() {
+    if !output.status.success() {
         return Err(FluxaError::Protocol("ffmpeg merge exited with error".into()));
     }
     Ok(())
@@ -853,25 +857,102 @@ pub async fn mux_with_ffmpeg(input_path: &Path, output_path: &Path) -> FluxaResu
         &output_path.to_string_lossy(),
     ]);
     configure_no_window(&mut cmd);
-    let status = cmd
+    let child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .status()
-        .await
+        .spawn()
         .map_err(|e| FluxaError::Io(format!("Failed to invoke ffmpeg: {e}")))?;
+    assign_child_to_job(&child);
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| FluxaError::Io(format!("Failed to wait for ffmpeg: {e}")))?;
 
-    if !status.success() {
+    if !output.status.success() {
         return Err(FluxaError::Protocol("ffmpeg mux exited with error".into()));
     }
     Ok(())
 }
 
-/// Applies `CREATE_NO_WINDOW` (0x08000000) on Windows to suppress console popups.
+/// Applies `CREATE_NO_WINDOW` (0x08000000) on Windows and `.kill_on_drop(true)` on all platforms.
 #[inline]
 pub fn configure_no_window(cmd: &mut Command) {
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(0x08000000);
+    }
+}
+
+/// Assigns a spawned sidecar child process to a process-wide Windows Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, guaranteeing no orphan `yt-dlp`/`ffmpeg` processes
+/// survive if Fluxa exits or crashes.
+pub fn assign_child_to_job(child: &tokio::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        static SIDECAR_JOB: OnceLock<isize> = OnceLock::new();
+        let job_handle = *SIDECAR_JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return 0;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                return 0;
+            }
+            job as isize
+        });
+
+        if job_handle != 0 {
+            if let Some(raw_handle) = child.raw_handle() {
+                unsafe {
+                    let _ = AssignProcessToJobObject(
+                        job_handle as windows_sys::Win32::Foundation::HANDLE,
+                        raw_handle as windows_sys::Win32::Foundation::HANDLE,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+    }
+}
+
+static COOKIE_TEMP_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+/// Configures `<data_dir>/cookies-tmp` as the directory for temporary Netscape cookie files
+/// and sweeps any stale `fluxa_cookies_*.txt` files left behind by a previous unclean exit.
+pub fn cleanup_stale_cookie_temp_files(data_dir: &Path) {
+    let dir = data_dir.join("cookies-tmp");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("fluxa_cookies_") && name.ends_with(".txt") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let lock = COOKIE_TEMP_DIR.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(dir);
     }
 }
 
@@ -1011,11 +1092,21 @@ pub fn create_netscape_cookie_file(
     cookie_str: &str,
     target_url: &str,
 ) -> FluxaResult<tempfile::NamedTempFile> {
-    let mut temp = tempfile::Builder::new()
-        .prefix("fluxa_cookies_")
-        .suffix(".txt")
-        .tempfile()
-        .map_err(|e| FluxaError::Io(format!("Failed to create temporary cookie file: {e}")))?;
+    let configured_dir = COOKIE_TEMP_DIR
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone());
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("fluxa_cookies_").suffix(".txt");
+
+    let mut temp = if let Some(dir) = configured_dir {
+        let _ = std::fs::create_dir_all(&dir);
+        builder.tempfile_in(&dir)
+    } else {
+        builder.tempfile()
+    }
+    .map_err(|e| FluxaError::Io(format!("Failed to create temporary cookie file: {e}")))?;
 
     let url_parsed = Url::parse(target_url).ok();
     let host = url_parsed
@@ -1311,10 +1402,14 @@ pub async fn probe_media_url(
             configure_no_window(&mut cmd);
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-            let output = cmd
-                .output()
-                .await
+            let child = cmd
+                .spawn()
                 .map_err(|e| FluxaError::Io(format!("Failed to execute yt-dlp: {e}")))?;
+            assign_child_to_job(&child);
+            let output = child
+                .wait_with_output()
+                .await
+                .map_err(|e| FluxaError::Io(format!("Failed to wait for yt-dlp: {e}")))?;
 
             Ok::<_, FluxaError>(output)
         }
@@ -1359,12 +1454,16 @@ pub async fn probe_ytdlp_formats(page_url: &str) -> FluxaResult<(Option<String>,
         page_url,
     ]);
     configure_no_window(&mut cmd);
-    let output = cmd
+    let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
+        .spawn()
         .map_err(|e| FluxaError::Io(format!("Failed to execute yt-dlp: {e}")))?;
+    assign_child_to_job(&child);
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| FluxaError::Io(format!("Failed to wait for yt-dlp: {e}")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1744,6 +1843,7 @@ where
     let mut child = cmd
         .spawn()
         .map_err(|e| FluxaError::Io(format!("Failed to spawn yt-dlp: {e}")))?;
+    assign_child_to_job(&child);
 
     let stdout = child
         .stdout
@@ -1995,6 +2095,7 @@ where
     let mut child = cmd
         .spawn()
         .map_err(|e| FluxaError::Io(format!("Failed to spawn yt-dlp: {e}")))?;
+    assign_child_to_job(&child);
 
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();

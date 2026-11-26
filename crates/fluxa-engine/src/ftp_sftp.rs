@@ -40,13 +40,18 @@ where
 {
     let parsed = Url::parse(url_str).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
 
-    // Honest SFTP check: do NOT route sftp:// into plaintext FTP PASV commands
+    // Honest SFTP / FTPS checks: never route sftp:// or ftps:// into plaintext FTP TCP commands
     if parsed.scheme() == "sftp" {
         return Err(FluxaError::Protocol(
             "SFTP protocol not supported; please use FTP or HTTP".into(),
         ));
     }
-    if parsed.scheme() != "ftp" && parsed.scheme() != "ftps" {
+    if parsed.scheme() == "ftps" {
+        return Err(FluxaError::Protocol(
+            "FTPS (FTP over TLS) is not supported yet; refusing plaintext FTP fallback".into(),
+        ));
+    }
+    if parsed.scheme() != "ftp" {
         return Err(FluxaError::InvalidUrl(format!(
             "Unsupported scheme: {}",
             parsed.scheme()
@@ -65,6 +70,22 @@ where
     let pass = parsed.password().unwrap_or("anonymous@fluxa.local");
     let remote_path = parsed.path();
 
+    // Prevent FTP CRLF command injection in credentials or path (raw or percent-encoded)
+    for (field, val) in [("username", user), ("password", pass), ("path", remote_path)] {
+        let lower = val.to_ascii_lowercase();
+        if val.contains('\r')
+            || val.contains('\n')
+            || val.contains('\0')
+            || lower.contains("%0d")
+            || lower.contains("%0a")
+            || lower.contains("%00")
+        {
+            return Err(FluxaError::SecurityViolation(format!(
+                "Invalid control characters in FTP {field}"
+            )));
+        }
+    }
+
     let stream = tokio::time::timeout(
         Duration::from_secs(10),
         TcpStream::connect((host, port)),
@@ -72,6 +93,11 @@ where
     .await
     .map_err(|_| FluxaError::Network("FTP connect timeout".into()))?
     .map_err(|e| FluxaError::Network(e.to_string()))?;
+
+    let ctrl_peer_ip = stream
+        .peer_addr()
+        .map_err(|e| FluxaError::Network(format!("Failed to resolve FTP peer address: {e}")))?
+        .ip();
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -85,7 +111,7 @@ where
     // Query remote file size via SIZE command
     let size_reply = send_ftp_cmd(&mut write_half, &mut reader, &format!("SIZE {remote_path}")).await;
     let remote_size = match size_reply {
-        Ok((code, ref reply)) if code == 213 => {
+        Ok((213, ref reply)) => {
             reply
                 .split_whitespace()
                 .nth(1)
@@ -95,11 +121,21 @@ where
     };
 
     let (_pasv_code, pasv_reply) = send_ftp_cmd(&mut write_half, &mut reader, "PASV").await?;
-    let data_addr = parse_pasv_addr(&pasv_reply, host)?;
+    // Ignore arbitrary server-supplied IPv4 addresses (prevent FTP PASV bounce / SSRF):
+    // always pin the data connection to the control socket's peer IP + parsed PASV port.
+    let pasv_addr = parse_pasv_addr(&pasv_reply, host)?;
+    let pasv_port: u16 = pasv_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .ok_or_else(|| FluxaError::Protocol("Failed to parse PASV port".into()))?;
 
-    let mut data_stream = TcpStream::connect(&data_addr)
-        .await
-        .map_err(|e| FluxaError::Network(format!("FTP PASV connect failed: {e}")))?;
+    let mut data_stream = tokio::time::timeout(
+        Duration::from_secs(30),
+        TcpStream::connect((ctrl_peer_ip, pasv_port)),
+    )
+    .await
+    .map_err(|_| FluxaError::Network("FTP PASV data connect timeout".into()))?
+    .map_err(|e| FluxaError::Network(format!("FTP PASV connect failed: {e}")))?;
 
     if resume_offset > 0 {
         let (rest_code, rest_reply) = send_ftp_cmd(&mut write_half, &mut reader, &format!("REST {resume_offset}")).await?;
@@ -134,8 +170,10 @@ where
         }
 
         let n = tokio::select! {
-            read_res = data_stream.read(&mut buf) => {
-                read_res.map_err(|e| FluxaError::Network(format!("FTP data read error: {e}")))?
+            read_res = tokio::time::timeout(Duration::from_secs(30), data_stream.read(&mut buf)) => {
+                read_res
+                    .map_err(|_| FluxaError::Network("FTP data read timeout".into()))?
+                    .map_err(|e| FluxaError::Network(format!("FTP data read error: {e}")))?
             }
             _ = async {
                 if let Some(c) = ctrl {
@@ -234,6 +272,11 @@ async fn send_ftp_cmd(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     cmd: &str,
 ) -> FluxaResult<(u16, String)> {
+    if cmd.contains('\r') || cmd.contains('\n') || cmd.contains('\0') {
+        return Err(FluxaError::SecurityViolation(
+            "FTP control command contains forbidden control characters".into(),
+        ));
+    }
     writer
         .write_all(format!("{cmd}\r\n").as_bytes())
         .await?;

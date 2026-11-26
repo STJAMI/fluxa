@@ -45,9 +45,10 @@ pub fn resolve_data_directory() -> (PathBuf, bool) {
 
 /// Encrypts sensitive strings (cookies, credentials) using Windows DPAPI (`CryptProtectData`)
 /// so they are never persisted in plain text on disk (Blueprint §8 & §11).
-pub fn dpapi_encrypt_to_hex(plaintext: &str) -> String {
+/// On Windows, fails closed if `CryptProtectData` fails (never falls back to plaintext hex).
+pub fn dpapi_encrypt_to_hex(plaintext: &str) -> FluxaResult<String> {
     if plaintext.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     #[cfg(windows)]
     {
@@ -83,10 +84,112 @@ pub fn dpapi_encrypt_to_hex(plaintext: &str) -> String {
             unsafe {
                 LocalFree(out_blob.pbData as *mut core::ffi::c_void);
             }
-            return encoded;
+            return Ok(encoded);
+        }
+        Err(FluxaError::SecurityViolation(
+            "Windows DPAPI CryptProtectData failed".into(),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(hex::encode(plaintext.as_bytes()))
+    }
+}
+
+const DPAPI_PREFIX: &str = "dpapi:";
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "authorization" | "cookie" | "proxy-authorization")
+}
+
+fn encrypt_secret_value(val: &str) -> FluxaResult<String> {
+    if val.is_empty() || val.starts_with(DPAPI_PREFIX) {
+        return Ok(val.to_string());
+    }
+    let hex_enc = dpapi_encrypt_to_hex(val)?;
+    Ok(format!("{DPAPI_PREFIX}{hex_enc}"))
+}
+
+fn decrypt_secret_value(val: &str) -> String {
+    if let Some(hex_enc) = val.strip_prefix(DPAPI_PREFIX) {
+        dpapi_decrypt_from_hex(hex_enc).unwrap_or_default()
+    } else {
+        // Backward compatibility for legacy plaintext rows
+        val.to_string()
+    }
+}
+
+fn encrypt_proxy_for_db(proxy: &ProxyConfig) -> FluxaResult<ProxyConfig> {
+    let mut cloned = proxy.clone();
+    if let Some(ref pw) = cloned.password {
+        if !pw.is_empty() {
+            cloned.password = Some(encrypt_secret_value(pw)?);
         }
     }
-    hex::encode(plaintext.as_bytes())
+    Ok(cloned)
+}
+
+fn decrypt_proxy_from_db(proxy: &mut ProxyConfig) {
+    if let Some(ref pw) = proxy.password {
+        proxy.password = Some(decrypt_secret_value(pw));
+    }
+}
+
+fn encrypt_headers_for_db(headers: &BTreeMap<String, String>) -> FluxaResult<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        if is_sensitive_header_name(k) && !v.is_empty() {
+            out.insert(k.clone(), encrypt_secret_value(v)?);
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn decrypt_headers_from_db(headers: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .into_iter()
+        .map(|(k, v)| {
+            if is_sensitive_header_name(&k) {
+                (k, decrypt_secret_value(&v))
+            } else {
+                (k, v)
+            }
+        })
+        .collect()
+}
+
+fn encrypt_url_password_for_db(raw_url: &str) -> FluxaResult<String> {
+    if let Ok(mut parsed) = url::Url::parse(raw_url) {
+        if matches!(parsed.scheme(), "ftp" | "ftps" | "sftp") {
+            if let Some(pw) = parsed.password() {
+                if !pw.is_empty() && !pw.starts_with(DPAPI_PREFIX) {
+                    let enc = encrypt_secret_value(pw)?;
+                    let _ = parsed.set_password(Some(&enc));
+                    return Ok(parsed.to_string());
+                }
+            }
+        }
+    }
+    Ok(raw_url.to_string())
+}
+
+fn decrypt_url_password_from_db(raw_url: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw_url) {
+        if matches!(parsed.scheme(), "ftp" | "ftps" | "sftp") {
+            if let Some(pw) = parsed.password() {
+                let decoded = percent_encoding::percent_decode_str(pw).decode_utf8_lossy();
+                if decoded.starts_with(DPAPI_PREFIX) {
+                    let dec = decrypt_secret_value(&decoded);
+                    let _ = parsed.set_password(Some(&dec));
+                    return parsed.to_string();
+                }
+            }
+        }
+    }
+    raw_url.to_string()
 }
 
 /// Decrypts hex-encoded DPAPI blob back to plaintext.
@@ -615,7 +718,8 @@ impl StorageDb {
             .map_err(|e| FluxaError::Database(e.to_string()))?;
 
         if let Some(json_str) = json_opt {
-            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&json_str) {
+            if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&json_str) {
+                decrypt_proxy_from_db(&mut parsed.proxy);
                 return Ok(parsed);
             }
         }
@@ -624,7 +728,9 @@ impl StorageDb {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> FluxaResult<()> {
-        let json_str = serde_json::to_string(settings)
+        let mut to_store = settings.clone();
+        to_store.proxy = encrypt_proxy_for_db(&settings.proxy)?;
+        let json_str = serde_json::to_string(&to_store)
             .map_err(|e| FluxaError::Database(e.to_string()))?;
         let conn = self.conn.lock();
         conn.execute(
@@ -642,11 +748,16 @@ impl StorageDb {
         raw_cookies: Option<&str>,
     ) -> FluxaResult<()> {
         let mirrors_json = serde_json::to_string(&item.mirrors).unwrap_or_else(|_| "[]".into());
-        let headers_json = serde_json::to_string(&item.headers).unwrap_or_else(|_| "{}".into());
+        let enc_headers = encrypt_headers_for_db(&item.headers)?;
+        let headers_json = serde_json::to_string(&enc_headers).unwrap_or_else(|_| "{}".into());
+        let enc_url = encrypt_url_password_for_db(&item.url)?;
         let post_json =
             serde_json::to_string(&item.post_action).unwrap_or_else(|_| "{\"type\":\"none\"}".into());
         let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".into());
-        let cookies_encrypted = raw_cookies.map(dpapi_encrypt_to_hex);
+        let cookies_encrypted = match raw_cookies {
+            Some(c) => Some(dpapi_encrypt_to_hex(c)?),
+            None => None,
+        };
         let mode_str = match item.mode {
             StreamMode::Segmented => "segmented",
             StreamMode::Single => "single",
@@ -705,7 +816,7 @@ impl StorageDb {
             "#,
             params![
                 item.id,
-                item.url,
+                enc_url,
                 item.final_url,
                 mirrors_json,
                 item.file_name,
@@ -864,7 +975,7 @@ impl StorageDb {
                 let algo_s: Option<String> = r.get(22)?;
                 Ok(DownloadItem {
                     id,
-                    url: r.get(1)?,
+                    url: decrypt_url_password_from_db(&r.get::<_, String>(1)?),
                     final_url: r.get(2)?,
                     mirrors: serde_json::from_str(&mirrors_s).unwrap_or_default(),
                     file_name: r.get(4)?,
@@ -884,8 +995,10 @@ impl StorageDb {
                     completed_at: r.get(16)?,
                     referer: r.get(17)?,
                     user_agent: r.get(18)?,
-                    headers: serde_json::from_str::<BTreeMap<String, String>>(&headers_s)
-                        .unwrap_or_default(),
+                    headers: decrypt_headers_from_db(
+                        serde_json::from_str::<BTreeMap<String, String>>(&headers_s)
+                            .unwrap_or_default(),
+                    ),
                     etag: r.get(20)?,
                     last_modified: r.get(21)?,
                     checksum_algo: algo_s.as_deref().and_then(ChecksumAlgo::from_db),
@@ -1171,10 +1284,17 @@ impl StorageDb {
                 Ok(SiteRule {
                     id: r.get(0)?,
                     domain_pattern: r.get(1)?,
-                    headers: serde_json::from_str(&hdr_s).unwrap_or_default(),
+                    headers: decrypt_headers_from_db(
+                        serde_json::from_str(&hdr_s).unwrap_or_default(),
+                    ),
                     max_connections: r.get::<_, Option<i64>>(3)?.map(|v| v as u8),
                     user_agent: r.get(4)?,
-                    proxy: proxy_s.and_then(|s| serde_json::from_str(&s).ok()),
+                    proxy: proxy_s.and_then(|s| {
+                        serde_json::from_str::<ProxyConfig>(&s).ok().map(|mut p| {
+                            decrypt_proxy_from_db(&mut p);
+                            p
+                        })
+                    }),
                     default_dir: r.get(6)?,
                 })
             })
@@ -1187,9 +1307,13 @@ impl StorageDb {
     }
 
     pub fn upsert_site_rule(&self, rule: &SiteRule) -> FluxaResult<()> {
-        let hdr_s = serde_json::to_string(&rule.headers).unwrap_or_else(|_| "{}".into());
-        let proxy_s = rule
-            .proxy
+        let enc_headers = encrypt_headers_for_db(&rule.headers)?;
+        let hdr_s = serde_json::to_string(&enc_headers).unwrap_or_else(|_| "{}".into());
+        let enc_proxy = match rule.proxy.as_ref() {
+            Some(p) => Some(encrypt_proxy_for_db(p)?),
+            None => None,
+        };
+        let proxy_s = enc_proxy
             .as_ref()
             .and_then(|p| serde_json::to_string(p).ok());
         let conn = self.conn.lock();
@@ -1301,7 +1425,7 @@ mod tests {
     #[test]
     fn dpapi_roundtrip_never_stores_plaintext() {
         let secret = "session=super_secret_cookie_value_123";
-        let enc = dpapi_encrypt_to_hex(secret);
+        let enc = dpapi_encrypt_to_hex(secret).unwrap();
         assert!(!enc.contains("super_secret"));
         let dec = dpapi_decrypt_from_hex(&enc).unwrap();
         assert_eq!(dec, secret);

@@ -136,6 +136,7 @@ impl Drop for InFlightGuard {
 impl CoreManager {
     pub fn new(db: Arc<StorageDb>, data_dir: PathBuf, portable_mode: bool) -> Arc<Self> {
         crate::logging::init_logging(&data_dir);
+        fluxa_media::cleanup_stale_cookie_temp_files(&data_dir);
         let settings = db.load_settings().unwrap_or_else(|_| unreachable!());
         let initial_limit = if settings.speed_limiter_enabled {
             settings.global_speed_limit_bps
@@ -228,18 +229,24 @@ impl CoreManager {
         {
             let mgr_ipc = Arc::clone(self);
             tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
                 use tokio::net::windows::named_pipe::ServerOptions;
+
+                let mut is_first_instance = true;
+                let max_line_bytes = fluxa_common::MAX_NATIVE_MESSAGE_BYTES + 4096;
 
                 loop {
                     let pipe_name = mgr_ipc.get_ipc_pipe_name();
-                    let server_res = ServerOptions::new()
-                        .first_pipe_instance(false)
-                        .create(&pipe_name);
+                    let server_res = create_owner_only_named_pipe(
+                        &pipe_name,
+                        is_first_instance,
+                        ServerOptions::new(),
+                    );
                     let Ok(server) = server_res else {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         continue;
                     };
+                    is_first_instance = false;
 
                     if server.connect().await.is_err() {
                         continue;
@@ -249,14 +256,36 @@ impl CoreManager {
                     tokio::spawn(async move {
                         let mut reader = BufReader::new(server);
                         let mut line = String::new();
-                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        loop {
+                            line.clear();
+                            let n = {
+                                let mut limited = (&mut reader).take(max_line_bytes as u64);
+                                limited.read_line(&mut line).await.unwrap_or(0)
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            if line.len() >= max_line_bytes && !line.ends_with('\n') {
+                                let err_reply = HostToExtensionMessage::Error {
+                                    ok: false,
+                                    error: "security_violation".into(),
+                                    message: format!(
+                                        "IPC message exceeds maximum size of {max_line_bytes} bytes"
+                                    ),
+                                };
+                                if let Ok(mut json) = serde_json::to_string(&err_reply) {
+                                    json.push('\n');
+                                    let _ = reader.get_mut().write_all(json.as_bytes()).await;
+                                    let _ = reader.get_mut().flush().await;
+                                }
+                                break;
+                            }
                             let reply = m_conn.handle_extension_message(&line).await;
                             if let Ok(mut json) = serde_json::to_string(&reply) {
                                 json.push('\n');
                                 let _ = reader.get_mut().write_all(json.as_bytes()).await;
                                 let _ = reader.get_mut().flush().await;
                             }
-                            line.clear();
                         }
                     });
                 }
@@ -1725,7 +1754,10 @@ impl CoreManager {
                         }
                     }
                 }
-            } else if item.kind == DownloadKind::Ftp {
+            } else if matches!(
+                item.kind,
+                DownloadKind::Ftp | DownloadKind::Ftps | DownloadKind::Sftp
+            ) {
                 let out_path = PathBuf::from(&item.dir).join(&item.file_name);
                 let batcher = self.batcher.clone();
                 let id_for_prog = id.clone();
@@ -3640,15 +3672,42 @@ impl CoreManager {
                 Ok(serde_json::json!({ "algo": algo, "checksum": hex_digest }))
             }
             CoreCommand::ExportBackup { destination_path } => {
+                let mut settings = self.db.load_settings()?;
+                settings.proxy.password = None;
+
+                let mut site_rules = self.db.list_site_rules()?;
+                for rule in &mut site_rules {
+                    if let Some(ref mut p) = rule.proxy {
+                        p.password = None;
+                    }
+                    rule.headers.retain(|k, _| {
+                        !matches!(
+                            k.trim().to_ascii_lowercase().as_str(),
+                            "authorization" | "cookie" | "proxy-authorization"
+                        )
+                    });
+                }
+
+                let mut downloads = self.db.list_downloads()?;
+                for d in &mut downloads {
+                    d.url = fluxa_engine::redact_ftp_credentials(&d.url);
+                    d.headers.retain(|k, _| {
+                        !matches!(
+                            k.trim().to_ascii_lowercase().as_str(),
+                            "authorization" | "cookie" | "proxy-authorization"
+                        )
+                    });
+                }
+
                 let archive = FluxaBackupArchive {
                     version: 1,
-                    settings: self.db.load_settings()?,
+                    settings,
                     categories: self.db.list_categories()?,
                     queues: self.db.list_queues()?,
                     schedules: self.db.list_schedules()?,
-                    site_rules: self.db.list_site_rules()?,
+                    site_rules,
                     stats_daily: self.db.list_daily_stats()?,
-                    downloads: self.db.list_downloads()?,
+                    downloads,
                 };
                 write_backup_file(std::path::Path::new(&destination_path), &archive)?;
                 Ok(serde_json::json!({ "ok": true }))
@@ -3934,6 +3993,15 @@ impl CoreManager {
         line: &str,
     ) -> HostToExtensionMessage {
         let parsed: Result<ExtensionToHostMessage, _> = serde_json::from_str(line.trim());
+        if let Ok(ref msg) = parsed {
+            if let Err(err) = fluxa_common::validate_extension_message(msg) {
+                return HostToExtensionMessage::Error {
+                    ok: false,
+                    error: "security_violation".into(),
+                    message: err.to_string(),
+                };
+            }
+        }
         match parsed {
             Ok(ExtensionToHostMessage::Ping) => HostToExtensionMessage::StatusAck {
                 ok: true,
@@ -4161,4 +4229,95 @@ fn normalize_path_for_compare(p: &std::path::Path) -> String {
     {
         s
     }
+}
+
+#[cfg(windows)]
+fn create_owner_only_named_pipe(
+    pipe_name: &str,
+    first_instance: bool,
+    mut opts: tokio::net::windows::named_pipe::ServerOptions,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    opts.first_pipe_instance(first_instance);
+
+    let owner_sddl: Option<String> = unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            None
+        } else {
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            let mut buf = vec![0u8; needed as usize];
+            let sid_opt = if needed > 0
+                && GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    needed,
+                    &mut needed,
+                ) != 0
+            {
+                let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+                let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+                if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) != 0
+                    && !sid_ptr.is_null()
+                {
+                    let mut len = 0usize;
+                    while *sid_ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+                    LocalFree(sid_ptr as *mut core::ffi::c_void);
+                    Some(format!("D:P(A;;GA;;;{sid_str})"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            CloseHandle(token);
+            sid_opt
+        }
+    };
+
+    if let Some(sddl) = owner_sddl {
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && !sd.is_null() {
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let res = unsafe {
+                opts.create_with_security_attributes_raw(
+                    pipe_name,
+                    &mut sa as *mut SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
+                )
+            };
+            unsafe {
+                LocalFree(sd);
+            }
+            return res;
+        }
+    }
+
+    opts.create(pipe_name)
 }
