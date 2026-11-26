@@ -225,7 +225,9 @@ export function getCoreClient(): CoreClient {
   return instance;
 }
 
-export const coreClient: CoreClient = {
+export const coreClient: CoreClient & {
+  pickFolder(initialDir?: string): Promise<string | null>;
+} = {
   get isMock() {
     return getCoreClient().isMock;
   },

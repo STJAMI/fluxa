@@ -208,5 +208,69 @@ describe('Phase D3 UI Regression Suites', () => {
     expect(screen.getByRole('button', { name: /Media Tools/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^General$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^About$/i })).not.toBeInTheDocument();
+    // Wait for async get_sidecar_status effect triggered when auto-switching to Media Tools
+    await waitFor(() => {
+      expect(screen.getAllByText(/Not Detected/i).length).toBeGreaterThan(0);
+    });
+  });
+
+  it('SiteGrabberModal Browse button calls coreClient.pickFolder and populates destination folder input', async () => {
+    useFluxaStore.setState({ siteGrabberOpen: true });
+    const pickSpy = vi.spyOn(coreClient, 'pickFolder').mockResolvedValue('D:\\GrabbedFiles');
+
+    render(<SiteGrabberModal />);
+    const browseBtn = screen.getByRole('button', { name: /Browse destination folder/i });
+    fireEvent.click(browseBtn);
+
+    await waitFor(() => {
+      expect(pickSpy).toHaveBeenCalledWith('C:\\Downloads');
+    });
+    const dirInput = screen.getByLabelText('Destination folder') as HTMLInputElement;
+    await waitFor(() => {
+      expect(dirInput.value).toBe('D:\\GrabbedFiles');
+    });
+  });
+
+  it('DetailDrawer renders all 5 tabs visibly without scrollbar-none clipping', () => {
+    const itemId = 'dl-tabs-visible';
+    useFluxaStore.setState({
+      activeDrawerId: itemId,
+      downloads: {
+        [itemId]: {
+          id: itemId,
+          url: 'https://example.com/file.bin',
+          mirrors: [],
+          file_name: 'file.bin',
+          dir: 'C:\\Downloads',
+          size: 2048,
+          downloaded: 1024,
+          status: 'downloading',
+          kind: 'https',
+          mode: 'single',
+          category_id: 'other',
+          max_connections: 1,
+          speed_bps: 1024,
+          created_at: 1000,
+          headers: {},
+          segments: [],
+          post_action: { type: 'none' },
+          tags: [],
+          rating: 0,
+          notes: '',
+          revision: 1,
+        },
+      },
+      downloadIds: [itemId],
+    });
+
+    render(<DetailDrawer />);
+    const tabBar = screen.getByTestId('detail-drawer-tabs');
+    expect(tabBar.className).toContain('grid-cols-5');
+    expect(tabBar.className).not.toContain('scrollbar-none');
+    expect(tabBar.className).not.toContain('overflow-x-auto');
+
+    for (const tid of ['tab-overview', 'tab-segments', 'tab-headers', 'tab-checksum', 'tab-meta']) {
+      expect(screen.getByTestId(tid)).toBeVisible();
+    }
   });
 });
