@@ -50,16 +50,23 @@ fn make_streaming_body(
     ctrl: Arc<HarnessControl>,
 ) -> RespBody {
     let throttle_bps = ctrl.throttle_bps.load(Ordering::SeqCst);
-    if throttle_bps == 0 && len <= 1024 * 1024 {
+    let per_conn_bps = ctrl.per_connection_throttle_bps.load(Ordering::SeqCst);
+    if throttle_bps == 0 && per_conn_bps == 0 && len <= 1024 * 1024 {
         return full_body(generate_deterministic_range(start, len));
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     tokio::spawn(async move {
-        let chunk_size = if throttle_bps > 0 {
-            ((throttle_bps / 20) as usize).clamp(1024, 65536)
+        let effective_bps = if per_conn_bps > 0 {
+            per_conn_bps
+        } else {
+            throttle_bps
+        };
+        let chunk_size = if effective_bps > 0 {
+            ((effective_bps / 20) as usize).clamp(1024, 65536)
         } else {
             65536
         };
+        let stream_start = std::time::Instant::now();
         let mut sent = 0usize;
         while sent < len {
             let this_chunk = (len - sent).min(chunk_size);
@@ -68,6 +75,13 @@ fn make_streaming_body(
                 break;
             }
             sent += this_chunk;
+            if per_conn_bps > 0 {
+                let target_elapsed = Duration::from_secs_f64(sent as f64 / per_conn_bps as f64);
+                let elapsed = stream_start.elapsed();
+                if target_elapsed > elapsed {
+                    tokio::time::sleep(target_elapsed - elapsed).await;
+                }
+            }
             ctrl.acquire_throttle(this_chunk).await;
         }
     });
@@ -147,6 +161,7 @@ pub struct HarnessControl {
     pub expire_after_n_ranges: AtomicUsize,
     pub throttle_chunk_delay_ms: AtomicU64,
     pub throttle_bps: AtomicU64,
+    pub per_connection_throttle_bps: AtomicU64,
     pub throttle_lock: parking_lot::Mutex<Option<(std::time::Instant, f64)>>,
 }
 
