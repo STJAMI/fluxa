@@ -4,6 +4,7 @@
 //! serving a deterministic 16 MiB payload, downloads it via:
 //!   1. Single-stream baseline (1 connection)
 //!   2. Fluxa segmented engine (8 connections)
+//!
 //! Verifies identical SHA-256 on both and prints a Markdown results table.
 
 use std::collections::BTreeMap;
