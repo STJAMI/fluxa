@@ -249,10 +249,11 @@ where
             let next_trimmed = next_line.trim_end_matches(['\r', '\n']);
             // The multiline response terminates ONLY when a line begins with the same 3-digit code
             // followed by a space ' ' (or end of line).
-            if next_trimmed.len() >= 3 && &next_trimmed[..3] == code_digits {
-                if next_trimmed.len() == 3 || next_trimmed.as_bytes()[3] == b' ' {
-                    break;
-                }
+            if next_trimmed.len() >= 3
+                && &next_trimmed[..3] == code_digits
+                && (next_trimmed.len() == 3 || next_trimmed.as_bytes()[3] == b' ')
+            {
+                break;
             }
         }
     }
@@ -296,7 +297,7 @@ pub fn parse_pasv_addr(pasv_line: &str, fallback_host: &str) -> FluxaResult<Stri
     };
 
     let mut parts: Vec<u16> = Vec::new();
-    for token in candidate.split(|c: char| c == ',' || c == ' ' || c == '(' || c == ')' || c == '.') {
+    for token in candidate.split([',', ' ', '(', ')', '.']) {
         let t = token.trim();
         if let Ok(n) = t.parse::<u16>() {
             parts.push(n);
@@ -468,5 +469,65 @@ mod tests {
         assert_eq!(downloaded, 4096);
         let on_disk = std::fs::read(&target).unwrap();
         assert_eq!(on_disk, test_data);
+    }
+
+    #[tokio::test]
+    async fn test_ftps_returns_unsupported_error_and_ftp_rejects_crlf_injection() {
+        let limiter = HierarchicalLimiter::new(
+            crate::limiter::TokenBucketLimiter::new(None),
+            None,
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("ftps_out.bin");
+
+        // 1. ftps:// must return an explicit unsupported error (never downgrade to plaintext TCP)
+        let ftps_err = download_ftp_with_resume(
+            "ftps://user:secret@127.0.0.1:21/file.bin",
+            &target,
+            0,
+            &limiter,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(ftps_err, FluxaError::Protocol(ref m) if m.to_lowercase().contains("ftps")),
+            "expected explicit FTPS unsupported error, got: {ftps_err:?}"
+        );
+
+        // 2. CRLF injection in FTP username/path must be rejected as SecurityViolation
+        let crlf_path_err = download_ftp_with_resume(
+            "ftp://127.0.0.1:21/pub/file%0d%0aDELE%20secret.txt",
+            &target,
+            0,
+            &limiter,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(crlf_path_err, FluxaError::SecurityViolation(_)),
+            "expected SecurityViolation for CRLF in FTP path, got: {crlf_path_err:?}"
+        );
+
+        let crlf_user_err = download_ftp_with_resume(
+            "ftp://admin%0d%0aPASS%20x:pw@127.0.0.1:21/file.bin",
+            &target,
+            0,
+            &limiter,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(crlf_user_err, FluxaError::SecurityViolation(_)),
+            "expected SecurityViolation for CRLF in FTP username, got: {crlf_user_err:?}"
+        );
     }
 }

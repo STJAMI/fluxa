@@ -2508,7 +2508,7 @@ async fn test_open_folder_open_file_and_rename_by_template_post_action() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = create_test_manager(&tmp);
 
-    crate::post_actions::enable_test_launcher_recording();
+    let _launcher_guard = crate::post_actions::lock_test_launcher_recording().await;
 
     // 1. Missing file/folder errors
     let ghost_path = tmp.path().join("non_existent_dir").join("ghost_file.bin");
@@ -2625,7 +2625,7 @@ async fn test_completed_download_deleted_from_disk_returns_file_missing_and_mark
     let tmp = tempfile::tempdir().unwrap();
     let mgr = create_test_manager(&tmp);
 
-    crate::post_actions::enable_test_launcher_recording();
+    let _launcher_guard = crate::post_actions::lock_test_launcher_recording().await;
 
     // 1. Create a Completed download whose file is on disk
     let file_name = "deleted_after_finish.bin";
@@ -3589,7 +3589,7 @@ async fn test_open_folder_on_completed_torrent_directory() {
     let db = StorageDb::open(&db_path).unwrap();
     let mgr = CoreManager::new(db.into(), tmp.path().to_path_buf(), false);
 
-    crate::post_actions::enable_test_launcher_recording();
+    let _launcher_guard = crate::post_actions::lock_test_launcher_recording().await;
 
     let dir = tmp.path().to_string_lossy().to_string();
     let torrent_folder = tmp.path().join("Big Buck Bunny");
@@ -4058,10 +4058,8 @@ async fn test_delete_download_completed_file_already_deleted_from_disk() {
                     saw_removed = true;
                 }
             }
-            CoreEvent::DownloadUpserted(up) => {
-                if up.id == id {
-                    panic!("Must never emit DownloadUpserted when deleting a download");
-                }
+            CoreEvent::DownloadUpserted(up) if up.id == id => {
+                panic!("Must never emit DownloadUpserted when deleting a download");
             }
             _ => {}
         }
@@ -4404,7 +4402,7 @@ async fn test_open_folder_on_in_progress_http_download_with_temp_dir_part_opens_
     assert!(expected_part.exists(), ".fluxa.part must exist in temp_dir");
     assert!(!final_dest.exists(), "final file must NOT exist in item.dir yet");
 
-    crate::post_actions::enable_test_launcher_recording();
+    let launcher_guard = crate::post_actions::lock_test_launcher_recording().await;
 
     // 1. Call OpenFolder while actively Downloading
     let open_downloading = mgr
@@ -4447,7 +4445,7 @@ async fn test_open_folder_on_in_progress_http_download_with_temp_dir_part_opens_
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    crate::post_actions::enable_test_launcher_recording();
+    launcher_guard.reset();
     let open_paused = mgr
         .handle_command(CoreCommand::OpenFolder {
             path: final_dest.to_string_lossy().to_string(),
@@ -4485,7 +4483,7 @@ async fn test_open_folder_on_in_progress_http_download_with_temp_dir_part_opens_
     queued_item.segments.clear();
     mgr.db.upsert_download(&queued_item, None).unwrap();
 
-    crate::post_actions::enable_test_launcher_recording();
+    launcher_guard.reset();
     let open_queued = mgr
         .handle_command(CoreCommand::OpenFolder {
             path: tmp_target.path().join("not_started_yet.bin").to_string_lossy().to_string(),
@@ -4570,7 +4568,7 @@ async fn test_open_folder_on_in_progress_http_download_after_part_deleted_return
     assert!(!expected_part.exists());
     assert!(!final_dest.exists());
 
-    crate::post_actions::enable_test_launcher_recording();
+    let _launcher_guard = crate::post_actions::lock_test_launcher_recording().await;
 
     let open_res = mgr
         .handle_command(CoreCommand::OpenFolder {
@@ -4651,7 +4649,7 @@ async fn test_open_folder_on_completed_http_download_after_final_deleted_marks_f
     std::fs::remove_file(&final_dest).expect("delete final completed file");
     assert!(!final_dest.exists());
 
-    crate::post_actions::enable_test_launcher_recording();
+    let _launcher_guard = crate::post_actions::lock_test_launcher_recording().await;
 
     let res = mgr
         .handle_command(CoreCommand::OpenFolder {
@@ -4681,6 +4679,302 @@ async fn test_open_folder_on_completed_http_download_after_final_deleted_marks_f
         Some("File not found on disk — it may have been moved or deleted"),
         "Completed download must be marked file_missing"
     );
+}
 
-    crate::post_actions::disable_test_launcher_recording();
+#[tokio::test]
+async fn test_active_torrent_delete_false_preserves_files_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let torrent_folder = tmp.path().join("Ubuntu-ISO");
+    std::fs::create_dir_all(&torrent_folder).unwrap();
+    let payload_file = torrent_folder.join("ubuntu.iso");
+    std::fs::write(&payload_file, b"important-downloaded-torrent-bytes").unwrap();
+
+    let id = "active-torrent-keep-disk".to_string();
+    let item = DownloadItem {
+        id: id.clone(),
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu-ISO".into(),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "Ubuntu-ISO".into(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(1024),
+        downloaded: 512,
+        status: DownloadStatus::Downloading,
+        kind: DownloadKind::Magnet,
+        mode: StreamMode::Single,
+        category_id: "torrents".into(),
+        queue_id: None,
+        max_connections: 8,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: None,
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+    mgr.downloads.write().insert(id.clone(), item);
+
+    mgr.delete_download(&id, false).await.unwrap();
+
+    assert!(
+        payload_file.exists(),
+        "delete_download(id, false) must preserve torrent files on disk"
+    );
+    assert!(
+        !mgr.db.list_downloads().unwrap().iter().any(|d| d.id == id),
+        "deleted torrent must be removed from DB"
+    );
+}
+
+#[tokio::test]
+async fn test_open_file_handles_shell_metacharacters_and_unicode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let special_path = tmp.path().join("report&calc(1)_%PATH%_日本語.txt");
+    std::fs::write(&special_path, b"safe payload").unwrap();
+
+    let _launcher_guard = crate::post_actions::lock_test_launcher_recording().await;
+    crate::post_actions::open_file(&special_path).await.unwrap();
+
+    let launches = crate::post_actions::get_recorded_launches().unwrap();
+    assert_eq!(
+        launches,
+        vec![crate::post_actions::OsLaunchTarget::OpenFile(special_path)]
+    );
+}
+
+#[tokio::test]
+async fn test_delete_download_refuses_dir_wipe_and_backup_rejects_gzip_bomb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // Put a sentinel file inside the download directory that MUST survive
+    let sentinel = tmp.path().join("important_user_file.txt");
+    std::fs::write(&sentinel, b"do not delete me").unwrap();
+
+    for (idx, bad_name) in ["", ".", "..", "../escape"].iter().enumerate() {
+        let id = format!("bad-name-{idx}");
+        let item = DownloadItem {
+            id: id.clone(),
+            url: "https://example.com/file.bin".into(),
+            final_url: None,
+            mirrors: vec![],
+            file_name: (*bad_name).into(),
+            dir: tmp.path().to_string_lossy().to_string(),
+            size: Some(10),
+            downloaded: 10,
+            status: DownloadStatus::Completed,
+            kind: DownloadKind::Torrent,
+            mode: StreamMode::Single,
+            category_id: "other".into(),
+            queue_id: None,
+            max_connections: 4,
+            speed_limit_bps: None,
+            speed_bps: 0,
+            eta_secs: None,
+            created_at: 1000,
+            completed_at: Some(2000),
+            referer: None,
+            user_agent: None,
+            headers: Default::default(),
+            etag: None,
+            last_modified: None,
+            checksum_algo: None,
+            expected_checksum: None,
+            computed_checksum: None,
+            error: None,
+            segments: vec![],
+            post_action: Default::default(),
+            tags: vec![],
+            rating: 0,
+            notes: String::new(),
+            page_url: None,
+            revision: 1,
+            media_type: None,
+            media_format_id: None,
+            upload_speed_bps: None,
+            peers: None,
+        };
+        mgr.db.upsert_download(&item, None).unwrap();
+        mgr.delete_download(&id, true).await.unwrap();
+        assert!(
+            sentinel.exists(),
+            "delete_download(true) with file_name='{bad_name}' must NEVER wipe d.dir"
+        );
+    }
+
+    // Create an oversized (>64 MiB decompressed) gzip stream and verify read_backup_file rejects it
+    let bomb_path = tmp.path().join("bomb.fluxabak");
+    {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let f = std::fs::File::create(&bomb_path).unwrap();
+        let mut enc = GzEncoder::new(f, Compression::fast());
+        let chunk = vec![b' '; 1024 * 1024]; // 1 MiB of spaces compresses to ~1 KB
+        for _ in 0..65 {
+            enc.write_all(&chunk).unwrap();
+        }
+        enc.finish().unwrap();
+    }
+    let bomb_err = crate::grabber_batch::read_backup_file(&bomb_path).unwrap_err();
+    assert!(
+        matches!(bomb_err, fluxa_common::FluxaError::SecurityViolation(_)),
+        "expected SecurityViolation for oversized .fluxabak, got: {bomb_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_hls_partial_meta_missing_and_restart_produces_exact_non_duplicated_bytes() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let final_path = tmp.path().join("hls_restart.ts");
+    let ts_temp = final_path.with_extension("fluxa-hls.ts");
+    let meta_temp = final_path.with_extension("fluxa-hls.meta");
+
+    // Simulate stale partial .ts file with missing .meta (deleted from disk)
+    std::fs::write(&ts_temp, b"stale-partial-bytes-that-must-be-cleaned").unwrap();
+
+    let id = "hls-restart-test".to_string();
+    let item = DownloadItem {
+        id: id.clone(),
+        url: server.url("/hls/master.m3u8"),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "hls_restart.ts".into(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(3 * 1024),
+        downloaded: 1024,
+        status: DownloadStatus::Paused,
+        kind: DownloadKind::Hls,
+        mode: StreamMode::Single,
+        category_id: "video".into(),
+        queue_id: None,
+        max_connections: 1,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: Some("hls".into()),
+        media_format_id: Some("1080p".into()),
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+    mgr.downloads.write().insert(id.clone(), item.clone());
+
+    // Because .fluxa-hls.meta is missing, check_partial_file_exists must return false
+    assert!(!meta_temp.exists());
+    assert!(
+        !mgr.check_partial_file_exists(&item),
+        "HLS partial check must require BOTH .fluxa-hls.ts and .fluxa-hls.meta"
+    );
+
+    // Resume must refuse with PARTIAL_FILE_MISSING
+    let resume_err = mgr.resume_download(&id).unwrap_err();
+    assert!(resume_err.to_string().contains("PARTIAL_FILE_MISSING"));
+
+    // Restart must remove stale .fluxa-hls.ts and download exact 3 * 1024 bytes (no duplication!)
+    mgr.restart_download(&id).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut completed = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == id) {
+            if d.status == DownloadStatus::Completed {
+                completed = true;
+                break;
+            }
+            if d.status == DownloadStatus::Failed {
+                panic!("HLS restart failed: {:?}", d.error);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(completed, "restarted HLS download must complete");
+    assert_eq!(
+        std::fs::metadata(&final_path).unwrap().len(),
+        3 * 1024,
+        "restarted HLS output must be exact 3 KiB with zero duplicated stale bytes"
+    );
+}
+
+#[tokio::test]
+async fn test_active_throttled_delete_download_cleans_up_temp_part_file() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(15, Ordering::SeqCst);
+
+    let tmp_data = tempfile::tempdir().unwrap();
+    let tmp_temp = tempfile::tempdir().unwrap();
+    let tmp_target = tempfile::tempdir().unwrap();
+
+    let db = Arc::new(StorageDb::open_in_memory().unwrap());
+    let mut settings = db.load_settings().unwrap();
+    settings.proxy = ProxyConfig::none();
+    settings.temp_dir = tmp_temp.path().to_string_lossy().to_string();
+    settings.default_download_dir = tmp_target.path().to_string_lossy().to_string();
+    db.save_settings(&settings).unwrap();
+
+    let mgr = CoreManager::new(db, tmp_data.path().to_path_buf(), false);
+
+    let total_size = 1024 * 1024u64;
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "delete_active_part.bin", &tmp_target);
+    req.speed_limit_bps = Some(80_000);
+
+    let item = mgr.add_download(req).await.unwrap();
+    let expected_part = tmp_temp.path().join(format!("{}.fluxa.part", item.id));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !expected_part.exists() {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(expected_part.exists(), ".fluxa.part must exist while downloading");
+
+    // Delete active download -> stop_and_await_worker must release handle and remove .fluxa.part
+    mgr.delete_download(&item.id, false).await.unwrap();
+    assert!(
+        !expected_part.exists(),
+        "delete_download on active download must clean up <temp_dir>/<id>.fluxa.part with no handle leak"
+    );
 }

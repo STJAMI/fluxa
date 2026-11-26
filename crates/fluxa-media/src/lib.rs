@@ -653,7 +653,7 @@ where
         if output_path.exists() {
             let _ = std::fs::remove_file(output_path);
         }
-        if let Err(_) = std::fs::rename(&ts_temp, output_path) {
+        if std::fs::rename(&ts_temp, output_path).is_err() {
             std::fs::copy(&ts_temp, output_path)?;
             let _ = std::fs::remove_file(&ts_temp);
         }
@@ -795,7 +795,7 @@ where
         if output_path.exists() {
             let _ = std::fs::remove_file(output_path);
         }
-        if let Err(_) = std::fs::rename(&m4s_temp, output_path) {
+        if std::fs::rename(&m4s_temp, output_path).is_err() {
             std::fs::copy(&m4s_temp, output_path)?;
             let _ = std::fs::remove_file(&m4s_temp);
         }
@@ -2629,5 +2629,86 @@ mod tests {
         assert_eq!(p.downloaded_bytes, 10485760);
         assert_eq!(p.total_bytes, Some(52428800));
         assert_eq!(p.speed_bps, 2097152);
+    }
+
+    #[tokio::test]
+    async fn ytdlp_rejects_leading_dash_urls_and_invalid_format_ids_and_includes_double_dash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = AppSettings::default();
+
+        // 1. probe_media_url rejects leading-dash CLI flag injection strings
+        let err_exec = probe_media_url(
+            "--exec=calc.exe",
+            None,
+            None,
+            None,
+            &settings,
+            tmp.path(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_exec, FluxaError::InvalidUrl(_)));
+
+        let err_file = probe_media_url(
+            "file:///C:/Windows/win.ini",
+            None,
+            None,
+            None,
+            &settings,
+            tmp.path(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_file, FluxaError::InvalidUrl(_)));
+
+        // 2. build_ytdlp_download_args rejects leading-dash URLs and invalid format_ids
+        assert!(build_ytdlp_download_args(
+            "--config-locations=/tmp/evil",
+            Some("137"),
+            "out.mp4",
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        assert!(build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            Some("--exec=calc"),
+            "out.mp4",
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        assert!(build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            Some("137;calc"),
+            "out.mp4",
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        // 3. Valid call always places "--" immediately before the positional URL
+        let args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            Some("137+140"),
+            "out.mp4",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let len = args.len();
+        assert!(len >= 2);
+        assert_eq!(args[len - 2], "--");
+        assert_eq!(args[len - 1], "https://www.youtube.com/watch?v=aqz-KE-bpKQ");
     }
 }

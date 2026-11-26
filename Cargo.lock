@@ -1504,6 +1504,7 @@ dependencies = [
  "glob",
  "hex 0.4.3",
  "parking_lot 0.12.5",
+ "percent-encoding",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
@@ -1602,6 +1603,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

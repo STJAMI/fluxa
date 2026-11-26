@@ -1095,13 +1095,13 @@ impl CoreManager {
         let final_url = if let Some(ref bytes) = torrent_bytes_opt {
             let torrents_dir = self.data_dir.join("torrents");
             let _ = std::fs::create_dir_all(&torrents_dir);
-            let saved_path = torrents_dir.join(format!("{}.torrent", &download_id));
+            let saved_path = torrents_dir.join(format!("{download_id}.torrent"));
             let _ = std::fs::write(&saved_path, bytes);
             saved_path.to_string_lossy().to_string()
         } else if is_torrent && std::path::Path::new(&req.url).exists() {
             let torrents_dir = self.data_dir.join("torrents");
             let _ = std::fs::create_dir_all(&torrents_dir);
-            let saved_path = torrents_dir.join(format!("{}.torrent", &download_id));
+            let saved_path = torrents_dir.join(format!("{download_id}.torrent"));
             if let Ok(bytes) = std::fs::read(&req.url) {
                 let _ = std::fs::write(&saved_path, bytes);
                 saved_path.to_string_lossy().to_string()

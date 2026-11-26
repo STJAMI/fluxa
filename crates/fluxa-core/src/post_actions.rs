@@ -22,6 +22,35 @@ pub enum OsLaunchTarget {
 
 static TEST_LAUNCH_RECORDER: Mutex<Option<Vec<OsLaunchTarget>>> = Mutex::new(None);
 static TEST_LAUNCHER_ENABLED: AtomicBool = AtomicBool::new(cfg!(test));
+static TEST_LAUNCHER_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+/// RAII guard that serializes tests using `TEST_LAUNCH_RECORDER` so parallel `tokio::test`s
+/// never race on global recording state or pop real OS windows.
+pub struct TestLauncherRecordingGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl TestLauncherRecordingGuard {
+    /// Clears any previously recorded launches while keeping the exclusive lock held.
+    pub fn reset(&self) {
+        enable_test_launcher_recording();
+    }
+}
+
+impl Drop for TestLauncherRecordingGuard {
+    fn drop(&mut self) {
+        disable_test_launcher_recording();
+    }
+}
+
+/// Acquires exclusive ownership of `TEST_LAUNCH_RECORDER` and starts recording OS launches.
+pub async fn lock_test_launcher_recording() -> TestLauncherRecordingGuard {
+    let mutex = TEST_LAUNCHER_TEST_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let guard = mutex.lock().await;
+    enable_test_launcher_recording();
+    TestLauncherRecordingGuard { _lock: guard }
+}
 
 /// Enables or disables the test / dry-run launcher mode so tests never pop real OS windows.
 pub fn set_test_launcher_enabled(enabled: bool) {

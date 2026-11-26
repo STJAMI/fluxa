@@ -877,4 +877,50 @@ mod tests {
         let rem_res = std::fs::remove_file(&payload_path);
         assert!(rem_res.is_ok(), "File must be deletable without sharing violation");
     }
+
+    #[test]
+    fn bencode_parser_rejects_deeply_nested_lists_without_stack_overflow() {
+        let mut deeply_nested = vec![b'l'; 10_000];
+        deeply_nested.extend(std::iter::repeat_n(b'e', 10_000));
+        let err = parse_torrent_bytes(&deeply_nested).unwrap_err();
+        assert!(
+            matches!(err, FluxaError::Protocol(ref m) if m.contains("nesting depth")),
+            "expected Protocol(nesting depth exceeded), got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_supervised_torrent_cancel_preserves_files_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let piece_data = b"0123456789abcdef0123";
+        let mut sha = Sha1::new();
+        sha.update(piece_data);
+        let p_hash: [u8; 20] = sha.finalize().into();
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"d8:announce24:http://tracker.local/ann4:infod6:lengthi20e4:name12:preserve.bin12:piece lengthi20e6:pieces20:");
+        raw.extend_from_slice(&p_hash);
+        raw.extend_from_slice(b"ee");
+
+        let torrent_path = dir.path().join("preserve.torrent");
+        std::fs::write(&torrent_path, raw).unwrap();
+        let payload_path = dir.path().join("preserve.bin");
+        std::fs::write(&payload_path, b"partial-content").unwrap();
+
+        let mgr = TorrentSessionManager::new(dir.path().to_path_buf());
+        let res = run_supervised_torrent_download(
+            &mgr,
+            &torrent_path.to_string_lossy(),
+            dir.path(),
+            || false,
+            || true, // cancelled immediately
+            |_| {},
+        )
+        .await;
+        assert!(matches!(res, Err(FluxaError::Cancelled)));
+        assert!(
+            payload_path.exists(),
+            "cancelling supervised torrent worker must NOT delete files on disk"
+        );
+    }
 }
