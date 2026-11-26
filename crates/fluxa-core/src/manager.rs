@@ -3670,8 +3670,56 @@ impl CoreManager {
                     .find(|x| x.id == id)
                     .ok_or(FluxaError::NotFound(id))?;
                 let path = PathBuf::from(&d.dir).join(&d.file_name);
-                let hex_digest = compute_file_checksum(&path, algo)?;
+                let hex_digest =
+                    tokio::task::spawn_blocking(move || compute_file_checksum(&path, algo))
+                        .await
+                        .map_err(|e| FluxaError::Io(format!("checksum task failed: {e}")))??;
                 Ok(serde_json::json!({ "algo": algo, "checksum": hex_digest }))
+            }
+            CoreCommand::VerifyChecksum { id, algo, expected } => {
+                let mut d = self
+                    .db
+                    .list_downloads()?
+                    .into_iter()
+                    .find(|x| x.id == id)
+                    .ok_or(FluxaError::NotFound(id))?;
+                let path = PathBuf::from(&d.dir).join(&d.file_name);
+                let actual =
+                    tokio::task::spawn_blocking(move || compute_file_checksum(&path, algo))
+                        .await
+                        .map_err(|e| FluxaError::Io(format!("checksum task failed: {e}")))??;
+
+                let normalized_expected = expected
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        d.expected_checksum
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+
+                let matched = normalized_expected
+                    .as_deref()
+                    .map(|exp| exp.eq_ignore_ascii_case(&actual));
+
+                d.checksum_algo = Some(algo);
+                d.expected_checksum = normalized_expected.clone();
+                d.computed_checksum = Some(actual.clone());
+                d.revision = d.revision.saturating_add(1);
+                self.db.upsert_download(&d, None)?;
+                self.emit(CoreEvent::DownloadUpserted(Box::new(d)));
+
+                let result = fluxa_common::ChecksumVerifyResult {
+                    algo,
+                    actual,
+                    expected: normalized_expected,
+                    matched,
+                };
+                Ok(serde_json::to_value(result).unwrap())
             }
             CoreCommand::ExportBackup { destination_path } => {
                 let mut settings = self.db.load_settings()?;

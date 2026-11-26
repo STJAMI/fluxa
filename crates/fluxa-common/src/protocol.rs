@@ -169,6 +169,12 @@ pub enum CoreCommand {
         id: DownloadId,
         algo: ChecksumAlgo,
     },
+    VerifyChecksum {
+        id: DownloadId,
+        algo: ChecksumAlgo,
+        #[serde(default)]
+        expected: Option<String>,
+    },
     ExportBackup {
         destination_path: String,
     },

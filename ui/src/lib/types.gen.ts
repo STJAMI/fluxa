@@ -391,6 +391,13 @@ export interface GrabbedFileCandidate {
   selected: boolean;
 }
 
+export interface ChecksumVerifyResult {
+  algo: ChecksumAlgo;
+  actual: string;
+  expected?: string | null;
+  matched?: boolean | null;
+}
+
 export interface LinkCheckItem {
   url: string;
   alive: boolean;
@@ -453,6 +460,10 @@ export type CoreCommandMap = {
   check_links: { payload: { urls: string[] }; result: LinkCheckItem[] };
   preview_site_grabber: { payload: SiteGrabberRequest; result: GrabbedFileCandidate[] };
   compute_file_checksum: { payload: { id: DownloadId; algo: ChecksumAlgo }; result: { algo: ChecksumAlgo; checksum: string } };
+  verify_checksum: {
+    payload: { id: DownloadId; algo: ChecksumAlgo; expected?: string | null };
+    result: ChecksumVerifyResult;
+  };
   export_backup: { payload: { destination_path: string }; result: { ok: boolean } };
   import_backup: { payload: { source_path: string }; result: InitialStateSnapshot };
   import_external_urls: { payload: { format: string; content: string }; result: string[] };

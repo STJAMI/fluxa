@@ -1104,6 +1104,40 @@ export class MockCoreClient implements CoreClient {
         } as CoreCommandMap[K]['result'];
       }
 
+      case 'verify_checksum': {
+        const { id, algo, expected } = payload as {
+          id: DownloadId;
+          algo: import('./types.gen').ChecksumAlgo;
+          expected?: string | null;
+        };
+        const mockHashes: Record<string, string> = {
+          md5: 'd41d8cd98f00b204e9800998ecf8427e',
+          sha1: 'da39a3ee5e6b4b0d3255bfef95601890afd80709',
+          sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+          sha512: 'cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e',
+        };
+        const actual = mockHashes[algo] || mockHashes.sha256;
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        const effExpected =
+          (expected && expected.trim()) ||
+          (item?.expected_checksum && item.expected_checksum.trim()) ||
+          null;
+        const matched = effExpected ? effExpected.toLowerCase() === actual.toLowerCase() : null;
+        if (item) {
+          item.checksum_algo = algo;
+          item.expected_checksum = effExpected;
+          item.computed_checksum = actual;
+          item.revision = this.nextRevision(item.id);
+          this.emit({ event: 'download_upserted', payload: item });
+        }
+        return {
+          algo,
+          actual,
+          expected: effExpected,
+          matched,
+        } as CoreCommandMap[K]['result'];
+      }
+
       case 'check_weekly_release': {
         return {
           update_available: false,

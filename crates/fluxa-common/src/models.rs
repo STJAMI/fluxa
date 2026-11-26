@@ -417,6 +417,14 @@ pub struct MediaProbeFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksumVerifyResult {
+    pub algo: ChecksumAlgo,
+    pub actual: String,
+    pub expected: Option<String>,
+    pub matched: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProbeResult {
     pub title: String,
     pub uploader: Option<String>,

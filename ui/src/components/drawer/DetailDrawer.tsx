@@ -41,7 +41,11 @@ export const DetailDrawer: React.FC = () => {
 
   // Checksum computation state
   const [checksumAlgo, setChecksumAlgo] = useState<ChecksumAlgo>('sha256');
+  const [expectedHashInput, setExpectedHashInput] = useState<string>('');
   const [computedHash, setComputedHash] = useState<string | null>(null);
+  const [checksumMatched, setChecksumMatched] = useState<boolean | null>(null);
+  const [checksumError, setChecksumError] = useState<string | null>(null);
+  const [copiedHash, setCopiedHash] = useState(false);
   const [computingHash, setComputingHash] = useState(false);
 
   // Metadata form state
@@ -60,7 +64,15 @@ export const DetailDrawer: React.FC = () => {
       setRating(item.rating || 0);
       setNotes(item.notes || '');
       setSpeedHistory([item.speed_bps]);
+      setChecksumAlgo(item.checksum_algo || 'sha256');
+      setExpectedHashInput(item.expected_checksum || '');
       setComputedHash(item.computed_checksum || null);
+      setChecksumMatched(
+        item.computed_checksum && item.expected_checksum
+          ? item.computed_checksum.trim().toLowerCase() === item.expected_checksum.trim().toLowerCase()
+          : null
+      );
+      setChecksumError(null);
       const pa = item.post_action || { type: 'none' };
       if (pa.type === 'rename_by_template') {
         setPostActionType('rename_by_template');
@@ -186,16 +198,32 @@ export const DetailDrawer: React.FC = () => {
 
   const handleComputeChecksum = async () => {
     setComputingHash(true);
+    setChecksumError(null);
     try {
-      const res = await coreClient.dispatch('compute_file_checksum', {
+      const trimmedExpected = expectedHashInput.trim();
+      const res = await coreClient.dispatch('verify_checksum', {
         id: item.id,
         algo: checksumAlgo,
+        expected: trimmedExpected || null,
       });
-      setComputedHash(res.checksum);
+      setComputedHash(res.actual);
+      setChecksumMatched(res.matched ?? null);
     } catch (err) {
       console.error('[DetailDrawer] Checksum error:', err);
+      setChecksumError(err instanceof Error ? err.message : String(err));
     } finally {
       setComputingHash(false);
+    }
+  };
+
+  const handleCopyHash = async () => {
+    if (!computedHash) return;
+    try {
+      await navigator.clipboard.writeText(computedHash);
+      setCopiedHash(true);
+      setTimeout(() => setCopiedHash(false), 1500);
+    } catch {
+      // ignore clipboard errors in restricted contexts
     }
   };
 
@@ -699,8 +727,12 @@ export const DetailDrawer: React.FC = () => {
             </span>
 
             <div>
-              <label className="block text-[11px] text-content-muted mb-1">Algorithm</label>
+              <label htmlFor="drawer-checksum-algo" className="block text-[11px] text-content-muted mb-1">
+                Algorithm
+              </label>
               <select
+                id="drawer-checksum-algo"
+                data-testid="checksum-algo-select"
                 value={checksumAlgo}
                 onChange={(e) => setChecksumAlgo(e.target.value as ChecksumAlgo)}
                 className="w-full glass-input text-xs bg-surface text-content-primary"
@@ -712,47 +744,99 @@ export const DetailDrawer: React.FC = () => {
               </select>
             </div>
 
-            {item.expected_checksum && (
-              <div>
-                <label className="block text-[11px] text-content-muted mb-1">Expected Hash</label>
-                <div className="p-2 rounded-control bg-surface border border-border font-mono text-[10px] break-all text-content-primary">
-                  {item.expected_checksum}
-                </div>
+            <div>
+              <label htmlFor="drawer-expected-checksum" className="block text-[11px] text-content-muted mb-1">
+                Expected Hash (Optional)
+              </label>
+              <input
+                id="drawer-expected-checksum"
+                data-testid="checksum-expected-input"
+                type="text"
+                value={expectedHashInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setExpectedHashInput(val);
+                  if (computedHash && val.trim()) {
+                    setChecksumMatched(computedHash.trim().toLowerCase() === val.trim().toLowerCase());
+                  } else {
+                    setChecksumMatched(null);
+                  }
+                }}
+                placeholder="Paste expected hex digest to verify..."
+                className="w-full glass-input text-[11px] font-mono bg-surface text-content-primary placeholder:text-content-muted"
+              />
+            </div>
+
+            {checksumError && (
+              <div
+                role="alert"
+                className="p-2 rounded-control border border-status-error/40 bg-status-error/10 text-status-error text-[11px]"
+              >
+                {checksumError}
               </div>
             )}
 
             {computedHash && (
               <div>
-                <label className="block text-[11px] text-content-muted mb-1">Computed Hash</label>
-                <div className="p-2 rounded-control bg-surface border border-border font-mono text-[10px] break-all text-accent-secondary">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-content-muted">Computed Hash</label>
+                  <button
+                    type="button"
+                    onClick={handleCopyHash}
+                    data-testid="checksum-copy-btn"
+                    className="text-[10px] text-content-secondary hover:text-content-primary inline-flex items-center gap-1"
+                  >
+                    {copiedHash ? (
+                      <>
+                        <Check className="w-3 h-3 text-status-success" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div
+                  data-testid="checksum-actual-value"
+                  className="p-2 rounded-control bg-surface border border-border font-mono text-[10px] break-all text-accent-secondary"
+                >
                   {computedHash}
                 </div>
 
-                {item.expected_checksum && (
-                  <div className="mt-2 flex items-center gap-1.5 text-xs font-semibold">
-                    {computedHash.toLowerCase() === item.expected_checksum.toLowerCase() ? (
-                      <span className="text-status-success flex items-center gap-1">
-                        <Check className="w-4 h-4" />
-                        <span>Checksum Matches Successfully</span>
-                      </span>
-                    ) : (
-                      <span className="text-status-error flex items-center gap-1">
-                        <X className="w-4 h-4" />
-                        <span>Checksum Mismatch! File may be corrupted.</span>
-                      </span>
-                    )}
+                {checksumMatched === true && (
+                  <div
+                    data-testid="checksum-match-badge"
+                    className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control bg-status-success/15 border border-status-success/40 text-status-success text-xs font-semibold"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Match — Integrity Verified</span>
+                  </div>
+                )}
+
+                {checksumMatched === false && (
+                  <div
+                    data-testid="checksum-mismatch-badge"
+                    className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control bg-status-error/15 border border-status-error/40 text-status-error text-xs font-semibold"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Mismatch — File May Be Corrupted</span>
                   </div>
                 )}
               </div>
             )}
 
             <button
+              type="button"
+              data-testid="checksum-verify-btn"
               onClick={handleComputeChecksum}
               disabled={computingHash}
-              className="gradient-btn w-full h-8 text-xs font-semibold rounded-control"
+              className="gradient-btn w-full h-8 text-xs font-semibold rounded-control flex items-center justify-center"
             >
               <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${computingHash ? 'animate-spin' : ''}`} />
-              <span>{computingHash ? 'Computing Checksum...' : 'Compute File Hash'}</span>
+              <span>{computingHash ? 'Verifying Checksum...' : 'Compute / Verify'}</span>
             </button>
           </div>
         )}
