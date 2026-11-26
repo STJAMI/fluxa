@@ -296,79 +296,89 @@ export const DetailDrawer: React.FC = () => {
       </div>
 
       {/* Drawer Tabs */}
-      <div className="flex border-b border-border bg-surface/50 text-xs shrink-0 px-2 pt-1 gap-1 overflow-x-auto whitespace-nowrap scrollbar-none">
+      <div
+        data-testid="detail-drawer-tabs"
+        className="grid grid-cols-5 border-b border-border bg-surface/50 text-[11px] shrink-0 px-1 pt-1 gap-0.5"
+      >
         <button
           data-testid="tab-overview"
           onClick={() => setActiveTab('overview')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
+          title="Overview"
+          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'overview'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center gap-1.5">
-            <Activity className="w-3.5 h-3.5" />
-            <span>Overview</span>
+          <div className="flex items-center justify-center gap-1 min-w-0">
+            <Activity className="w-3 h-3 shrink-0" />
+            <span className="truncate">Overview</span>
           </div>
         </button>
 
         <button
           data-testid="tab-segments"
           onClick={() => setActiveTab('segments')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
+          title="Segments"
+          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'segments'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center gap-1.5">
-            <Layers className="w-3.5 h-3.5" />
-            <span>Segments</span>
+          <div className="flex items-center justify-center gap-1 min-w-0">
+            <Layers className="w-3 h-3 shrink-0" />
+            <span className="truncate">Segments</span>
           </div>
         </button>
 
         <button
           data-testid="tab-headers"
           onClick={() => setActiveTab('headers')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
+          title="Headers"
+          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'headers'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center gap-1.5">
-            <FileCode className="w-3.5 h-3.5" />
-            <span>Headers</span>
+          <div className="flex items-center justify-center gap-1 min-w-0">
+            <FileCode className="w-3 h-3 shrink-0" />
+            <span className="truncate">Headers</span>
           </div>
         </button>
 
         <button
           data-testid="tab-checksum"
+          aria-label="Checksum Verify"
           onClick={() => setActiveTab('checksum')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
+          title="Checksum Verify"
+          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'checksum'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            <span>Verify</span>
+          <div className="flex items-center justify-center gap-1 min-w-0">
+            <ShieldCheck className="w-3 h-3 shrink-0" />
+            <span className="truncate">Checksum</span>
           </div>
         </button>
 
         <button
           data-testid="tab-meta"
+          aria-label="Info Notes"
           onClick={() => setActiveTab('meta')}
-          className={`px-2.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors shrink-0 ${
+          title="Info & Notes"
+          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'meta'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center gap-1.5">
-            <Tag className="w-3.5 h-3.5" />
-            <span>Notes</span>
+          <div className="flex items-center justify-center gap-1 min-w-0">
+            <Tag className="w-3 h-3 shrink-0" />
+            <span className="truncate">Info</span>
           </div>
         </button>
       </div>

@@ -1195,8 +1195,12 @@ export class MockCoreClient implements CoreClient {
     await this.dispatch('open_file', { path, download_id: downloadId });
   }
 
+  async pickFolder(initialDir?: string): Promise<string | null> {
+    return initialDir?.trim() || 'C:\\Users\\Mock\\Downloads';
+  }
+
   async pickDirectory(): Promise<string | null> {
-    return 'C:\\Users\\Mock\\Downloads';
+    return this.pickFolder();
   }
 }
 

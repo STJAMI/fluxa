@@ -281,7 +281,7 @@ export const AddDownloadDialog: React.FC = () => {
   };
 
   const handlePickDirectory = async () => {
-    const dir = await coreClient.pickDirectory();
+    const dir = await coreClient.pickFolder!(destinationDir);
     if (dir) {
       setDestinationDir(dir);
     }
@@ -1028,7 +1028,7 @@ export const AddDownloadDialog: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      const picked = await coreClient.pickDirectory();
+                      const picked = await coreClient.pickFolder!(destinationDir);
                       if (picked) setDestinationDir(picked);
                     }}
                     title="Browse folder"

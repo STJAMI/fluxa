@@ -180,7 +180,7 @@ export const SiteGrabberModal: React.FC = () => {
 
   const handleBrowseDir = async () => {
     try {
-      const picked = await coreClient.pickDirectory();
+      const picked = await coreClient.pickFolder!(saveDir);
       if (picked) setSaveDir(picked);
     } catch {
       // ignore picker cancel

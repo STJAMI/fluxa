@@ -31,6 +31,24 @@ async fn fluxa_dispatch(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn pick_folder(
+    window: tauri::WebviewWindow,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Select Download Folder")
+        .set_parent(&window);
+    if let Some(dir) = initial_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let path = std::path::Path::new(dir);
+        if path.is_dir() {
+            dialog = dialog.set_directory(path);
+        }
+    }
+    let picked = dialog.pick_folder().await;
+    Ok(picked.map(|handle| handle.path().to_string_lossy().to_string()))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DesktopLaunchOptions {
     pub background: bool,
@@ -241,7 +259,7 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![fluxa_dispatch])
+        .invoke_handler(tauri::generate_handler![fluxa_dispatch, pick_folder])
         .run(tauri::generate_context!())
         .expect("error while running Fluxa Tauri application");
 }

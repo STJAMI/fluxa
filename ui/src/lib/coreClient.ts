@@ -18,6 +18,7 @@ export interface CoreClient {
   subscribe(handler: (event: CoreEvent) => void): () => void;
   revealInFolder(path: string, downloadId?: string): Promise<void>;
   openFile(path: string, downloadId?: string): Promise<void>;
+  pickFolder?(initialDir?: string): Promise<string | null>;
   pickDirectory(): Promise<string | null>;
   getSnapshot?(): InitialStateSnapshot | undefined;
   simulateTick?(): void;
@@ -113,17 +114,21 @@ export class TauriCoreClient implements CoreClient {
     }
   }
 
-  async pickDirectory(): Promise<string | null> {
+  async pickFolder(initialDir?: string): Promise<string | null> {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      const selected = await invoke<string | null>('plugin:dialog|open', {
-        directory: true,
-        multiple: false,
+      const selected = await invoke<string | null>('pick_folder', {
+        initialDir: initialDir?.trim() || null,
       });
-      return typeof selected === 'string' ? selected : null;
-    } catch {
+      return typeof selected === 'string' && selected.trim() ? selected : null;
+    } catch (err) {
+      console.warn('[TauriCoreClient] pick_folder failed:', err);
       return null;
     }
+  }
+
+  async pickDirectory(): Promise<string | null> {
+    return this.pickFolder();
   }
 }
 
@@ -182,9 +187,13 @@ class LazyMockCoreClientProxy implements CoreClient {
     return client.openFile(path, downloadId);
   }
 
-  async pickDirectory(): Promise<string | null> {
+  async pickFolder(initialDir?: string): Promise<string | null> {
     const client = this.real ?? (await this.loadPromise);
-    return client.pickDirectory();
+    return client.pickFolder ? client.pickFolder(initialDir) : client.pickDirectory();
+  }
+
+  async pickDirectory(): Promise<string | null> {
+    return this.pickFolder();
   }
 
   getSnapshot(): InitialStateSnapshot | undefined {
@@ -251,6 +260,10 @@ export const coreClient: CoreClient = {
       } catch {}
       throw err;
     }
+  },
+  pickFolder(initialDir?: string) {
+    const client = getCoreClient();
+    return client.pickFolder ? client.pickFolder(initialDir) : client.pickDirectory();
   },
   pickDirectory() {
     return getCoreClient().pickDirectory();

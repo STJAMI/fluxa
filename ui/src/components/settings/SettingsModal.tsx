@@ -39,6 +39,16 @@ export const SettingsModal: React.FC = () => {
   const [refreshingSidecars, setRefreshingSidecars] = useState(false);
   const [installingHost, setInstallingHost] = useState(false);
   const [hostActionMessage, setHostActionMessage] = useState<string | null>(null);
+  const saveCloseTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (saveCloseTimerRef.current !== null) {
+        clearTimeout(saveCloseTimerRef.current);
+        saveCloseTimerRef.current = null;
+      }
+    };
+  }, []);
 
   React.useEffect(() => {
     setLocalSettings(settings);
@@ -81,14 +91,14 @@ export const SettingsModal: React.FC = () => {
   if (!settingsOpen) return null;
 
   const handlePickDirectory = async () => {
-    const dir = await coreClient.pickDirectory();
+    const dir = await coreClient.pickFolder!(localSettings.default_download_dir);
     if (dir) {
       setLocalSettings((prev) => ({ ...prev, default_download_dir: dir }));
     }
   };
 
   const handlePickTempDirectory = async () => {
-    const dir = await coreClient.pickDirectory();
+    const dir = await coreClient.pickFolder!(localSettings.temp_dir);
     if (dir) {
       setLocalSettings((prev) => ({ ...prev, temp_dir: dir }));
     }
@@ -105,7 +115,11 @@ export const SettingsModal: React.FC = () => {
     setTheme(settingsToSave.theme);
     setCompactDensity(settingsToSave.compact_density);
     setSaved(true);
-    setTimeout(() => {
+    if (saveCloseTimerRef.current !== null) {
+      clearTimeout(saveCloseTimerRef.current);
+    }
+    saveCloseTimerRef.current = setTimeout(() => {
+      saveCloseTimerRef.current = null;
       setSaved(false);
       setSettingsOpen(false);
     }, 500);
