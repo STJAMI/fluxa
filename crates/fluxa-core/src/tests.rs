@@ -4360,3 +4360,327 @@ async fn test_custom_temp_dir_creates_part_file_and_moves_cross_device_on_comple
     let remove_res = std::fs::remove_file(&final_dest);
     assert!(remove_res.is_ok(), "Completed file must be deletable without sharing violation");
 }
+
+#[tokio::test]
+async fn test_open_folder_on_in_progress_http_download_with_temp_dir_part_opens_dest_dir() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(15, Ordering::SeqCst);
+
+    let tmp_data = tempfile::tempdir().unwrap();
+    let tmp_temp = tempfile::tempdir().unwrap();
+    let tmp_target = tempfile::tempdir().unwrap();
+
+    let db = Arc::new(StorageDb::open_in_memory().expect("open test db"));
+    let mut settings = db.load_settings().expect("load default settings");
+    settings.proxy = ProxyConfig::none();
+    settings.temp_dir = tmp_temp.path().to_string_lossy().to_string();
+    settings.default_download_dir = tmp_target.path().to_string_lossy().to_string();
+    db.save_settings(&settings).expect("save settings");
+
+    let mgr = CoreManager::new(db, tmp_data.path().to_path_buf(), false);
+
+    let total_size = 512 * 1024u64;
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "in_progress_open.bin", &tmp_target);
+    req.speed_limit_bps = Some(100_000);
+
+    let item = mgr.add_download(req).await.expect("add download");
+    let expected_part = tmp_temp.path().join(format!("{}.fluxa.part", item.id));
+    let final_dest = tmp_target.path().join("in_progress_open.bin");
+
+    // Wait for partial progress in temp_dir while final file does not exist yet
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_progress = false;
+    while tokio::time::Instant::now() < deadline {
+        let segs = mgr.db.load_segments(&item.id).unwrap_or_default();
+        let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+        if downloaded >= 32 * 1024 && expected_part.exists() {
+            saw_progress = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(saw_progress, "must see partial progress in temp_dir");
+    assert!(expected_part.exists(), ".fluxa.part must exist in temp_dir");
+    assert!(!final_dest.exists(), "final file must NOT exist in item.dir yet");
+
+    crate::post_actions::enable_test_launcher_recording();
+
+    // 1. Call OpenFolder while actively Downloading
+    let open_downloading = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: final_dest.to_string_lossy().to_string(),
+            download_id: Some(item.id.clone()),
+        })
+        .await;
+    assert!(
+        open_downloading.is_ok(),
+        "OpenFolder on active HTTP download with .fluxa.part in temp_dir must succeed, got: {open_downloading:?}"
+    );
+
+    let launches = crate::post_actions::get_recorded_launches().expect("recorded launches");
+    assert_eq!(
+        launches,
+        vec![crate::post_actions::OsLaunchTarget::OpenFolder {
+            path: tmp_target.path().to_path_buf(),
+            select: false,
+        }],
+        "Must open destination directory directly without /select"
+    );
+
+    let db_item = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .unwrap();
+    assert_eq!(
+        db_item.error, None,
+        "In-progress download must NOT be marked file_missing"
+    );
+
+    // 2. Pause download and verify OpenFolder while Paused also opens item.dir cleanly
+    mgr.pause_download(&item.id).expect("pause download");
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while mgr.active_controls.lock().contains_key(&item.id) && tokio::time::Instant::now() < stop_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    crate::post_actions::enable_test_launcher_recording();
+    let open_paused = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: final_dest.to_string_lossy().to_string(),
+            download_id: Some(item.id.clone()),
+        })
+        .await;
+    assert!(
+        open_paused.is_ok(),
+        "OpenFolder on paused HTTP download with .fluxa.part in temp_dir must succeed, got: {open_paused:?}"
+    );
+    let paused_launches = crate::post_actions::get_recorded_launches().expect("recorded launches");
+    assert_eq!(
+        paused_launches,
+        vec![crate::post_actions::OsLaunchTarget::OpenFolder {
+            path: tmp_target.path().to_path_buf(),
+            select: false,
+        }]
+    );
+    let paused_db_item = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .unwrap();
+    assert_eq!(paused_db_item.error, None);
+
+    // 3. Queued item with downloaded == 0 (no .fluxa.part yet) opens item.dir if it exists,
+    //    and returns "Destination folder not found on disk" if item.dir does not exist.
+    let mut queued_item = paused_db_item.clone();
+    queued_item.id = "queued-zero-bytes".to_string();
+    queued_item.file_name = "not_started_yet.bin".to_string();
+    queued_item.downloaded = 0;
+    queued_item.status = DownloadStatus::Queued;
+    queued_item.segments.clear();
+    mgr.db.upsert_download(&queued_item, None).unwrap();
+
+    crate::post_actions::enable_test_launcher_recording();
+    let open_queued = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: tmp_target.path().join("not_started_yet.bin").to_string_lossy().to_string(),
+            download_id: Some(queued_item.id.clone()),
+        })
+        .await;
+    assert!(open_queued.is_ok(), "OpenFolder on Queued (downloaded=0) item must succeed");
+    assert_eq!(
+        crate::post_actions::get_recorded_launches().unwrap(),
+        vec![crate::post_actions::OsLaunchTarget::OpenFolder {
+            path: tmp_target.path().to_path_buf(),
+            select: false,
+        }]
+    );
+
+    let missing_dir = tmp_target.path().join("unplugged_drive_dir");
+    queued_item.dir = missing_dir.to_string_lossy().to_string();
+    mgr.db.upsert_download(&queued_item, None).unwrap();
+    let open_missing_dir = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: missing_dir.join("not_started_yet.bin").to_string_lossy().to_string(),
+            download_id: Some(queued_item.id.clone()),
+        })
+        .await;
+    assert!(open_missing_dir.is_err());
+    assert!(
+        open_missing_dir.unwrap_err().to_string().contains("Destination folder not found on disk"),
+        "Missing item.dir must return 'Destination folder not found on disk'"
+    );
+
+    crate::post_actions::disable_test_launcher_recording();
+}
+
+#[tokio::test]
+async fn test_open_folder_on_in_progress_http_download_after_part_deleted_returns_not_found() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(15, Ordering::SeqCst);
+
+    let tmp_data = tempfile::tempdir().unwrap();
+    let tmp_temp = tempfile::tempdir().unwrap();
+    let tmp_target = tempfile::tempdir().unwrap();
+
+    let db = Arc::new(StorageDb::open_in_memory().expect("open test db"));
+    let mut settings = db.load_settings().expect("load default settings");
+    settings.proxy = ProxyConfig::none();
+    settings.temp_dir = tmp_temp.path().to_string_lossy().to_string();
+    settings.default_download_dir = tmp_target.path().to_string_lossy().to_string();
+    db.save_settings(&settings).expect("save settings");
+
+    let mgr = CoreManager::new(db, tmp_data.path().to_path_buf(), false);
+
+    let total_size = 512 * 1024u64;
+    let url = server.url(&format!("/range/{total_size}"));
+    let mut req = sample_request(&url, "in_progress_deleted_part.bin", &tmp_target);
+    req.speed_limit_bps = Some(100_000);
+
+    let item = mgr.add_download(req).await.expect("add download");
+    let expected_part = tmp_temp.path().join(format!("{}.fluxa.part", item.id));
+    let final_dest = tmp_target.path().join("in_progress_deleted_part.bin");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_progress = false;
+    while tokio::time::Instant::now() < deadline {
+        let segs = mgr.db.load_segments(&item.id).unwrap_or_default();
+        let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+        if downloaded >= 32 * 1024 && expected_part.exists() {
+            saw_progress = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(saw_progress, "must see partial progress");
+
+    // Pause so file handle is released, then delete .fluxa.part from temp_dir
+    mgr.pause_download(&item.id).expect("pause download");
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while mgr.active_controls.lock().contains_key(&item.id) && tokio::time::Instant::now() < stop_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    std::fs::remove_file(&expected_part).expect("delete .fluxa.part from temp_dir");
+    assert!(!expected_part.exists());
+    assert!(!final_dest.exists());
+
+    crate::post_actions::enable_test_launcher_recording();
+
+    let open_res = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: final_dest.to_string_lossy().to_string(),
+            download_id: Some(item.id.clone()),
+        })
+        .await;
+    assert!(
+        open_res.is_err(),
+        "OpenFolder after partial file deletion must return an error"
+    );
+    let err_msg = open_res.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("Partial file not found on disk"),
+        "Error must report partial file not found on disk, got: {err_msg}"
+    );
+
+    let launches = crate::post_actions::get_recorded_launches().expect("recorded launches");
+    assert!(
+        launches.is_empty(),
+        "Must NOT open Explorer when partial file was deleted"
+    );
+
+    let db_item = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .unwrap();
+    assert_eq!(
+        db_item.error, None,
+        "In-progress download must not be marked with Completed file_missing state"
+    );
+
+    crate::post_actions::disable_test_launcher_recording();
+}
+
+#[tokio::test]
+async fn test_open_folder_on_completed_http_download_after_final_deleted_marks_file_missing() {
+    let server = TestServerHandle::start().await;
+
+    let tmp_data = tempfile::tempdir().unwrap();
+    let tmp_temp = tempfile::tempdir().unwrap();
+    let tmp_target = tempfile::tempdir().unwrap();
+
+    let db = Arc::new(StorageDb::open_in_memory().expect("open test db"));
+    let mut settings = db.load_settings().expect("load default settings");
+    settings.proxy = ProxyConfig::none();
+    settings.temp_dir = tmp_temp.path().to_string_lossy().to_string();
+    settings.default_download_dir = tmp_target.path().to_string_lossy().to_string();
+    db.save_settings(&settings).expect("save settings");
+
+    let mgr = CoreManager::new(db, tmp_data.path().to_path_buf(), false);
+
+    let total_size = 64 * 1024u64;
+    let url = server.url(&format!("/range/{total_size}"));
+    let req = sample_request(&url, "completed_then_deleted.bin", &tmp_target);
+
+    let item = mgr.add_download(req).await.expect("add download");
+    let final_dest = tmp_target.path().join("completed_then_deleted.bin");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut finished = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = mgr.db.list_downloads().unwrap().into_iter().find(|d| d.id == item.id) {
+            if d.status == DownloadStatus::Completed {
+                finished = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(finished, "download must complete");
+    assert!(final_dest.exists());
+
+    // Delete completed final file from item.dir
+    std::fs::remove_file(&final_dest).expect("delete final completed file");
+    assert!(!final_dest.exists());
+
+    crate::post_actions::enable_test_launcher_recording();
+
+    let res = mgr
+        .handle_command(CoreCommand::OpenFolder {
+            path: final_dest.to_string_lossy().to_string(),
+            download_id: Some(item.id.clone()),
+        })
+        .await;
+    assert!(res.is_err(), "OpenFolder on deleted completed file must error");
+    let err_msg = res.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("File not found on disk — it may have been moved or deleted"),
+        "Must return file missing message, got: {err_msg}"
+    );
+
+    let launches = crate::post_actions::get_recorded_launches().expect("recorded launches");
+    assert!(launches.is_empty(), "Must NOT open Explorer on deleted completed file");
+
+    let updated = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .unwrap();
+    assert_eq!(
+        updated.error.as_deref(),
+        Some("File not found on disk — it may have been moved or deleted"),
+        "Completed download must be marked file_missing"
+    );
+
+    crate::post_actions::disable_test_launcher_recording();
+}
