@@ -4978,3 +4978,287 @@ async fn test_active_throttled_delete_download_cleans_up_temp_part_file() {
         "delete_download on active download must clean up <temp_dir>/<id>.fluxa.part with no handle leak"
     );
 }
+
+#[tokio::test]
+async fn test_d3_preview_site_grabber_respects_robots_and_extensions() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = match path {
+                    "/robots.txt" => (
+                        "200 OK",
+                        "text/plain",
+                        "User-agent: *\nDisallow: /private/\n",
+                    ),
+                    "/" | "/index.html" => (
+                        "200 OK",
+                        "text/html",
+                        "<html><body>\
+                         <a href=\"/files/release.zip\">Release</a>\
+                         <a href=\"/files/manual.pdf\">Manual</a>\
+                         <a href=\"/private/secret.zip\">Secret</a>\
+                         </body></html>",
+                    ),
+                    _ => ("404 Not Found", "text/plain", "not found"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let req = fluxa_common::SiteGrabberRequest {
+        start_url: format!("http://{addr}/index.html"),
+        max_depth: 2,
+        same_domain_only: true,
+        respect_robots_txt: true,
+        include_patterns: vec![],
+        exclude_patterns: vec![],
+        allowed_extensions: vec!["zip".into()],
+        min_size_bytes: None,
+        max_size_bytes: None,
+        max_files: 50,
+        concurrency: 2,
+        politeness_delay_ms: 0,
+    };
+
+    let val = mgr
+        .handle_command(CoreCommand::PreviewSiteGrabber(req))
+        .await
+        .unwrap();
+    let candidates: Vec<fluxa_common::GrabbedFileCandidate> = serde_json::from_value(val).unwrap();
+    server_task.abort();
+
+    assert_eq!(
+        candidates.len(),
+        1,
+        "should return only release.zip (respecting robots.txt & .zip filter), got: {candidates:?}"
+    );
+    assert_eq!(candidates[0].file_name, "release.zip");
+    assert!(candidates[0].url.ends_with("/files/release.zip"));
+}
+
+#[tokio::test]
+async fn test_d3_verify_checksum_sha256_and_md5_match_and_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let file_path = tmp.path().join("payload.bin");
+    let content = b"fluxa-checksum-verification-payload";
+    std::fs::write(&file_path, content).unwrap();
+
+    // Known digests for "fluxa-checksum-verification-payload"
+    let expected_sha256 = fluxa_engine::compute_file_checksum(&file_path, ChecksumAlgo::Sha256).unwrap();
+    let expected_md5 = fluxa_engine::compute_file_checksum(&file_path, ChecksumAlgo::Md5).unwrap();
+
+    let id = "dl-checksum-test".to_string();
+    let item = DownloadItem {
+        id: id.clone(),
+        url: "http://127.0.0.1/payload.bin".into(),
+        final_url: None,
+        mirrors: vec![],
+        file_name: "payload.bin".into(),
+        dir: tmp.path().to_string_lossy().to_string(),
+        size: Some(content.len() as u64),
+        downloaded: content.len() as u64,
+        status: DownloadStatus::Completed,
+        kind: DownloadKind::Http,
+        mode: StreamMode::Single,
+        category_id: "other".into(),
+        queue_id: None,
+        max_connections: 1,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: Some(0),
+        created_at: 1000,
+        completed_at: Some(1001),
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: vec![],
+        post_action: Default::default(),
+        tags: vec![],
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: None,
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+
+    // 1. SHA-256 exact match
+    let res_ok: fluxa_common::ChecksumVerifyResult = serde_json::from_value(
+        mgr.handle_command(CoreCommand::VerifyChecksum {
+            id: id.clone(),
+            algo: ChecksumAlgo::Sha256,
+            expected: Some(expected_sha256.to_uppercase()),
+        })
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res_ok.actual, expected_sha256);
+    assert_eq!(res_ok.matched, Some(true));
+
+    // 2. SHA-256 mismatch
+    let res_bad: fluxa_common::ChecksumVerifyResult = serde_json::from_value(
+        mgr.handle_command(CoreCommand::VerifyChecksum {
+            id: id.clone(),
+            algo: ChecksumAlgo::Sha256,
+            expected: Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
+        })
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res_bad.actual, expected_sha256);
+    assert_eq!(res_bad.matched, Some(false));
+
+    // 3. MD5 exact match + DB persistence
+    let res_md5: fluxa_common::ChecksumVerifyResult = serde_json::from_value(
+        mgr.handle_command(CoreCommand::VerifyChecksum {
+            id: id.clone(),
+            algo: ChecksumAlgo::Md5,
+            expected: Some(expected_md5.clone()),
+        })
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res_md5.actual, expected_md5);
+    assert_eq!(res_md5.matched, Some(true));
+
+    let persisted = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == id)
+        .unwrap();
+    assert_eq!(persisted.checksum_algo, Some(ChecksumAlgo::Md5));
+    assert_eq!(persisted.computed_checksum.as_deref(), Some(expected_md5.as_str()));
+}
+
+#[tokio::test]
+async fn test_d3_get_stats_returns_accurate_totals_and_daily_history() {
+    let server = TestServerHandle::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let url1 = server.url("/range/4096");
+    let url2 = server.url("/range/8192");
+
+    let item1 = mgr
+        .add_download(sample_request(&url1, "stats_a.zip", &tmp))
+        .await
+        .unwrap();
+    let item2 = mgr
+        .add_download(sample_request(&url2, "stats_b.pdf", &tmp))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = mgr.db.list_downloads().unwrap();
+        let done = all
+            .iter()
+            .filter(|d| (d.id == item1.id || d.id == item2.id) && d.status == DownloadStatus::Completed)
+            .count();
+        if done == 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "downloads timed out");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let summary: fluxa_common::DownloadStatsSummary =
+        serde_json::from_value(mgr.handle_command(CoreCommand::GetStats).await.unwrap()).unwrap();
+
+    assert_eq!(summary.total_completed_count, 2);
+    assert_eq!(summary.total_downloaded_bytes, 4096 + 8192);
+    assert_eq!(summary.today_count, 2);
+    assert_eq!(summary.today_bytes, 4096 + 8192);
+    assert_eq!(summary.daily_history.len(), 7);
+    assert_eq!(summary.daily_history.last().unwrap().bytes_down, 4096 + 8192);
+    assert!(!summary.category_breakdown.is_empty());
+}
+
+#[tokio::test]
+async fn test_d3_throttled_hls_emits_nonzero_speed_bps() {
+    let server = TestServerHandle::start().await;
+    server.control.throttle_chunk_delay_ms.store(30, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+    let mut rx = mgr.event_tx.subscribe();
+
+    let mut req = sample_request(&server.url("/hls/master.m3u8"), "live_speed.ts", &tmp);
+    req.media_type = Some("hls".into());
+    req.media_format_id = Some("1080p".into());
+    req.speed_limit_bps = Some(4_096);
+    let item = mgr.add_download(req).await.unwrap();
+
+    let mut saw_nonzero_speed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(120), rx.recv()).await {
+            if let CoreEvent::ProgressBatch(batch) = ev {
+                for diff in batch.diffs {
+                    if diff.id == item.id && diff.speed_bps > 0 {
+                        saw_nonzero_speed = true;
+                    }
+                }
+            }
+        }
+        if let Some(d) = mgr
+            .db
+            .list_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == item.id)
+        {
+            if d.status == DownloadStatus::Completed {
+                break;
+            }
+            if d.status == DownloadStatus::Failed {
+                panic!("HLS download failed: {:?}", d.error);
+            }
+        }
+    }
+
+    assert!(
+        saw_nonzero_speed,
+        "throttled HLS download must emit non-zero live speed_bps during transfer"
+    );
+}

@@ -695,7 +695,7 @@ export const SettingsModal: React.FC = () => {
                 <div className="glass-card p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-content-primary">yt-dlp</span>
-                    {sidecarStatus?.yt_dlp.available ? (
+                    {sidecarStatus?.yt_dlp?.available ? (
                       <span className="text-[11px] font-medium px-2 py-0.5 rounded-control bg-status-success/15 text-status-success border border-status-success/30 flex items-center gap-1">
                         <Check className="w-3 h-3" /> Found
                       </span>
@@ -737,7 +737,7 @@ export const SettingsModal: React.FC = () => {
                 <div className="glass-card p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-content-primary">ffmpeg</span>
-                    {sidecarStatus?.ffmpeg.available ? (
+                    {sidecarStatus?.ffmpeg?.available ? (
                       <span className="text-[11px] font-medium px-2 py-0.5 rounded-control bg-status-success/15 text-status-success border border-status-success/30 flex items-center gap-1">
                         <Check className="w-3 h-3" /> Found
                       </span>

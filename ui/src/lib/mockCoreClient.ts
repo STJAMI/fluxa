@@ -1020,6 +1020,23 @@ export class MockCoreClient implements CoreClient {
         } as CoreCommandMap[K]['result'];
       }
 
+      case 'get_sidecar_status': {
+        return {
+          yt_dlp: {
+            available: false,
+            path: null,
+            version: null,
+            source: 'missing',
+          },
+          ffmpeg: {
+            available: false,
+            path: null,
+            version: null,
+            source: 'missing',
+          },
+        } as CoreCommandMap[K]['result'];
+      }
+
       case 'get_stats': {
         const now = new Date();
         const dailyMap = new Map(this.snapshot.stats_daily.map((d) => [d.date, d]));
