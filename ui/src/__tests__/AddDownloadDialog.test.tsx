@@ -294,4 +294,47 @@ describe('AddDownloadDialog', () => {
 
     dispatchSpy.mockRestore();
   });
+
+  it('pre-fills clipboard URL without firing an unsolicited probe_url and displays inline error on add_download failure', async () => {
+    const readTextMock = vi.fn().mockResolvedValue('https://private.example.com/one-time-token-link.zip');
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { readText: readTextMock },
+      configurable: true,
+    });
+
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockImplementation(async (cmd) => {
+      if (cmd === 'add_download') {
+        throw new Error('Disk is full or URL rejected');
+      }
+      return undefined as any;
+    });
+
+    useFluxaStore.setState((s) => ({
+      addDialogOpen: false,
+      pendingCaptureRequest: null,
+      settings: { ...s.settings, clipboard_monitor: true },
+    }));
+    useFluxaStore.getState().setAddDialogOpen(true);
+
+    render(<AddDownloadDialog />);
+
+    await waitFor(() => {
+      const urlInput = screen.getByPlaceholderText(/https:\/\/example\.com\/file\.iso/i) as HTMLInputElement;
+      expect(urlInput.value).toBe('https://private.example.com/one-time-token-link.zip');
+    });
+
+    // Must NOT have automatically probed the clipboard URL
+    expect(dispatchSpy).not.toHaveBeenCalledWith('probe_url', expect.anything());
+    expect(dispatchSpy).not.toHaveBeenCalledWith('probe_media_url', expect.anything());
+
+    // Submitting when add_download rejects must surface the error inline
+    const submitBtn = screen.getByRole('button', { name: /Download Now/i });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText('Disk is full or URL rejected')).toBeInTheDocument();
+    });
+
+    dispatchSpy.mockRestore();
+  });
 });

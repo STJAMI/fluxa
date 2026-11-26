@@ -327,4 +327,85 @@ mod tests {
             trailing
         );
     }
+
+    #[test]
+    fn global_speed_bps_does_not_sawtooth_on_staggered_active_downloads() {
+        let batcher = EventBatcher::new();
+
+        // Batch 1: both HTTP (5 MB/s) and Torrent (3 MB/s) report progress
+        batcher.record_diff(ProgressDiff {
+            id: "dl-http".into(),
+            revision: 1,
+            downloaded: 500_000,
+            size: Some(10_000_000),
+            speed_bps: 5_000_000,
+            eta_secs: Some(2),
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
+        });
+        batcher.record_diff(ProgressDiff {
+            id: "dl-torrent".into(),
+            revision: 1,
+            downloaded: 300_000,
+            size: Some(10_000_000),
+            speed_bps: 3_000_000,
+            eta_secs: Some(3),
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: Vec::new(),
+            upload_speed_bps: Some(120_000),
+            peers: Some(14),
+        });
+        let Some(CoreEvent::ProgressBatch(b1)) = batcher.flush_batch() else {
+            panic!("expected ProgressBatch");
+        };
+        assert_eq!(b1.active_count, 2);
+        assert_eq!(b1.global_speed_bps, 8_000_000);
+
+        // Batch 2 (150ms later): only HTTP ticks while Torrent is between 500ms polls
+        batcher.record_diff(ProgressDiff {
+            id: "dl-http".into(),
+            revision: 2,
+            downloaded: 1_250_000,
+            size: Some(10_000_000),
+            speed_bps: 5_000_000,
+            eta_secs: Some(2),
+            status: DownloadStatus::Downloading,
+            error: None,
+            segments: Vec::new(),
+            upload_speed_bps: None,
+            peers: None,
+        });
+        let Some(CoreEvent::ProgressBatch(b2)) = batcher.flush_batch() else {
+            panic!("expected ProgressBatch");
+        };
+        assert_eq!(b2.active_count, 2);
+        assert_eq!(
+            b2.global_speed_bps, 8_000_000,
+            "global_speed_bps must sum all active downloads without sawtoothing"
+        );
+
+        // Batch 3: Torrent pauses -> global_speed_bps drops to HTTP's 5 MB/s
+        batcher.record_diff(ProgressDiff {
+            id: "dl-torrent".into(),
+            revision: 2,
+            downloaded: 300_000,
+            size: Some(10_000_000),
+            speed_bps: 0,
+            eta_secs: None,
+            status: DownloadStatus::Paused,
+            error: None,
+            segments: Vec::new(),
+            upload_speed_bps: Some(0),
+            peers: Some(0),
+        });
+        let Some(CoreEvent::ProgressBatch(b3)) = batcher.flush_batch() else {
+            panic!("expected ProgressBatch");
+        };
+        assert_eq!(b3.active_count, 1);
+        assert_eq!(b3.global_speed_bps, 5_000_000);
+    }
 }

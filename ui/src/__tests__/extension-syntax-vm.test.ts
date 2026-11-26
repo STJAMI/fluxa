@@ -64,5 +64,17 @@ describe('Firefox Extension Classic Script (Non-Module) VM Syntax Validation', (
     expect(typeof context.FluxaMediaSniffer.resolveMediaTargetForVideo).toBe('function');
     expect(typeof context.FluxaMediaSniffer.isYtdlpSupportedPage).toBe('function');
     expect(typeof context.FluxaMediaSniffer.TabMediaRegistry).toBe('function');
+
+    // Verify TabMediaRegistry caps per-tab media entries at 50
+    const registry = new context.FluxaMediaSniffer.TabMediaRegistry();
+    for (let i = 0; i < 75; i++) {
+      registry.addMedia(42, { url: `https://cdn.example.com/video_${i}.mp4`, mediaType: 'direct' });
+    }
+    expect(registry.getTabMedia(42).length).toBe(50);
+  });
+
+  it('ensures video-button.js contains zero .innerHTML assignments', () => {
+    const code = fs.readFileSync(path.join(extensionDir, 'content/video-button.js'), 'utf8');
+    expect(code).not.toMatch(/\.innerHTML\b/);
   });
 });

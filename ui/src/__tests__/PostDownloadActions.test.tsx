@@ -494,4 +494,23 @@ describe('Partial Missing Dialog and restart_download', () => {
 
     dispatchSpy.mockRestore();
   });
+
+  it('PartialMissingDialog closes immediately when pressing Escape on window', () => {
+    useFluxaStore.setState({
+      partialMissingDialog: {
+        isOpen: true,
+        downloadId: 'test-esc-partial',
+        fileName: 'archive.zip',
+      },
+    });
+
+    render(<PartialMissingDialog />);
+    expect(screen.getByText(/Partial File Missing/i)).toBeInTheDocument();
+
+    act(() => {
+      fireEvent.keyDown(window, { key: 'Escape' });
+    });
+
+    expect(useFluxaStore.getState().partialMissingDialog.isOpen).toBe(false);
+  });
 });
