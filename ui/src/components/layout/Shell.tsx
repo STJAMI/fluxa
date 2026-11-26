@@ -50,7 +50,7 @@ export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
       // Escape -> Close drawer or clear selection (priority order: modal dialogs handle themselves, then drawer, then selection)
       if (e.key === 'Escape') {
         const state = useFluxaStore.getState();
-        if (state.addDialogOpen || state.settingsOpen) {
+        if (state.addDialogOpen || state.settingsOpen || state.schedulerOpen || state.siteGrabberOpen) {
           return;
         }
         if (state.activeDrawerId) {

@@ -3654,7 +3654,9 @@ impl CoreManager {
                 let checked = check_links_batch(&urls, Some(&settings.proxy)).await;
                 Ok(serde_json::to_value(checked).unwrap())
             }
-            CoreCommand::PreviewSiteGrabber(req) => {
+            CoreCommand::PreviewSiteGrabber(mut req) => {
+                req.max_depth = req.max_depth.clamp(1, 3);
+                req.max_files = req.max_files.clamp(1, 500);
                 let settings = self.db.load_settings()?;
                 let cats = self.db.list_categories()?;
                 let preview = crawl_site_grabber(&req, &cats, Some(&settings.proxy)).await?;

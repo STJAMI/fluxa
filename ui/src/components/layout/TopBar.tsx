@@ -11,6 +11,7 @@ import {
   Rows,
   Settings as SettingsIcon,
   ArrowDown,
+  Globe,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { formatSpeed } from '../../lib/formatters';
@@ -44,6 +45,7 @@ export const TopBar: React.FC = React.memo(() => {
   const setSearchQuery = useFluxaStore((s) => s.setSearchQuery);
   const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
   const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
+  const setSiteGrabberOpen = useFluxaStore((s) => s.setSiteGrabberOpen);
   const pauseAll = useFluxaStore((s) => s.pauseAll);
   const resumeAll = useFluxaStore((s) => s.resumeAll);
   const toggleSpeedLimiter = useFluxaStore((s) => s.toggleSpeedLimiter);
@@ -87,6 +89,16 @@ export const TopBar: React.FC = React.memo(() => {
           title="Pause all downloads"
         >
           <Pause className="w-4 h-4 fill-current opacity-80" />
+        </button>
+
+        <button
+          data-testid="site-grabber-button"
+          onClick={() => setSiteGrabberOpen(true)}
+          className="glass-btn h-9 w-9 p-0 rounded-control text-content-secondary hover:text-content-primary hover:bg-surface-hover"
+          title="Site Grabber"
+          aria-label="Site Grabber"
+        >
+          <Globe className="w-4 h-4" />
         </button>
       </div>
 

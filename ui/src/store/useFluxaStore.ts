@@ -133,6 +133,7 @@ interface FluxaState {
   addDialogOpen: boolean;
   settingsOpen: boolean;
   schedulerOpen: boolean;
+  siteGrabberOpen: boolean;
   activeSchedulerQueueId: string | null;
   countdownActive: boolean;
   countdownAction: FinishScheduleAction | null;
@@ -158,6 +159,7 @@ interface FluxaState {
   setAddDialogOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setSchedulerOpen: (open: boolean, queueId?: string | null) => void;
+  setSiteGrabberOpen: (open: boolean) => void;
   partialMissingDialog: {
     isOpen: boolean;
     downloadId: string | null;
@@ -263,6 +265,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
   settingsOpen: false,
   schedulerOpen: false,
+  siteGrabberOpen: false,
   activeSchedulerQueueId: null,
   countdownActive: false,
   countdownAction: null,
@@ -679,6 +682,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   setSettingsOpen: (open: boolean) => set({ settingsOpen: open }),
   setSchedulerOpen: (open: boolean, queueId: string | null = null) =>
     set({ schedulerOpen: open, activeSchedulerQueueId: queueId }),
+  setSiteGrabberOpen: (open: boolean) => set({ siteGrabberOpen: open }),
 
   upsertSchedule: async (schedule: ScheduleConfig, queueId?: string) => {
     const updatedSchedules = await coreClient.dispatch('upsert_schedule', schedule);

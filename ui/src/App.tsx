@@ -5,6 +5,7 @@ import { DetailDrawer } from './components/drawer/DetailDrawer';
 import { AddDownloadDialog } from './components/dialogs/AddDownloadDialog';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { SchedulerModal } from './components/scheduler/SchedulerModal';
+import { SiteGrabberModal } from './components/dialogs/SiteGrabberModal';
 import { CountdownDialog } from './components/dialogs/CountdownDialog';
 import { PartialMissingDialog } from './components/dialogs/PartialMissingDialog';
 import { ToastContainer } from './components/toast/ToastContainer';
@@ -22,6 +23,7 @@ export default function App() {
       <AddDownloadDialog />
       <SettingsModal />
       <SchedulerModal />
+      <SiteGrabberModal />
       <CountdownDialog />
       <PartialMissingDialog />
       <ToastContainer />

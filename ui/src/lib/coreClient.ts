@@ -979,6 +979,75 @@ export class MockCoreClient implements CoreClient {
         return results as CoreCommandMap[K]['result'];
       }
 
+      case 'preview_site_grabber': {
+        const req = payload as import('./types.gen').SiteGrabberRequest;
+        let origin = 'https://example.com';
+        try {
+          origin = new URL(req.start_url).origin;
+        } catch {
+          throw new Error('Invalid start URL');
+        }
+        const candidates: import('./types.gen').GrabbedFileCandidate[] = [
+          {
+            url: `${origin}/releases/fluxa-setup-v2.0.zip`,
+            file_name: 'fluxa-setup-v2.0.zip',
+            depth: 1,
+            content_type: 'application/zip',
+            size: 48_500_000,
+            category_id: 'cat-compressed',
+            selected: true,
+          },
+          {
+            url: `${origin}/media/demo-walkthrough.mp4`,
+            file_name: 'demo-walkthrough.mp4',
+            depth: 1,
+            content_type: 'video/mp4',
+            size: 124_000_000,
+            category_id: 'cat-video',
+            selected: true,
+          },
+          {
+            url: `${origin}/docs/manual-2026.pdf`,
+            file_name: 'manual-2026.pdf',
+            depth: 1,
+            content_type: 'application/pdf',
+            size: 3_200_000,
+            category_id: 'cat-documents',
+            selected: true,
+          },
+          {
+            url: `${origin}/audio/soundtrack.mp3`,
+            file_name: 'soundtrack.mp3',
+            depth: 2,
+            content_type: 'audio/mpeg',
+            size: 8_400_000,
+            category_id: 'cat-music',
+            selected: true,
+          },
+          {
+            url: `${origin}/images/architecture.png`,
+            file_name: 'architecture.png',
+            depth: 2,
+            content_type: 'image/png',
+            size: 1_900_000,
+            category_id: 'cat-other',
+            selected: true,
+          },
+        ];
+        const allowed = (req.allowed_extensions || []).map((e) => e.replace(/^\./, '').toLowerCase()).filter(Boolean);
+        const maxDepth = Math.max(1, Math.min(3, req.max_depth || 1));
+        const maxFiles = Math.max(1, Math.min(500, req.max_files || 500));
+        const filtered = candidates
+          .filter((c) => c.depth <= maxDepth)
+          .filter((c) => {
+            if (allowed.length === 0) return true;
+            const ext = c.file_name.split('.').pop()?.toLowerCase() || '';
+            return allowed.includes(ext);
+          })
+          .slice(0, maxFiles);
+        return filtered as CoreCommandMap[K]['result'];
+      }
+
       case 'search_downloads': {
         const { query } = payload as { query: string };
         const q = query.toLowerCase();
