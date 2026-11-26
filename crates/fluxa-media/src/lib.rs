@@ -1200,6 +1200,45 @@ pub fn parse_ytdlp_probe_json(json_str: &str, webpage_url: &str) -> FluxaResult<
     })
 }
 
+/// Validates that a media URL is a well-formed `http://` or `https://` URL and never starts with `-`
+/// (preventing CLI option injection when passed to `yt-dlp`).
+pub fn validate_http_media_url(url: &str) -> FluxaResult<Url> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(FluxaError::InvalidUrl(
+            "Media URL must be a valid http:// or https:// URL".into(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| FluxaError::InvalidUrl(format!("Invalid media URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(FluxaError::InvalidUrl(format!(
+            "Unsupported media URL scheme '{}'; only http and https are allowed",
+            parsed.scheme()
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Validates a `yt-dlp` format selector (`^[A-Za-z0-9.+_/-]{1,64}$`, must not start with `-`).
+pub fn validate_ytdlp_format_id(fmt: &str) -> FluxaResult<&str> {
+    let trimmed = fmt.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.starts_with('-') {
+        return Err(FluxaError::SecurityViolation(format!(
+            "Invalid yt-dlp format selector: '{trimmed}'"
+        )));
+    }
+    let valid = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'/' | b'-')
+    });
+    if !valid {
+        return Err(FluxaError::SecurityViolation(format!(
+            "Invalid characters in yt-dlp format selector: '{trimmed}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
 /// Probes a media URL with `yt-dlp` using smart cookie strategy and returns the structured `MediaProbeResult`.
 pub async fn probe_media_url(
     url: &str,
@@ -1209,6 +1248,7 @@ pub async fn probe_media_url(
     settings: &AppSettings,
     data_dir: &Path,
 ) -> FluxaResult<MediaProbeResult> {
+    validate_http_media_url(url)?;
     let bin = resolve_sidecar("yt-dlp", settings.yt_dlp_path.as_deref(), data_dir)
         .ok_or_else(|| FluxaError::NotFound("yt-dlp not found — install yt-dlp or set its path in Settings -> Media Tools".into()))?;
 
@@ -1251,7 +1291,7 @@ pub async fn probe_media_url(
                 cmd.arg("--user-agent").arg(ua);
             }
 
-            cmd.arg(&url);
+            cmd.arg("--").arg(&url);
             configure_no_window(&mut cmd);
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1292,12 +1332,14 @@ pub async fn probe_media_url(
 
 /// Queries `yt-dlp -J --no-playlist` to list available video/audio formats for a page URL.
 pub async fn probe_ytdlp_formats(page_url: &str) -> FluxaResult<(Option<String>, Vec<MediaFormatOption>)> {
+    validate_http_media_url(page_url)?;
     let bin = resolve_sidecar_binary("yt-dlp");
     let mut cmd = Command::new(bin);
     cmd.args([
         "--dump-single-json",
         "--no-warnings",
         "--no-playlist",
+        "--",
         page_url,
     ]);
     configure_no_window(&mut cmd);
@@ -1566,7 +1608,8 @@ pub fn build_ytdlp_download_args(
     referrer: Option<&str>,
     user_agent: Option<&str>,
     ffmpeg_location: Option<&Path>,
-) -> Vec<String> {
+) -> FluxaResult<Vec<String>> {
+    validate_http_media_url(url)?;
     let mut args = vec![
         "--no-playlist".to_string(),
         "--no-quiet".to_string(),
@@ -1587,7 +1630,8 @@ pub fn build_ytdlp_download_args(
         args.push("mp4".to_string());
     }
 
-    if let Some(fmt) = format_id.filter(|s| !s.trim().is_empty()) {
+    if let Some(raw_fmt) = format_id.filter(|s| !s.trim().is_empty()) {
+        let fmt = validate_ytdlp_format_id(raw_fmt)?;
         args.push("-f".to_string());
         if fmt.contains('+') || fmt.starts_with("best") || fmt.starts_with("ba") || fmt.starts_with("bv") {
             args.push(fmt.to_string());
@@ -1617,9 +1661,10 @@ pub fn build_ytdlp_download_args(
     args.push("-o".to_string());
     args.push(output_template.to_string());
 
+    args.push("--".to_string());
     args.push(url.to_string());
 
-    args
+    Ok(args)
 }
 
 fn sanitize_cmd_args_for_logging(args: &[String]) -> String {
@@ -1668,7 +1713,7 @@ where
         referrer,
         user_agent,
         ffmpeg_bin,
-    );
+    )?;
 
     let sanitized_args = sanitize_cmd_args_for_logging(&cmd_args);
     tracing::info!("[yt-dlp] Spawning: {} {}", ytdlp_bin.display(), sanitized_args);
@@ -1801,6 +1846,11 @@ where
     F2: Fn() -> bool + Send + 'static,
     F3: FnMut(YtDlpProgress) + Send,
 {
+    validate_http_media_url(url)?;
+    if let Some(raw_fmt) = format_id.filter(|s| !s.trim().is_empty()) {
+        validate_ytdlp_format_id(raw_fmt)?;
+    }
+
     let out_template = if file_name.is_empty()
         || file_name.eq_ignore_ascii_case("watch")
         || file_name.eq_ignore_ascii_case("download")
@@ -1902,6 +1952,7 @@ pub async fn run_ytdlp_download<F>(
 where
     F: FnMut(u64, Option<u64>, u64) + Send,
 {
+    validate_http_media_url(page_url)?;
     let bin = resolve_sidecar_binary("yt-dlp");
     let mut cmd = Command::new(bin);
     cmd.args([
@@ -1914,12 +1965,14 @@ where
     ]);
 
     if let Some(audio_fmt) = audio_only_format {
-        cmd.args(["-x", "--audio-format", audio_fmt]);
+        let safe_audio = validate_ytdlp_format_id(audio_fmt)?;
+        cmd.args(["-x", "--audio-format", safe_audio]);
     } else if let Some(fmt) = format_id {
-        cmd.args(["-f", fmt]);
+        let safe_fmt = validate_ytdlp_format_id(fmt)?;
+        cmd.args(["-f", safe_fmt]);
     }
 
-    cmd.arg(page_url);
+    cmd.arg("--").arg(page_url);
     configure_no_window(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -2390,7 +2443,8 @@ mod tests {
             None,
             None,
             Some(Path::new("C:\\bin\\ffmpeg.exe")),
-        );
+        )
+        .unwrap();
 
         assert!(args.contains(&"--no-playlist".to_string()));
         assert!(args.contains(&"--no-quiet".to_string()));

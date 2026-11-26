@@ -3861,6 +3861,7 @@ impl CoreManager {
                 referrer,
                 user_agent,
             } => {
+                fluxa_media::validate_http_media_url(&url)?;
                 let settings = self.db.load_settings().unwrap_or_default();
                 let result = fluxa_media::probe_media_url(
                     &url,
