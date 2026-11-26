@@ -19,11 +19,14 @@ $ErrorActionPreference = "Stop"
 
 if (-not $HostExePath) {
     $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $localExe = Join-Path $scriptDir "fluxa-host.exe"
     $repoRoot = Split-Path -Parent $scriptDir
     $releaseExe = Join-Path $repoRoot "target\release\fluxa-host.exe"
     $debugExe = Join-Path $repoRoot "target\debug\fluxa-host.exe"
 
-    if (Test-Path $releaseExe) {
+    if (Test-Path $localExe) {
+        $HostExePath = (Resolve-Path $localExe).Path
+    } elseif (Test-Path $releaseExe) {
         $HostExePath = (Resolve-Path $releaseExe).Path
     } elseif (Test-Path $debugExe) {
         $HostExePath = (Resolve-Path $debugExe).Path
