@@ -3,10 +3,11 @@ import { coreClient } from '../lib/coreClient';
 import { DownloadItem, SegmentView } from '../lib/types.gen';
 
 describe('SegmentsConsistency', () => {
-  it('maintains exact segment byte and speed sums across 10 simulation ticks without premature 100%', () => {
+  it('maintains exact segment byte and speed sums across 10 simulation ticks without premature 100%', async () => {
     expect(coreClient.getSnapshot).toBeDefined();
     expect(coreClient.simulateTick).toBeDefined();
 
+    await coreClient.dispatch('get_initial_state');
     const snapshot = coreClient.getSnapshot!()!;
     const item = snapshot.downloads.find(
       (d: DownloadItem) => d.status === 'downloading' && d.segments && d.segments.length > 0

@@ -123,6 +123,58 @@ impl ProgressLogRateLimiter {
     }
 }
 
+struct RollingSpeedTracker {
+    started_at: std::time::Instant,
+    last_sample_at: std::time::Instant,
+    last_bytes: u64,
+    smoothed_bps: f64,
+}
+
+impl RollingSpeedTracker {
+    fn new(initial_bytes: u64) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started_at: now,
+            last_sample_at: now,
+            last_bytes: initial_bytes,
+            smoothed_bps: 0.0,
+        }
+    }
+
+    fn update(&mut self, bytes: u64, total_bytes: Option<u64>) -> (u64, Option<u64>) {
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last_sample_at).as_secs_f64();
+        if dt >= 0.05 && bytes >= self.last_bytes {
+            let delta = bytes.saturating_sub(self.last_bytes);
+            if delta > 0 {
+                let inst_bps = delta as f64 / dt;
+                self.smoothed_bps = if self.smoothed_bps <= 0.0 {
+                    inst_bps
+                } else {
+                    self.smoothed_bps * 0.65 + inst_bps * 0.35
+                };
+            }
+            self.last_sample_at = now;
+            self.last_bytes = bytes;
+        } else if self.smoothed_bps <= 0.0 && bytes > self.last_bytes {
+            let total_dt = now.duration_since(self.started_at).as_secs_f64().max(0.001);
+            self.smoothed_bps = bytes.saturating_sub(self.last_bytes) as f64 / total_dt;
+        }
+
+        let speed_bps = self.smoothed_bps.round() as u64;
+        let eta_secs = total_bytes.and_then(|tot| {
+            if tot <= bytes {
+                Some(0)
+            } else if speed_bps > 0 {
+                Some((tot - bytes) / speed_bps)
+            } else {
+                None
+            }
+        });
+        (speed_bps, eta_secs)
+    }
+}
+
 struct InFlightGuard {
     set: Arc<Mutex<HashSet<DownloadId>>>,
     id: DownloadId,
@@ -1414,6 +1466,9 @@ impl CoreManager {
                 let cookies = self.db.load_decrypted_cookies(&id);
                 let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
                 let item_upsert_cb = Arc::clone(&item_for_upsert);
+                let speed_tracker = Arc::new(parking_lot::Mutex::new(RollingSpeedTracker::new(
+                    item.downloaded,
+                )));
 
                 let res = download_hls_stream(
                     &item.url,
@@ -1439,17 +1494,26 @@ impl CoreManager {
                         if ctrl_hls.is_paused() || ctrl_hls.is_cancelled() {
                             return;
                         }
+                        let est_total = if done_segs > 0 && total_segs > 0 {
+                            Some(((bytes as u128 * total_segs as u128) / done_segs as u128) as u64)
+                        } else {
+                            None
+                        };
+                        let (speed_bps, eta_secs) =
+                            speed_tracker.lock().update(bytes, est_total);
                         {
                             let mut u = item_upsert_cb.lock();
                             u.downloaded = bytes;
+                            u.speed_bps = speed_bps;
+                            u.eta_secs = eta_secs;
                         }
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
                             revision: mgr_hls.next_revision(&id_for_prog),
                             downloaded: bytes,
-                            size: None,
-                            speed_bps: 0,
-                            eta_secs: None,
+                            size: est_total,
+                            speed_bps,
+                            eta_secs,
                             status: DownloadStatus::Downloading,
                             error: None,
                             segments: vec![fluxa_common::SegmentView {
@@ -1458,7 +1522,7 @@ impl CoreManager {
                                 end: total_segs as u64,
                                 downloaded: done_segs as u64,
                                 active: true,
-                                speed_bps: 0,
+                                speed_bps,
                             }],
                             upload_speed_bps: None,
                             peers: None,
@@ -1489,6 +1553,9 @@ impl CoreManager {
                 let cookies = self.db.load_decrypted_cookies(&id);
                 let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
                 let item_upsert_cb = Arc::clone(&item_for_upsert);
+                let speed_tracker = Arc::new(parking_lot::Mutex::new(RollingSpeedTracker::new(
+                    item.downloaded,
+                )));
 
                 let res = fluxa_media::download_dash_stream(
                     &item.url,
@@ -1514,17 +1581,26 @@ impl CoreManager {
                         if ctrl_dash.is_paused() || ctrl_dash.is_cancelled() {
                             return;
                         }
+                        let est_total = if done_segs > 0 && total_segs > 0 {
+                            Some(((bytes as u128 * total_segs as u128) / done_segs as u128) as u64)
+                        } else {
+                            None
+                        };
+                        let (speed_bps, eta_secs) =
+                            speed_tracker.lock().update(bytes, est_total);
                         {
                             let mut u = item_upsert_cb.lock();
                             u.downloaded = bytes;
+                            u.speed_bps = speed_bps;
+                            u.eta_secs = eta_secs;
                         }
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
                             revision: mgr_dash.next_revision(&id_for_prog),
                             downloaded: bytes,
-                            size: None,
-                            speed_bps: 0,
-                            eta_secs: None,
+                            size: est_total,
+                            speed_bps,
+                            eta_secs,
                             status: DownloadStatus::Downloading,
                             error: None,
                             segments: vec![fluxa_common::SegmentView {
@@ -1533,7 +1609,7 @@ impl CoreManager {
                                 end: total_segs as u64,
                                 downloaded: done_segs as u64,
                                 active: true,
-                                speed_bps: 0,
+                                speed_bps,
                             }],
                             upload_speed_bps: None,
                             peers: None,
@@ -1773,6 +1849,9 @@ impl CoreManager {
                 let resume_offset = item.downloaded;
                 let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
                 let item_upsert_cb = Arc::clone(&item_for_upsert);
+                let speed_tracker = Arc::new(parking_lot::Mutex::new(RollingSpeedTracker::new(
+                    resume_offset,
+                )));
 
                 let temp_part = temp_dir.join(format!("{}.fluxa.part", id));
                 let res = fluxa_engine::download_ftp_with_resume(
@@ -1786,9 +1865,13 @@ impl CoreManager {
                         if ctrl_ftp_cb.is_paused() || ctrl_ftp_cb.is_cancelled() {
                             return;
                         }
+                        let (speed_bps, eta_secs) =
+                            speed_tracker.lock().update(bytes, total_size_opt);
                         {
                             let mut u = item_upsert_cb.lock();
                             u.downloaded = bytes;
+                            u.speed_bps = speed_bps;
+                            u.eta_secs = eta_secs;
                             if let Some(tot) = total_size_opt {
                                 if u.size.is_none() || u.size == Some(0) {
                                     u.size = Some(tot);
@@ -1800,8 +1883,8 @@ impl CoreManager {
                             revision: mgr_ftp.next_revision(&id_for_prog),
                             downloaded: bytes,
                             size: total_size_opt,
-                            speed_bps: 0,
-                            eta_secs: None,
+                            speed_bps,
+                            eta_secs,
                             status: DownloadStatus::Downloading,
                             error: None,
                             segments: vec![fluxa_common::SegmentView {
@@ -1810,7 +1893,7 @@ impl CoreManager {
                                 end: total_size_opt.unwrap_or(bytes),
                                 downloaded: bytes,
                                 active: true,
-                                speed_bps: 0,
+                                speed_bps,
                             }],
                             upload_speed_bps: None,
                             peers: None,

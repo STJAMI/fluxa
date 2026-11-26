@@ -129,15 +129,78 @@ export const SettingsModal: React.FC = () => {
   };
 
   const navItems = [
-    { id: 'general', label: 'General', icon: HardDrive },
-    { id: 'connection', label: 'Connection', icon: Network },
-    { id: 'appearance', label: 'Appearance', icon: Palette },
-    { id: 'browser', label: 'Browser Integration', icon: Globe },
-    { id: 'media', label: 'Media Tools', icon: Film },
-    { id: 'notifications', label: 'Notifications', icon: Bell },
-    { id: 'advanced', label: 'Advanced', icon: Shield },
-    { id: 'about', label: 'About', icon: Info },
+    {
+      id: 'general',
+      label: 'General',
+      icon: HardDrive,
+      keywords: ['folder', 'directory', 'temp', 'temporary', 'clipboard', 'tray', 'minimized', 'conflict', 'rename', 'overwrite', 'skip', 'startup'],
+    },
+    {
+      id: 'connection',
+      label: 'Connection',
+      icon: Network,
+      keywords: ['segments', 'connections', 'speed', 'limit', 'limiter', 'retries', 'network', 'proxy', 'socks', 'http', 'bandwidth'],
+    },
+    {
+      id: 'appearance',
+      label: 'Appearance',
+      icon: Palette,
+      keywords: ['theme', 'dark', 'light', 'system', 'density', 'compact', 'motion', 'reduce', 'animation', 'ui'],
+    },
+    {
+      id: 'browser',
+      label: 'Browser Integration',
+      icon: Globe,
+      keywords: ['firefox', 'extension', 'native', 'host', 'capture', 'auto'],
+    },
+    {
+      id: 'media',
+      label: 'Media Tools',
+      icon: Film,
+      keywords: ['yt-dlp', 'ytdlp', 'ffmpeg', 'video', 'audio', 'sidecar', 'youtube', 'binary'],
+    },
+    {
+      id: 'notifications',
+      label: 'Notifications',
+      icon: Bell,
+      keywords: ['sound', 'toast', 'complete', 'alert', 'audio'],
+    },
+    {
+      id: 'advanced',
+      label: 'Advanced',
+      icon: Shield,
+      keywords: ['sleep', 'motw', 'mark of the web', 'antivirus', 'defender', 'backup', 'export', 'import', 'queue', 'post'],
+    },
+    {
+      id: 'about',
+      label: 'About',
+      icon: Info,
+      keywords: ['version', 'update', 'release', 'license', 'fluxa'],
+    },
   ] as const;
+
+  const trimmedQuery = searchQuery.trim().toLowerCase();
+  const filteredNavItems = trimmedQuery
+    ? navItems.filter(
+        (item) =>
+          item.label.toLowerCase().includes(trimmedQuery) ||
+          item.keywords.some((kw) => kw.includes(trimmedQuery))
+      )
+    : navItems;
+
+  const handleSearchChange = (value: string) => {
+    setSearchQuery(value);
+    const q = value.trim().toLowerCase();
+    if (!q) return;
+    const matches = navItems.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.keywords.some((kw) => kw.includes(q))
+    );
+    if (matches.length > 0 && !matches.some((m) => m.id === activeSection)) {
+      setActiveSection(matches[0].id);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-base/60 backdrop-blur-sm select-none animate-in fade-in duration-150">
@@ -171,30 +234,36 @@ export const SettingsModal: React.FC = () => {
               <input
                 type="text"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => handleSearchChange(e.target.value)}
                 placeholder="Search settings..."
                 className="w-full glass-input text-xs pl-8 h-8 rounded-control"
               />
             </div>
 
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = activeSection === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setActiveSection(item.id)}
-                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-control text-xs font-medium transition-colors text-left ${
-                    active
-                      ? 'bg-accent-primary/15 text-accent-primary'
-                      : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
+            {filteredNavItems.length === 0 ? (
+              <div className="px-3 py-4 text-xs text-content-muted text-center">
+                No matching settings
+              </div>
+            ) : (
+              filteredNavItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeSection === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => setActiveSection(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-control text-xs font-medium transition-colors text-left ${
+                      active
+                        ? 'bg-accent-primary/15 text-accent-primary'
+                        : 'text-content-secondary hover:text-content-primary hover:bg-surface-hover'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })
+            )}
           </div>
 
           {/* Section Panel */}

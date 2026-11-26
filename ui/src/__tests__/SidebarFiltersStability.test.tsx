@@ -3,7 +3,8 @@ import { render, screen, act, fireEvent } from '@testing-library/react';
 import App from '../App';
 import { DownloadList } from '../components/downloads/DownloadList';
 import { useFluxaStore } from '../store/useFluxaStore';
-import { MockCoreClient, setCoreClient } from '../lib/coreClient';
+import { setCoreClient } from '../lib/coreClient';
+import { MockCoreClient } from '../lib/mockCoreClient';
 import { DownloadItem } from '../lib/types.gen';
 
 function makeTestItem(

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
-import { TauriCoreClient, MockCoreClient, setCoreClient } from '../lib/coreClient';
+import { TauriCoreClient, setCoreClient } from '../lib/coreClient';
+import { MockCoreClient } from '../lib/mockCoreClient';
 import { useFluxaStore } from '../store/useFluxaStore';
 import { StatusBar } from '../components/layout/StatusBar';
 import { DownloadItem } from '../lib/types.gen';
