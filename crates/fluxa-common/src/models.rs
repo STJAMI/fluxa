@@ -417,6 +417,26 @@ pub struct MediaProbeFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryStat {
+    pub category_id: String,
+    pub category_name: String,
+    pub color: String,
+    pub count: u32,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadStatsSummary {
+    pub total_downloaded_bytes: u64,
+    pub total_completed_count: u32,
+    pub today_bytes: u64,
+    pub today_count: u32,
+    pub peak_speed_bps: u64,
+    pub category_breakdown: Vec<CategoryStat>,
+    pub daily_history: Vec<DailyStats>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecksumVerifyResult {
     pub algo: ChecksumAlgo,
     pub actual: String,

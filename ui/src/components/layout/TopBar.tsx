@@ -12,6 +12,7 @@ import {
   Settings as SettingsIcon,
   ArrowDown,
   Globe,
+  BarChart3,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { formatSpeed } from '../../lib/formatters';
@@ -46,6 +47,7 @@ export const TopBar: React.FC = React.memo(() => {
   const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
   const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
   const setSiteGrabberOpen = useFluxaStore((s) => s.setSiteGrabberOpen);
+  const setStatsOpen = useFluxaStore((s) => s.setStatsOpen);
   const pauseAll = useFluxaStore((s) => s.pauseAll);
   const resumeAll = useFluxaStore((s) => s.resumeAll);
   const toggleSpeedLimiter = useFluxaStore((s) => s.toggleSpeedLimiter);
@@ -99,6 +101,16 @@ export const TopBar: React.FC = React.memo(() => {
           aria-label="Site Grabber"
         >
           <Globe className="w-4 h-4" />
+        </button>
+
+        <button
+          data-testid="stats-button"
+          onClick={() => setStatsOpen(true)}
+          className="glass-btn h-9 w-9 p-0 rounded-control text-content-secondary hover:text-content-primary hover:bg-surface-hover"
+          title="Download Statistics"
+          aria-label="Download Statistics"
+        >
+          <BarChart3 className="w-4 h-4" />
         </button>
       </div>
 

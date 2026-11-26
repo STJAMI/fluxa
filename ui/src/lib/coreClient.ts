@@ -1145,6 +1145,61 @@ export class MockCoreClient implements CoreClient {
         } as CoreCommandMap[K]['result'];
       }
 
+      case 'get_stats': {
+        const now = new Date();
+        const dailyMap = new Map(this.snapshot.stats_daily.map((d) => [d.date, d]));
+        const daily_history: import('./types.gen').DailyStats[] = [];
+        for (let i = 6; i >= 0; i--) {
+          const d = new Date(now.getTime() - i * 86_400_000);
+          const key = d.toISOString().slice(0, 10);
+          const existing = dailyMap.get(key);
+          daily_history.push(
+            existing || {
+              date: key,
+              bytes_down: i === 0 ? 1_250_000_000 : (7 - i) * 380_000_000,
+              bytes_up: 0,
+              downloads_count: i === 0 ? 3 : 2,
+            }
+          );
+        }
+        const todayEntry = daily_history[daily_history.length - 1];
+        const catMap = new Map<string, { count: number; total_bytes: number }>();
+        let completedBytes = 0;
+        let completedCount = 0;
+        for (const dl of this.snapshot.downloads) {
+          if (dl.status === 'completed') {
+            const bytes = Math.max(dl.downloaded, dl.size || 0);
+            completedBytes += bytes;
+            completedCount += 1;
+            const prev = catMap.get(dl.category_id) || { count: 0, total_bytes: 0 };
+            catMap.set(dl.category_id, { count: prev.count + 1, total_bytes: prev.total_bytes + bytes });
+          }
+        }
+        const category_breakdown: import('./types.gen').CategoryStat[] = Array.from(catMap.entries())
+          .map(([catId, agg]) => {
+            const cat = this.snapshot.categories.find((c) => c.id === catId);
+            return {
+              category_id: catId,
+              category_name: cat?.name || catId,
+              color: cat?.color || '#7C5CFF',
+              count: agg.count,
+              total_bytes: agg.total_bytes,
+            };
+          })
+          .sort((a, b) => b.total_bytes - a.total_bytes);
+        const dailyTotalBytes = daily_history.reduce((s, d) => s + d.bytes_down, 0);
+        const dailyTotalCount = daily_history.reduce((s, d) => s + d.downloads_count, 0);
+        return {
+          total_downloaded_bytes: Math.max(dailyTotalBytes, completedBytes),
+          total_completed_count: Math.max(dailyTotalCount, completedCount),
+          today_bytes: todayEntry.bytes_down,
+          today_count: todayEntry.downloads_count,
+          peak_speed_bps: 42_500_000,
+          category_breakdown,
+          daily_history,
+        } as CoreCommandMap[K]['result'];
+      }
+
       case 'open_folder': {
         const { path } = payload as { path: string };
         console.log(`[MockCoreClient] open_folder: ${path}`);

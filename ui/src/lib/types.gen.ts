@@ -171,6 +171,24 @@ export interface DailyStats {
   downloads_count: number;
 }
 
+export interface CategoryStat {
+  category_id: string;
+  category_name: string;
+  color: string;
+  count: number;
+  total_bytes: number;
+}
+
+export interface DownloadStatsSummary {
+  total_downloaded_bytes: number;
+  total_completed_count: number;
+  today_bytes: number;
+  today_count: number;
+  peak_speed_bps: number;
+  category_breakdown: CategoryStat[];
+  daily_history: DailyStats[];
+}
+
 export interface AppSettings {
   default_download_dir: string;
   default_connections: number;
@@ -476,6 +494,7 @@ export type CoreCommandMap = {
   get_native_host_status: { payload?: never; result: NativeHostStatus };
   install_firefox_native_host: { payload?: never; result: NativeHostStatus };
   get_sidecar_status: { payload?: never; result: SidecarsStatus };
+  get_stats: { payload?: never; result: DownloadStatsSummary };
   probe_media_url: {
     payload: {
       url: string;

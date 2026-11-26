@@ -71,6 +71,7 @@ pub struct CoreManager {
     pub ipc_pipe_name_override: Arc<parking_lot::Mutex<Option<String>>>,
     pub torrent_mgr: Arc<fluxa_torrent::TorrentSessionManager>,
     pub downloads: Arc<parking_lot::RwLock<HashMap<DownloadId, DownloadItem>>>,
+    pub peak_speed_bps: Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub static TICKER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -179,6 +180,7 @@ impl CoreManager {
             ipc_pipe_name_override: Arc::new(parking_lot::Mutex::new(None)),
             torrent_mgr: Arc::new(fluxa_torrent::TorrentSessionManager::new(data_dir.join("torrents"))),
             downloads: Arc::new(parking_lot::RwLock::new(initial_downloads)),
+            peak_speed_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -209,6 +211,10 @@ impl CoreManager {
                     break;
                 };
                 if let Some(ev) = m.batcher.flush_batch() {
+                    if let CoreEvent::ProgressBatch(ref payload) = ev {
+                        m.peak_speed_bps
+                            .fetch_max(payload.global_speed_bps, Ordering::Relaxed);
+                    }
                     let _ = m.event_tx.send(ev);
                 }
             }
@@ -2267,6 +2273,9 @@ impl CoreManager {
 
                 let today = Utc::now().format("%Y-%m-%d").to_string();
                 let _ = self.db.record_daily_stats(&today, total_bytes, 0, 1);
+                if let Ok(stats) = self.db.list_daily_stats() {
+                    self.emit(CoreEvent::StatsUpdated(stats));
+                }
 
                 self.emit_upserted(item.clone());
                 self.batcher.record_diff(ProgressDiff {
@@ -4034,6 +4043,96 @@ impl CoreManager {
                 )
                 .await?;
                 Ok(serde_json::to_value(result).unwrap())
+            }
+            CoreCommand::GetStats => {
+                let downloads = self.db.list_downloads()?;
+                let categories = self.db.list_categories()?;
+                let daily_rows = self.db.list_daily_stats()?;
+
+                let daily_map: HashMap<String, fluxa_common::DailyStats> = daily_rows
+                    .iter()
+                    .cloned()
+                    .map(|d| (d.date.clone(), d))
+                    .collect();
+
+                let today = Utc::now().date_naive();
+                let today_str = today.format("%Y-%m-%d").to_string();
+                let (today_bytes, today_count) = daily_map
+                    .get(&today_str)
+                    .map(|d| (d.bytes_down, d.downloads_count))
+                    .unwrap_or((0, 0));
+
+                let mut daily_history = Vec::with_capacity(7);
+                for days_ago in (0..7).rev() {
+                    let day = today - chrono::Duration::days(days_ago);
+                    let key = day.format("%Y-%m-%d").to_string();
+                    if let Some(entry) = daily_map.get(&key) {
+                        daily_history.push(entry.clone());
+                    } else {
+                        daily_history.push(fluxa_common::DailyStats {
+                            date: key,
+                            bytes_down: 0,
+                            bytes_up: 0,
+                            downloads_count: 0,
+                        });
+                    }
+                }
+
+                let daily_total_bytes: u64 = daily_rows.iter().map(|d| d.bytes_down).sum();
+                let daily_total_count: u32 = daily_rows.iter().map(|d| d.downloads_count).sum();
+
+                let mut completed_bytes: u64 = 0;
+                let mut completed_count: u32 = 0;
+                let mut cat_agg: HashMap<String, (u32, u64)> = HashMap::new();
+
+                for dl in &downloads {
+                    if dl.status == DownloadStatus::Completed {
+                        let bytes = dl.downloaded.max(dl.size.unwrap_or(0));
+                        completed_bytes = completed_bytes.saturating_add(bytes);
+                        completed_count = completed_count.saturating_add(1);
+                        let entry = cat_agg.entry(dl.category_id.clone()).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(1);
+                        entry.1 = entry.1.saturating_add(bytes);
+                    }
+                }
+
+                let cat_meta: HashMap<&str, (&str, &str)> = categories
+                    .iter()
+                    .map(|c| (c.id.as_str(), (c.name.as_str(), c.color.as_str())))
+                    .collect();
+
+                let mut category_breakdown: Vec<fluxa_common::CategoryStat> = cat_agg
+                    .into_iter()
+                    .map(|(cat_id, (count, total_bytes))| {
+                        let (name, color) = cat_meta
+                            .get(cat_id.as_str())
+                            .copied()
+                            .unwrap_or((cat_id.as_str(), "#64748B"));
+                        fluxa_common::CategoryStat {
+                            category_id: cat_id.clone(),
+                            category_name: name.to_string(),
+                            color: color.to_string(),
+                            count,
+                            total_bytes,
+                        }
+                    })
+                    .collect();
+                category_breakdown.sort_by(|a, b| {
+                    b.total_bytes
+                        .cmp(&a.total_bytes)
+                        .then_with(|| b.count.cmp(&a.count))
+                });
+
+                let summary = fluxa_common::DownloadStatsSummary {
+                    total_downloaded_bytes: daily_total_bytes.max(completed_bytes),
+                    total_completed_count: daily_total_count.max(completed_count),
+                    today_bytes,
+                    today_count,
+                    peak_speed_bps: self.peak_speed_bps.load(Ordering::Relaxed),
+                    category_breakdown,
+                    daily_history,
+                };
+                Ok(serde_json::to_value(summary).unwrap())
             }
         }
     }

@@ -207,6 +207,7 @@ pub enum CoreCommand {
     GetNativeHostStatus,
     InstallFirefoxNativeHost,
     GetSidecarStatus,
+    GetStats,
     ProbeMediaUrl {
         url: String,
         cookies: Option<String>,

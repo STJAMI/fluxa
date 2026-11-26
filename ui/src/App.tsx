@@ -6,6 +6,7 @@ import { AddDownloadDialog } from './components/dialogs/AddDownloadDialog';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { SchedulerModal } from './components/scheduler/SchedulerModal';
 import { SiteGrabberModal } from './components/dialogs/SiteGrabberModal';
+import { StatsModal } from './components/stats/StatsModal';
 import { CountdownDialog } from './components/dialogs/CountdownDialog';
 import { PartialMissingDialog } from './components/dialogs/PartialMissingDialog';
 import { ToastContainer } from './components/toast/ToastContainer';
@@ -24,6 +25,7 @@ export default function App() {
       <SettingsModal />
       <SchedulerModal />
       <SiteGrabberModal />
+      <StatsModal />
       <CountdownDialog />
       <PartialMissingDialog />
       <ToastContainer />
