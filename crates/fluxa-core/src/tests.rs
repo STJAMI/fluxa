@@ -5262,3 +5262,29 @@ async fn test_d3_throttled_hls_emits_nonzero_speed_bps() {
         "throttled HLS download must emit non-zero live speed_bps during transfer"
     );
 }
+
+#[tokio::test]
+async fn test_e_portable_flag_keeps_all_runtime_data_under_exe_data_dir() {
+    let exe_dir = tempfile::tempdir().unwrap();
+
+    // Without portable.flag -> non-portable
+    let (_, portable_before) = crate::db::resolve_data_directory_for_exe(exe_dir.path());
+    assert!(!portable_before, "without portable.flag, portable mode must be false");
+
+    // Create portable.flag beside executable
+    std::fs::write(exe_dir.path().join(fluxa_common::brand::PORTABLE_FLAG_FILE), b"").unwrap();
+    let (data_dir, is_portable) = crate::db::resolve_data_directory_for_exe(exe_dir.path());
+    assert!(is_portable, "with portable.flag, portable mode must be true");
+    assert_eq!(data_dir, exe_dir.path().join("data"));
+    assert!(data_dir.is_dir(), "portable data_dir must be created");
+
+    let db_path = data_dir.join("fluxa.db");
+    let db = Arc::new(StorageDb::open(&db_path).unwrap());
+    let mgr = CoreManager::new(db, data_dir.clone(), is_portable);
+    assert!(mgr.portable_mode);
+    assert!(db_path.exists(), "fluxa.db must live inside <exe_dir>/data");
+
+    let settings = mgr.db.load_settings().unwrap();
+    assert_eq!(mgr.resolve_temp_dir(&settings), data_dir.join("temp"));
+    assert_eq!(data_dir.join("cookies-tmp"), exe_dir.path().join("data").join("cookies-tmp"));
+}

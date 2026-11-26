@@ -14,6 +14,21 @@ use fluxa_common::{
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// Resolves the data directory given an executable parent directory, checking for `portable.flag`.
+pub fn resolve_data_directory_for_exe(exe_dir: &Path) -> (PathBuf, bool) {
+    if exe_dir.join(PORTABLE_FLAG_FILE).exists() {
+        let portable_data = exe_dir.join("data");
+        let _ = std::fs::create_dir_all(&portable_data);
+        return (portable_data, true);
+    }
+    let base = dirs::data_dir()
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let app_dir = base.join(APP_NAME);
+    let _ = std::fs::create_dir_all(&app_dir);
+    (app_dir, false)
+}
+
 /// Determines whether portable mode is active (`portable.flag` next to executable)
 /// or an explicit `FLUXA_DATA_DIR` environment override is provided,
 /// and returns `(data_dir, is_portable)`.
@@ -28,11 +43,7 @@ pub fn resolve_data_directory() -> (PathBuf, bool) {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if dir.join(PORTABLE_FLAG_FILE).exists() {
-                let portable_data = dir.join("data");
-                let _ = std::fs::create_dir_all(&portable_data);
-                return (portable_data, true);
-            }
+            return resolve_data_directory_for_exe(dir);
         }
     }
     let base = dirs::data_dir()
