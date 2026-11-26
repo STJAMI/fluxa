@@ -165,10 +165,8 @@ impl RollingSpeedTracker {
         let eta_secs = total_bytes.and_then(|tot| {
             if tot <= bytes {
                 Some(0)
-            } else if speed_bps > 0 {
-                Some((tot - bytes) / speed_bps)
             } else {
-                None
+                (tot - bytes).checked_div(speed_bps)
             }
         });
         (speed_bps, eta_secs)
@@ -2356,9 +2354,6 @@ impl CoreManager {
 
                 let today = Utc::now().format("%Y-%m-%d").to_string();
                 let _ = self.db.record_daily_stats(&today, total_bytes, 0, 1);
-                if let Ok(stats) = self.db.list_daily_stats() {
-                    self.emit(CoreEvent::StatsUpdated(stats));
-                }
 
                 self.emit_upserted(item.clone());
                 self.batcher.record_diff(ProgressDiff {

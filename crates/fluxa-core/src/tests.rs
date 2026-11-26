@@ -5232,12 +5232,12 @@ async fn test_d3_throttled_hls_emits_nonzero_speed_bps() {
     let mut saw_nonzero_speed = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(120), rx.recv()).await {
-            if let CoreEvent::ProgressBatch(batch) = ev {
-                for diff in batch.diffs {
-                    if diff.id == item.id && diff.speed_bps > 0 {
-                        saw_nonzero_speed = true;
-                    }
+        if let Ok(Ok(CoreEvent::ProgressBatch(batch))) =
+            tokio::time::timeout(Duration::from_millis(120), rx.recv()).await
+        {
+            for diff in batch.diffs {
+                if diff.id == item.id && diff.speed_bps > 0 {
+                    saw_nonzero_speed = true;
                 }
             }
         }
