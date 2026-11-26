@@ -8,6 +8,72 @@
   let attachedVideos = new WeakSet();
   let overlayContainer = null;
   let activeOverlays = new Map(); // video -> overlay element
+  let videoButtonEnabled = true;
+
+  function hideAllOverlays() {
+    activeOverlays.forEach((host) => {
+      host.style.display = 'none';
+      host.style.opacity = '0';
+    });
+  }
+
+  function initVideoButtonPreference() {
+    if (!api || !api.storage || !api.storage.local) return;
+    try {
+      const maybePromise = api.storage.local.get('videoButtonEnabled', (stored) => {
+        if (stored && stored.videoButtonEnabled === false) {
+          videoButtonEnabled = false;
+          hideAllOverlays();
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then((stored) => {
+          if (stored && stored.videoButtonEnabled === false) {
+            videoButtonEnabled = false;
+            hideAllOverlays();
+          }
+        }).catch(() => {});
+      }
+    } catch {}
+
+    if (api.storage.onChanged && api.storage.onChanged.addListener) {
+      api.storage.onChanged.addListener((changes, areaName) => {
+        if ((areaName === 'local' || !areaName) && changes && Object.prototype.hasOwnProperty.call(changes, 'videoButtonEnabled')) {
+          videoButtonEnabled = changes.videoButtonEnabled.newValue !== false;
+          if (!videoButtonEnabled) {
+            hideAllOverlays();
+          } else {
+            scanForVideos();
+          }
+        }
+      });
+    }
+  }
+
+  function renderDefaultDownloadButton(btn) {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'fluxa-icon');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    const path = document.createElementNS(svgNS, 'path');
+    path.setAttribute(
+      'd',
+      'M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z'
+    );
+    svg.appendChild(path);
+
+    const span = document.createElement('span');
+    span.textContent = 'Download';
+    btn.replaceChildren(svg, span);
+  }
+
+  function renderButtonLabel(btn, text) {
+    const span = document.createElement('span');
+    span.textContent = text;
+    btn.replaceChildren(span);
+  }
+
+  initVideoButtonPreference();
 
   function getOrCreateOverlayContainer() {
     if (overlayContainer && document.contains(overlayContainer)) {
@@ -106,15 +172,12 @@
 
     const btn = document.createElement('button');
     btn.className = 'fluxa-download-btn';
-    btn.innerHTML = `
-      <svg class="fluxa-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
-      <span>Download</span>
-    `;
+    renderDefaultDownloadButton(btn);
 
     const dismissBtn = document.createElement('button');
     dismissBtn.className = 'fluxa-dismiss-btn';
     dismissBtn.title = 'Dismiss';
-    dismissBtn.innerHTML = '&times;';
+    dismissBtn.textContent = '\u00D7';
 
     wrap.appendChild(btn);
     wrap.appendChild(dismissBtn);
@@ -144,12 +207,14 @@
 
     // Show on hover
     video.addEventListener('mouseenter', () => {
+      if (!videoButtonEnabled) return;
       updatePosition();
       host.style.display = 'block';
       host.style.opacity = '1';
     });
 
     host.addEventListener('mouseenter', () => {
+      if (!videoButtonEnabled) return;
       host.style.display = 'block';
       host.style.opacity = '1';
     });
@@ -172,16 +237,11 @@
       }
     });
 
-    const originalBtnHtml = `
-      <svg class="fluxa-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
-      <span>Download</span>
-    `;
-
     function resetPill(delayMs = 2000) {
       setTimeout(() => {
         btn.disabled = false;
         btn.style.opacity = '';
-        btn.innerHTML = originalBtnHtml;
+        renderDefaultDownloadButton(btn);
       }, delayMs);
     }
 
@@ -212,12 +272,12 @@
           if (state === 'sending') {
             btn.disabled = true;
             btn.style.opacity = '0.75';
-            btn.innerHTML = `<span>Sending...</span>`;
+            renderButtonLabel(btn, 'Sending...');
           } else if (state === 'sent') {
-            btn.innerHTML = `<span>Sent to Fluxa ✓</span>`;
+            renderButtonLabel(btn, 'Sent to Fluxa \u2713');
             resetPill(2000);
           } else if (state === 'offline') {
-            btn.innerHTML = `<span>Fluxa offline</span>`;
+            renderButtonLabel(btn, 'Fluxa offline');
             resetPill(2500);
           } else {
             let label = 'Failed';
@@ -230,7 +290,7 @@
             } else if (typeof detail === 'string') {
               label = detail;
             }
-            btn.innerHTML = `<span>${label}</span>`;
+            renderButtonLabel(btn, label);
             resetPill(2500);
           }
         },
@@ -244,6 +304,7 @@
   }
 
   function scanForVideos() {
+    if (!videoButtonEnabled) return;
     const videos = document.querySelectorAll('video');
     videos.forEach(createFloatingButton);
   }

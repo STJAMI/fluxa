@@ -59,6 +59,12 @@ async function sendNativeHostMessage(message) {
  * Handles incoming runtime messages from content scripts / popup.
  */
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!sender || (api.runtime && api.runtime.id && sender.id && sender.id !== api.runtime.id)) {
+    return false;
+  }
+  if (!message || typeof message !== 'object') {
+    return false;
+  }
   if (message.type === 'ALT_KEY_STATE') {
     isAltKeyPressed = Boolean(message.altKey);
     lastAltKeyDownTimestamp = isAltKeyPressed ? Date.now() : 0;
@@ -125,7 +131,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         const cookieHeader = await getCookiesForUrl(
           targetUrl,
-          sender && sender.tab ? sender.tab.cookieStoreId : undefined
+          sender && sender.tab ? sender.tab.cookieStoreId : undefined,
+          pageUrl || (sender && sender.tab ? sender.tab.url : undefined)
         );
 
         let filename;
@@ -259,15 +266,44 @@ if (api.webRequest && api.webRequest.onHeadersReceived) {
 }
 
 /**
- * Helper to fetch and serialize cookies for a given URL.
+ * Checks whether two URLs share the same host or parent registrable domain.
  */
-async function getCookiesForUrl(url, cookieStoreId) {
+function isSameSiteOrParentDomain(targetUrl, contextUrl) {
+  if (!targetUrl || !contextUrl) return true;
+  try {
+    const h1 = new URL(targetUrl).hostname.toLowerCase();
+    const h2 = new URL(contextUrl).hostname.toLowerCase();
+    if (h1 === h2) return true;
+    if (h1.endsWith('.' + h2) || h2.endsWith('.' + h1)) return true;
+    const p1 = h1.split('.');
+    const p2 = h2.split('.');
+    if (p1.length >= 2 && p2.length >= 2) {
+      const root1 = p1.slice(-2).join('.');
+      const root2 = p2.slice(-2).join('.');
+      return root1 === root2;
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Helper to fetch and serialize cookies for a given URL.
+ * For cross-origin subresources/links (different site from `contextPageUrl`),
+ * restricts to `SameSite=None` (`no_restriction`) cookies to prevent cross-origin
+ * first-party HttpOnly cookie leakage.
+ */
+async function getCookiesForUrl(url, cookieStoreId, contextPageUrl) {
   try {
     const query = { url };
     if (cookieStoreId) {
       query.storeId = cookieStoreId;
     }
-    const cookies = await api.cookies.getAll(query);
+    let cookies = await api.cookies.getAll(query);
+    if (contextPageUrl && !isSameSiteOrParentDomain(url, contextPageUrl)) {
+      cookies = cookies.filter((c) => c && c.sameSite === 'no_restriction');
+    }
     if (window.FluxaAutoCapture && window.FluxaAutoCapture.serializeCookies) {
       return window.FluxaAutoCapture.serializeCookies(cookies);
     }
@@ -393,7 +429,11 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     const targetUrl = info.linkUrl || info.srcUrl;
     if (!targetUrl) return;
 
-    const cookieHeader = await getCookiesForUrl(targetUrl, tab ? tab.cookieStoreId : undefined);
+    const cookieHeader = await getCookiesForUrl(
+      targetUrl,
+      tab ? tab.cookieStoreId : undefined,
+      tab ? tab.url : undefined
+    );
 
     await sendNativeHostMessage({
       type: 'add_download',

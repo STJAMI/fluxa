@@ -269,6 +269,10 @@
       timestamp: Date.now(),
     };
 
+    var MAX_TAB_MEDIA_ITEMS = 50;
+    while (list.length >= MAX_TAB_MEDIA_ITEMS) {
+      list.shift();
+    }
     list.push(newItem);
     return true;
   };
