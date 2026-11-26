@@ -118,6 +118,7 @@ interface FluxaState {
   settings: AppSettings;
   stats: DailyStats[];
   toasts: ToastItem[];
+  updateNotice: { latest_version: string; release_url: string } | null;
 
   // Global telemetry
   globalSpeedBps: number;
@@ -242,6 +243,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
   stats: [],
   toasts: [],
+  updateNotice: null,
 
   globalSpeedBps: 0,
   activeCount: 0,
@@ -383,9 +385,11 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               speed_bps: diff.speed_bps,
               eta_secs: diff.eta_secs,
               status: diff.status,
-              error: diff.error ?? current.error,
+              error: diff.error !== undefined ? diff.error : current.error,
               segments: diff.segments,
               revision: diff.revision !== undefined ? diff.revision : current.revision,
+              upload_speed_bps: diff.upload_speed_bps ?? current.upload_speed_bps,
+              peers: diff.peers ?? current.peers,
             };
           }
         }
@@ -599,6 +603,18 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
           case 'browser_capture_requested': {
             const req = event.payload as AddDownloadRequest;
             get().openAddDialogWithRequest(req);
+            break;
+          }
+
+          case 'stats_updated': {
+            const stats = event.payload as DailyStats[];
+            set({ stats });
+            break;
+          }
+
+          case 'update_notice': {
+            const notice = event.payload as { latest_version: string; release_url: string };
+            set({ updateNotice: notice });
             break;
           }
 

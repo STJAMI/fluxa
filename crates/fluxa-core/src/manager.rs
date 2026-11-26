@@ -53,7 +53,7 @@ pub struct CoreManager {
     pub event_tx: broadcast::Sender<CoreEvent>,
     pub(crate) active_controls: Arc<Mutex<BTreeMap<DownloadId, ActiveWorker>>>,
     pub next_worker_generation: Arc<std::sync::atomic::AtomicU64>,
-    sniffed_media: Arc<Mutex<Vec<SniffedMediaItem>>>,
+    sniffed_media: Arc<Mutex<std::collections::VecDeque<SniffedMediaItem>>>,
     countdown_handle: Arc<Mutex<Option<FinishCountdownHandle>>>,
     power_controller: Arc<parking_lot::RwLock<Arc<dyn PowerController>>>,
     clock: Arc<parking_lot::RwLock<Arc<dyn crate::scheduler::Clock>>>,
@@ -159,7 +159,7 @@ impl CoreManager {
             event_tx,
             active_controls: Arc::new(Mutex::new(BTreeMap::new())),
             next_worker_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            sniffed_media: Arc::new(Mutex::new(Vec::new())),
+            sniffed_media: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             countdown_handle: Arc::new(Mutex::new(None)),
             power_controller: Arc::new(parking_lot::RwLock::new(Arc::new(WindowsPowerController))),
             clock: Arc::new(parking_lot::RwLock::new(Arc::new(
@@ -901,7 +901,7 @@ impl CoreManager {
             site_rules: self.db.list_site_rules()?,
             stats_daily: self.db.list_daily_stats()?,
             settings: self.db.load_settings()?,
-            sniffed_media: self.sniffed_media.lock().clone(),
+            sniffed_media: self.sniffed_media.lock().iter().cloned().collect(),
             portable_mode: self.portable_mode,
             data_dir: self.data_dir.to_string_lossy().into_owned(),
         })
@@ -4187,9 +4187,13 @@ impl CoreManager {
     }
 
     pub fn record_sniffed_media(&self, item: SniffedMediaItem) {
+        const MAX_SNIFFED_MEDIA_ITEMS: usize = 200;
         let mut guard = self.sniffed_media.lock();
         if !guard.iter().any(|x| x.media_url == item.media_url) {
-            guard.push(item.clone());
+            while guard.len() >= MAX_SNIFFED_MEDIA_ITEMS {
+                guard.pop_front();
+            }
+            guard.push_back(item.clone());
             drop(guard);
             self.emit(CoreEvent::MediaSniffed(item));
         }

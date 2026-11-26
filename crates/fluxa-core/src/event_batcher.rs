@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 #[derive(Default)]
 struct BatcherInner {
     pending: BTreeMap<DownloadId, ProgressDiff>,
-    active_downloads: BTreeSet<DownloadId>,
+    active_speeds: BTreeMap<DownloadId, u64>,
     last_active_count: usize,
     last_global_speed: u64,
     removed_tombstones: BTreeSet<DownloadId>,
@@ -42,12 +42,6 @@ impl EventBatcher {
         if inner.removed_tombstones.contains(&diff.id) {
             return;
         }
-        if diff.status == DownloadStatus::Downloading {
-            inner.active_downloads.insert(diff.id.clone());
-        } else {
-            inner.active_downloads.remove(&diff.id);
-        }
-
         if let Some(existing) = inner.pending.get_mut(&diff.id) {
             let preserved_speed = if diff.speed_bps == 0
                 && diff.status == DownloadStatus::Downloading
@@ -73,7 +67,25 @@ impl EventBatcher {
             existing.status = diff.status;
             existing.error = diff.error;
             existing.segments = diff.segments;
+            existing.upload_speed_bps = diff.upload_speed_bps.or(existing.upload_speed_bps);
+            existing.peers = diff.peers.or(existing.peers);
+
+            if diff.status == DownloadStatus::Downloading {
+                inner.active_speeds.insert(diff.id.clone(), preserved_speed);
+            } else {
+                inner.active_speeds.remove(&diff.id);
+            }
         } else {
+            if diff.status == DownloadStatus::Downloading {
+                let tracked_speed = if diff.speed_bps == 0 {
+                    inner.active_speeds.get(&diff.id).copied().unwrap_or(0)
+                } else {
+                    diff.speed_bps
+                };
+                inner.active_speeds.insert(diff.id.clone(), tracked_speed);
+            } else {
+                inner.active_speeds.remove(&diff.id);
+            }
             inner.pending.insert(diff.id.clone(), diff);
         }
     }
@@ -83,7 +95,7 @@ impl EventBatcher {
     pub fn remove_download(&self, id: &DownloadId) {
         let mut inner = self.inner.lock();
         inner.pending.remove(id);
-        inner.active_downloads.remove(id);
+        inner.active_speeds.remove(id);
         inner.removed_tombstones.insert(id.clone());
     }
 
@@ -101,7 +113,7 @@ impl EventBatcher {
         let mut inner = self.inner.lock();
 
         if inner.pending.is_empty() {
-            if inner.active_downloads.is_empty()
+            if inner.active_speeds.is_empty()
                 && (inner.last_active_count > 0 || inner.last_global_speed > 0)
             {
                 inner.last_active_count = 0;
@@ -119,16 +131,8 @@ impl EventBatcher {
         let diffs: Vec<ProgressDiff> = inner.pending.values().cloned().collect();
         inner.pending.clear();
 
-        let global_speed_bps: u64 = if inner.active_downloads.is_empty() {
-            0
-        } else {
-            diffs
-                .iter()
-                .filter(|d| d.status == DownloadStatus::Downloading)
-                .map(|d| d.speed_bps)
-                .sum()
-        };
-        let active_count = inner.active_downloads.len();
+        let global_speed_bps: u64 = inner.active_speeds.values().copied().sum();
+        let active_count = inner.active_speeds.len();
 
         inner.last_active_count = active_count;
         inner.last_global_speed = global_speed_bps;
