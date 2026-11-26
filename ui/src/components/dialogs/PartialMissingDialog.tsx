@@ -8,6 +8,19 @@ export const PartialMissingDialog: React.FC = () => {
   const restartDownload = useFluxaStore((s) => s.restartDownload);
   const [restarting, setRestarting] = React.useState(false);
 
+  React.useEffect(() => {
+    if (!dialog.isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeDialog();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [dialog.isOpen, closeDialog]);
+
   if (!dialog.isOpen || !dialog.downloadId) return null;
 
   const handleRestart = async () => {

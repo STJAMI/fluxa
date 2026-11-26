@@ -16,6 +16,7 @@ export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
   const clearSelection = useFluxaStore((s) => s.clearSelection);
   const closeDrawer = useFluxaStore((s) => s.closeDrawer);
   const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
+  const openAddDialogWithRequest = useFluxaStore((s) => s.openAddDialogWithRequest);
   const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
   const selectedIds = useFluxaStore((s) => s.selectedIds);
   const deleteDownload = useFluxaStore((s) => s.deleteDownload);
@@ -71,28 +72,65 @@ export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [selectAll, clearSelection, closeDrawer, setAddDialogOpen, setSettingsOpen, selectedIds, deleteDownload]);
 
-  // Drag and drop handlers
+  // Drag and drop handlers (ignore internal DownloadRow drags so queue DnD never triggers overlay)
+  const isInternalRowDrag = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer.types || []).includes('application/fluxa-download-id');
+
   const handleDragOver = (e: React.DragEvent) => {
+    if (isInternalRowDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDraggingOver(true);
   };
 
   const handleDragLeave = (e: React.DragEvent) => {
+    if (isInternalRowDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.currentTarget.contains(e.relatedTarget as Node)) return;
     setIsDraggingOver(false);
   };
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleDrop = async (e: React.DragEvent) => {
+    if (isInternalRowDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDraggingOver(false);
 
-    const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
-    if (text) {
-      setAddDialogOpen(true);
+    const files = Array.from(e.dataTransfer.files || []);
+    const torrentFile = files.find((f) => f.name.toLowerCase().endsWith('.torrent'));
+    if (torrentFile) {
+      try {
+        const buffer = await torrentFile.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        const chunkSize = 8192;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          const chunk = bytes.subarray(i, i + chunkSize);
+          binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
+        }
+        openAddDialogWithRequest({
+          url: torrentFile.name,
+          file_name: torrentFile.name.replace(/\.torrent$/i, ''),
+          media_type: 'torrent',
+          torrent_bytes_b64: btoa(binary),
+        });
+      } catch (err) {
+        console.error('[Shell] Failed to read dropped .torrent file:', err);
+      }
+      return;
+    }
+
+    const rawText = (e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain') || '').trim();
+    const firstLine = rawText.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith('#'))?.trim();
+    if (
+      firstLine &&
+      (firstLine.startsWith('http://') ||
+        firstLine.startsWith('https://') ||
+        firstLine.startsWith('ftp://') ||
+        firstLine.startsWith('magnet:'))
+    ) {
+      openAddDialogWithRequest({ url: firstLine });
     }
   };
 

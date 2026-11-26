@@ -158,23 +158,29 @@ export const AddDownloadDialog: React.FC = () => {
       if (pending.media_type) {
         setMediaType(pending.media_type);
       }
+      if (pending.torrent_bytes_b64) {
+        setTorrentBytesB64(pending.torrent_bytes_b64);
+        setCategoryId(resolveCategoryId(categories, 'torrents'));
+      }
       // Always default to 'start_now' for the primary submit action when prefilling from capture
       setStartMode('start_now');
-      setCapturedMeta({
+      const nextMeta = {
         headers: pending.headers,
         cookies: pending.cookies,
         referer: pending.referer,
         user_agent: pending.user_agent,
-      });
-      handleProbe(pending.url, pending.media_type);
+      };
+      setCapturedMeta(nextMeta);
+      if (!pending.torrent_bytes_b64) {
+        handleProbe(pending.url, pending.media_type, nextMeta);
+      }
       clearPendingCaptureRequest();
-    } else {
+    } else if (settings.clipboard_monitor) {
       const tryReadClipboard = async () => {
         try {
           const text = await navigator.clipboard.readText();
           if (text && (text.startsWith('http://') || text.startsWith('https://') || text.startsWith('magnet:'))) {
             setUrl(text.trim());
-            handleProbe(text.trim());
           }
         } catch {
           // Clipboard read permission might be denied
@@ -187,9 +193,18 @@ export const AddDownloadDialog: React.FC = () => {
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [addDialogOpen, settings.default_download_dir, settings.default_connections]);
+  }, [addDialogOpen, settings.default_download_dir, settings.default_connections, settings.clipboard_monitor]);
 
-  const handleProbe = async (targetUrl?: string, overrideMediaType?: string | null) => {
+  const handleProbe = async (
+    targetUrl?: string,
+    overrideMediaType?: string | null,
+    overrideMeta?: {
+      headers?: Record<string, string>;
+      cookies?: string | null;
+      referer?: string | null;
+      user_agent?: string | null;
+    }
+  ) => {
     const probeTarget = targetUrl || url;
     if (!probeTarget.trim()) return;
 
@@ -197,15 +212,16 @@ export const AddDownloadDialog: React.FC = () => {
     setProbeError(null);
 
     const effectiveMediaType = overrideMediaType !== undefined ? overrideMediaType : mediaType;
+    const effectiveMeta = overrideMeta ?? capturedMeta;
     const isVideo = isVideoDomainOrYtdlp(probeTarget, effectiveMediaType);
 
     if (isVideo) {
       try {
         const mediaRes = await coreClient.dispatch('probe_media_url', {
           url: probeTarget.trim(),
-          cookies: capturedMeta.cookies || undefined,
-          referrer: capturedMeta.referer || undefined,
-          user_agent: capturedMeta.user_agent || undefined,
+          cookies: effectiveMeta.cookies || undefined,
+          referrer: effectiveMeta.referer || undefined,
+          user_agent: effectiveMeta.user_agent || undefined,
         });
         setMediaProbeResult(mediaRes);
         setMediaType('ytdlp');
@@ -234,7 +250,8 @@ export const AddDownloadDialog: React.FC = () => {
     try {
       const res = await coreClient.dispatch('probe_url', {
         url: probeTarget.trim(),
-        headers: {},
+        headers: effectiveMeta.headers || {},
+        cookies: effectiveMeta.cookies || undefined,
       });
       setProbeResult(res);
       setFileName(res.file_name);
@@ -288,6 +305,7 @@ export const AddDownloadDialog: React.FC = () => {
     if (!url.trim()) return;
 
     setSubmitting(true);
+    setProbeError(null);
     try {
       const postAction: PostDownloadAction =
         postActionType === 'open_file'
@@ -342,6 +360,7 @@ export const AddDownloadDialog: React.FC = () => {
       handleClose();
     } catch (err) {
       console.error('[AddDownloadDialog] Submission error:', err);
+      setProbeError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -352,6 +371,7 @@ export const AddDownloadDialog: React.FC = () => {
     if (expandedUrls.length === 0) return;
 
     setSubmitting(true);
+    setProbeError(null);
     try {
       const requests: AddDownloadRequest[] = expandedUrls.map((u) => ({
         url: u,
@@ -365,6 +385,7 @@ export const AddDownloadDialog: React.FC = () => {
       handleClose();
     } catch (err) {
       console.error('[AddDownloadDialog] Batch error:', err);
+      setProbeError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
