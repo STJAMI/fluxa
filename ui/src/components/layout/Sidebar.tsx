@@ -127,13 +127,13 @@ export const Sidebar: React.FC = React.memo(() => {
   };
 
   const getCategoryIcon = (catId: string) => {
-    switch (catId) {
-      case 'cat-compressed': return <Archive className="w-4 h-4 text-amber-400" />;
-      case 'cat-documents': return <FileText className="w-4 h-4 text-blue-400" />;
-      case 'cat-music': return <Music className="w-4 h-4 text-pink-400" />;
-      case 'cat-video': return <Film className="w-4 h-4 text-purple-400" />;
-      case 'cat-programs': return <Binary className="w-4 h-4 text-emerald-400" />;
-      case 'cat-torrents': return <Layers className="w-4 h-4 text-cyan-400" />;
+    switch (catId.replace(/^cat-/, '')) {
+      case 'compressed': return <Archive className="w-4 h-4 text-amber-400" />;
+      case 'documents': return <FileText className="w-4 h-4 text-blue-400" />;
+      case 'music': return <Music className="w-4 h-4 text-pink-400" />;
+      case 'video': return <Film className="w-4 h-4 text-purple-400" />;
+      case 'programs': return <Binary className="w-4 h-4 text-emerald-400" />;
+      case 'torrents': return <Layers className="w-4 h-4 text-cyan-400" />;
       default: return <Folder className="w-4 h-4 text-content-muted" />;
     }
   };

@@ -510,6 +510,12 @@ impl StorageDb {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_VERSION};"))
             .map_err(|e| FluxaError::Database(e.to_string()))?;
 
+        // Normalize legacy mock-prefixed `cat-*` category IDs to canonical SQLite IDs
+        let _ = conn.execute(
+            "UPDATE downloads SET category_id = substr(category_id, 5) WHERE category_id LIKE 'cat-%'",
+            [],
+        );
+
         drop(conn);
         self.seed_defaults()?;
         Ok(())

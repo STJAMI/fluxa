@@ -283,7 +283,6 @@ export interface DownloadItem {
   revision?: number;
   media_type?: string | null;
   media_format_id?: string | null;
-  torrent_bytes_b64?: string | null;
   upload_speed_bps?: number | null;
   peers?: number | null;
 }

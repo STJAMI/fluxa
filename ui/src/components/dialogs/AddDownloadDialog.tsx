@@ -56,6 +56,12 @@ function formatDuration(secs?: number | null): string {
   return `${h}:${remM.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 }
 
+function resolveCategoryId(categories: { id: string }[], canonicalId: string): string {
+  const bare = canonicalId.replace(/^cat-/, '');
+  const matched = categories.find((c) => c.id === bare || c.id === `cat-${bare}`);
+  return matched ? matched.id : bare;
+}
+
 export const AddDownloadDialog: React.FC = () => {
   const addDialogOpen = useFluxaStore((s) => s.addDialogOpen);
   const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
@@ -70,7 +76,7 @@ export const AddDownloadDialog: React.FC = () => {
   const [url, setUrl] = useState('');
   const [fileName, setFileName] = useState('');
   const [destinationDir, setDestinationDir] = useState(settings.default_download_dir);
-  const [categoryId, setCategoryId] = useState('cat-other');
+  const [categoryId, setCategoryId] = useState(() => resolveCategoryId(categories, 'other'));
   const [queueId, setQueueId] = useState<string | null>(settings.default_queue_id || 'main');
   const [connections, setConnections] = useState(settings.default_connections || 8);
   const [startMode, setStartMode] = useState<StartMode>('start_now');
@@ -128,6 +134,7 @@ export const AddDownloadDialog: React.FC = () => {
     window.addEventListener('keydown', handleKeyDown, true);
 
     setDestinationDir(settings.default_download_dir);
+    setCategoryId(resolveCategoryId(categories, 'other'));
     setConnections(settings.default_connections || 8);
     setQueueId(settings.default_queue_id || 'main');
     setStartMode('start_now');
@@ -209,7 +216,7 @@ export const AddDownloadDialog: React.FC = () => {
         } else {
           setFileName(mediaRes.title);
         }
-        setCategoryId('cat-video');
+        setCategoryId(resolveCategoryId(categories, 'video'));
         return;
       } catch (err: any) {
         const errMsg = err?.message || String(err);

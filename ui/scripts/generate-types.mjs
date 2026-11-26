@@ -29,6 +29,16 @@ export const BRAND = {
   NATIVE_HOST_NAME: "${extractConst('NATIVE_HOST_NAME')}",
   EXTENSION_ID: "${extractConst('EXTENSION_ID')}",
 } as const;
+
+export const APP_NAME = BRAND.APP_NAME;
+export const APP_DISPLAY_NAME = BRAND.APP_DISPLAY_NAME;
+export const APP_SLUG = BRAND.APP_SLUG;
+export const APP_VERSION = BRAND.APP_VERSION;
+export const URL_SCHEME = BRAND.URL_SCHEME;
+export const PART_EXTENSION = BRAND.PART_EXTENSION;
+export const BACKUP_EXTENSION = BRAND.BACKUP_EXTENSION;
+export const NATIVE_HOST_NAME = BRAND.NATIVE_HOST_NAME;
+export const EXTENSION_ID = BRAND.EXTENSION_ID;
 `;
 
 const libDir = path.join(ROOT, 'src/lib');
@@ -53,7 +63,8 @@ export type DownloadStatus =
   | 'completed'
   | 'failed'
   | 'needs_decision'
-  | 'link_expired';
+  | 'link_expired'
+  | 'retrying';
 
 export type DownloadKind =
   | 'http'
@@ -238,6 +249,51 @@ export interface AppSettings {
   onboarding_completed: boolean;
   torrent_seeding_ratio_limit?: number | null;
   torrent_seeding_minutes_limit?: number | null;
+  max_network_retries: number;
+  default_queue_id?: string;
+  default_post_queue_action?: FinishScheduleAction;
+  yt_dlp_path?: string | null;
+  ffmpeg_path?: string | null;
+  temp_dir?: string;
+}
+
+export interface SidecarStatus {
+  available: boolean;
+  path?: string | null;
+  version?: string | null;
+}
+
+export interface SidecarsStatus {
+  yt_dlp: SidecarStatus;
+  ffmpeg: SidecarStatus;
+}
+
+export interface MediaProbeFormat {
+  format_id: string;
+  label: string;
+  ext: string;
+  resolution?: string | null;
+  fps?: number | null;
+  filesize_approx?: number | null;
+  is_audio_only: boolean;
+  needs_ffmpeg_merge: boolean;
+}
+
+export interface MediaProbeResult {
+  title: string;
+  uploader?: string | null;
+  duration_secs?: number | null;
+  thumbnail_url?: string | null;
+  webpage_url: string;
+  formats: MediaProbeFormat[];
+}
+
+export interface NativeHostStatus {
+  registered: boolean;
+  manifest_path: string;
+  host_exe_path: string;
+  host_exists: boolean;
+  valid: boolean;
 }
 
 export interface DownloadItem {
@@ -275,6 +331,11 @@ export interface DownloadItem {
   rating: number;
   notes: string;
   page_url?: string | null;
+  revision?: number;
+  media_type?: string | null;
+  media_format_id?: string | null;
+  upload_speed_bps?: number | null;
+  peers?: number | null;
 }
 
 export interface AddDownloadRequest {
@@ -313,6 +374,7 @@ export interface AddDownloadRequest {
 
 export interface ProgressDiff {
   id: DownloadId;
+  revision?: number;
   downloaded: number;
   size?: number | null;
   speed_bps: number;
@@ -320,6 +382,8 @@ export interface ProgressDiff {
   status: DownloadStatus;
   error?: string | null;
   segments: SegmentView[];
+  upload_speed_bps?: number | null;
+  peers?: number | null;
 }
 
 export interface ProgressBatchPayload {
@@ -404,6 +468,7 @@ export type CoreCommandMap = {
   cancel_download: { payload: { id: DownloadId; delete_partial_file: boolean }; result: { ok: boolean } };
   delete_download: { payload: { id: DownloadId; delete_file_on_disk: boolean }; result: { ok: boolean } };
   retry_download: { payload: { id: DownloadId }; result: { ok: boolean } };
+  restart_download: { payload: { id: DownloadId }; result: { ok: boolean } };
   refresh_expired_link: {
     payload: { id: DownloadId; new_url: string; cookies?: string | null; headers: Record<string, string> };
     result: { ok: boolean };
@@ -417,19 +482,21 @@ export type CoreCommandMap = {
   set_download_speed_limit: { payload: { id: DownloadId; limit_bps: number | null }; result: { ok: boolean } };
   set_download_connections: { payload: { id: DownloadId; max_connections: number }; result: { ok: boolean } };
   update_download_meta: {
-    payload: { id: DownloadId; tags: string[]; rating: number; notes: string };
+    payload: { id: DownloadId; tags: string[]; rating: number; notes: string; post_action?: PostDownloadAction };
     result: { ok: boolean };
   };
   upsert_category: { payload: Category; result: Category[] };
   delete_category: { payload: { id: string }; result: Category[] };
   upsert_queue: { payload: QueueConfig; result: QueueConfig[] };
   delete_queue: { payload: { id: string }; result: QueueConfig[] };
+  move_download_to_queue: { payload: { id: DownloadId; queue_id: string }; result: { ok: boolean } };
   reorder_queue: { payload: { queue_id: string; ordered_download_ids: DownloadId[] }; result: { ok: boolean } };
   start_queue: { payload: { queue_id: string }; result: { ok: boolean } };
   stop_queue: { payload: { queue_id: string }; result: { ok: boolean } };
   upsert_schedule: { payload: ScheduleConfig; result: ScheduleConfig[] };
   delete_schedule: { payload: { id: string }; result: ScheduleConfig[] };
   cancel_finish_action_countdown: { payload?: never; result: { ok: boolean } };
+  trigger_finish_action: { payload: { action: FinishScheduleAction; countdown_seconds?: number }; result: { ok: boolean } };
   upsert_site_rule: { payload: SiteRule; result: SiteRule[] };
   delete_site_rule: { payload: { id: string }; result: SiteRule[] };
   update_settings: { payload: AppSettings; result: AppSettings };
@@ -443,9 +510,21 @@ export type CoreCommandMap = {
   search_downloads: { payload: { query: string }; result: DownloadItem[] };
   check_weekly_release: { payload?: never; result: { update_available: boolean; latest_version?: string; release_url?: string } };
   update_yt_dlp_binary: { payload?: never; result: { status: string } };
-  open_folder: { payload: { path: string }; result: { ok: boolean } };
-  open_file: { payload: { path: string }; result: { ok: boolean } };
+  open_folder: { payload: { path: string; download_id?: string }; result: { ok: boolean } };
+  open_file: { payload: { path: string; download_id?: string }; result: { ok: boolean } };
   log_client_error: { payload: { message: string; stack?: string }; result: { ok: boolean } };
+  get_native_host_status: { payload?: never; result: NativeHostStatus };
+  install_firefox_native_host: { payload?: never; result: NativeHostStatus };
+  get_sidecar_status: { payload?: never; result: SidecarsStatus };
+  probe_media_url: {
+    payload: {
+      url: string;
+      cookies?: string | null;
+      referrer?: string | null;
+      user_agent?: string | null;
+    };
+    result: MediaProbeResult;
+  };
 };
 
 // Wire representation of CoreCommand sent over Tauri IPC

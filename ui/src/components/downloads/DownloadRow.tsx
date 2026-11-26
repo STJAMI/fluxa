@@ -63,7 +63,8 @@ const ICON_CACHE: Record<string, React.ReactNode> = {
 };
 
 function getFileIcon(catId: string, compact: boolean): React.ReactNode {
-  return ICON_CACHE[`${catId}-${compact}`] ?? ICON_CACHE[`default-${compact}`];
+  const normalized = catId.replace(/^cat-/, '');
+  return ICON_CACHE[`cat-${normalized}-${compact}`] ?? ICON_CACHE[`default-${compact}`];
 }
 
 const ICON_PAUSE = <Pause className="w-3.5 h-3.5" />;
