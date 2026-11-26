@@ -3672,33 +3672,118 @@ impl CoreManager {
             }
             CoreCommand::OpenFolder { path, download_id } => {
                 let p = std::path::PathBuf::from(&path);
-                if let Ok(downloads) = self.db.list_downloads() {
-                    let matching_item = if let Some(ref did) = download_id {
+                let matching_item = if let Ok(downloads) = self.db.list_downloads() {
+                    if let Some(ref did) = download_id {
                         downloads.into_iter().find(|d| &d.id == did)
                     } else {
-                        downloads.into_iter().find(|d| {
-                            d.status == DownloadStatus::Completed && matches_download_target_path(d, &p)
-                        })
-                    };
-                    if let Some(mut item) = matching_item {
+                        let mut fallback = None;
+                        let mut completed_match = None;
+                        for d in downloads {
+                            if matches_download_target_path(&d, &p) {
+                                if d.status == DownloadStatus::Completed {
+                                    completed_match = Some(d);
+                                    break;
+                                } else if fallback.is_none() {
+                                    fallback = Some(d);
+                                }
+                            }
+                        }
+                        completed_match.or(fallback)
+                    }
+                } else {
+                    None
+                };
+
+                let target_to_open = if let Some(mut item) = matching_item {
+                    if item.status == DownloadStatus::Completed {
                         if !p.exists() {
-                            let err_msg = "File not found on disk — it may have been moved or deleted".to_string();
-                            crate::log_error!("OpenFolder: Completed download file missing on disk: {}", path);
+                            let err_msg =
+                                "File not found on disk — it may have been moved or deleted"
+                                    .to_string();
+                            crate::log_error!(
+                                "OpenFolder: Completed download file missing on disk: {}",
+                                path
+                            );
                             item.error = Some(err_msg.clone());
+                            {
+                                let mut d_map = self.downloads.write();
+                                if let Some(d) = d_map.get_mut(&item.id) {
+                                    d.error = Some(err_msg.clone());
+                                }
+                            }
                             let _ = self.db.upsert_download(&item, None);
                             self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
                             return Err(FluxaError::Io(err_msg));
                         }
-                    }
-                }
+                        p.clone()
+                    } else {
+                        let mem_downloaded = self
+                            .downloads
+                            .read()
+                            .get(&item.id)
+                            .map(|d| d.downloaded)
+                            .unwrap_or(0);
+                        let seg_downloaded: u64 = self
+                            .db
+                            .load_segments(&item.id)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|s| s.downloaded)
+                            .sum();
+                        let effective_downloaded =
+                            item.downloaded.max(mem_downloaded).max(seg_downloaded);
+                        let mut check_item = item.clone();
+                        check_item.downloaded = effective_downloaded;
 
-                match crate::post_actions::open_folder(&p).await {
+                        if effective_downloaded > 0 && !self.check_partial_file_exists(&check_item)
+                        {
+                            let err_msg =
+                                "Partial file not found on disk — it may have been deleted"
+                                    .to_string();
+                            crate::log_error!(
+                                "OpenFolder: In-progress download partial file missing on disk: id={}, path={}",
+                                item.id,
+                                path
+                            );
+                            return Err(FluxaError::Io(err_msg));
+                        }
+
+                        let dest_dir = if !item.dir.trim().is_empty() {
+                            std::path::PathBuf::from(item.dir.trim())
+                        } else {
+                            p.parent()
+                                .map(|pp| pp.to_path_buf())
+                                .unwrap_or_else(|| p.clone())
+                        };
+
+                        if !dest_dir.exists() || !dest_dir.is_dir() {
+                            let err_msg = "Destination folder not found on disk".to_string();
+                            crate::log_error!(
+                                "OpenFolder: Destination folder missing on disk: id={}, dir={}",
+                                item.id,
+                                dest_dir.display()
+                            );
+                            return Err(FluxaError::Io(err_msg));
+                        }
+                        dest_dir
+                    }
+                } else {
+                    p.clone()
+                };
+
+                match crate::post_actions::open_folder(&target_to_open).await {
                     Ok(()) => {
-                        crate::log_info!("OpenFolder succeeded for path: {}", path);
+                        crate::log_info!(
+                            "OpenFolder succeeded for path: {}",
+                            target_to_open.display()
+                        );
                         Ok(serde_json::json!({ "ok": true }))
                     }
                     Err(e) => {
-                        crate::log_error!("OpenFolder failed for path '{}': {e}", path);
+                        crate::log_error!(
+                            "OpenFolder failed for path '{}': {e}",
+                            target_to_open.display()
+                        );
                         Err(e)
                     }
                 }
@@ -3715,12 +3800,22 @@ impl CoreManager {
                     };
                     if let Some(mut item) = matching_item {
                         if !p.exists() {
-                            let err_msg = "File not found on disk — it may have been moved or deleted".to_string();
-                            crate::log_error!("OpenFile: Completed download file missing on disk: {}", path);
-                            item.error = Some(err_msg.clone());
-                            let _ = self.db.upsert_download(&item, None);
-                            self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
-                            return Err(FluxaError::Io(err_msg));
+                            if item.status == DownloadStatus::Completed {
+                                let err_msg = "File not found on disk — it may have been moved or deleted".to_string();
+                                crate::log_error!("OpenFile: Completed download file missing on disk: {}", path);
+                                item.error = Some(err_msg.clone());
+                                {
+                                    let mut d_map = self.downloads.write();
+                                    if let Some(d) = d_map.get_mut(&item.id) {
+                                        d.error = Some(err_msg.clone());
+                                    }
+                                }
+                                let _ = self.db.upsert_download(&item, None);
+                                self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                                return Err(FluxaError::Io(err_msg));
+                            } else {
+                                return Err(FluxaError::Io("Download is not yet completed".to_string()));
+                            }
                         }
                     }
                 }
