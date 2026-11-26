@@ -554,10 +554,18 @@ where
         StreamResumeMeta::default()
     };
 
-    let mut out_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ts_temp)?;
+    let mut out_file = if meta.completed_segments == 0 {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&ts_temp)?
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ts_temp)?
+    };
 
     let mut total_bytes = meta.downloaded_bytes;
 
@@ -706,10 +714,18 @@ where
         StreamResumeMeta::default()
     };
 
-    let mut out_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&m4s_temp)?;
+    let mut out_file = if meta.completed_segments == 0 {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&m4s_temp)?
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&m4s_temp)?
+    };
 
     let mut total_bytes = meta.downloaded_bytes;
 

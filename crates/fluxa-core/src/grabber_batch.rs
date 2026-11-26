@@ -436,12 +436,21 @@ pub fn write_backup_file(path: &Path, archive: &FluxaBackupArchive) -> FluxaResu
     Ok(())
 }
 
-/// Reads and decompresses a `.fluxabak` single-file backup.
+/// Maximum allowed decompressed `.fluxabak` JSON size (64 MiB) to prevent gzip-bomb OOM.
+pub const MAX_BACKUP_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads and decompresses a `.fluxabak` single-file backup with a 64 MiB decompressed cap.
 pub fn read_backup_file(path: &Path) -> FluxaResult<FluxaBackupArchive> {
     let file = File::open(path)?;
-    let mut decoder = GzDecoder::new(file);
+    let decoder = GzDecoder::new(file);
+    let mut limited = decoder.take(MAX_BACKUP_DECOMPRESSED_BYTES + 1);
     let mut json_bytes = Vec::new();
-    decoder.read_to_end(&mut json_bytes)?;
+    limited.read_to_end(&mut json_bytes)?;
+    if (json_bytes.len() as u64) > MAX_BACKUP_DECOMPRESSED_BYTES {
+        return Err(FluxaError::SecurityViolation(format!(
+            "Backup archive exceeds maximum decompressed size of {MAX_BACKUP_DECOMPRESSED_BYTES} bytes"
+        )));
+    }
     serde_json::from_slice(&json_bytes).map_err(|e| FluxaError::Protocol(e.to_string()))
 }
 

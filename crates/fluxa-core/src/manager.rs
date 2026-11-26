@@ -2832,14 +2832,14 @@ impl CoreManager {
 
         if item.kind == DownloadKind::Hls {
             let ts_temp = final_path.with_extension("fluxa-hls.ts");
-            let meta_temp = final_path.with_extension("fluxa-hls.json");
-            return ts_temp.exists() || meta_temp.exists();
+            let meta_temp = final_path.with_extension("fluxa-hls.meta");
+            return ts_temp.exists() && meta_temp.exists();
         }
 
         if item.kind == DownloadKind::Dash {
             let m4s_temp = final_path.with_extension("fluxa-dash-video.m4s");
-            let meta_temp = final_path.with_extension("fluxa-dash.json");
-            return m4s_temp.exists() || meta_temp.exists();
+            let meta_temp = final_path.with_extension("fluxa-dash.meta");
+            return m4s_temp.exists() && meta_temp.exists();
         }
 
         if item.kind == DownloadKind::YtDlp
@@ -2890,7 +2890,17 @@ impl CoreManager {
         }
     }
 
-    pub async fn restart_download(self: &Arc<Self>, id: &DownloadId) -> FluxaResult<()> {
+    fn is_safe_single_filename(file_name: &str) -> bool {
+        let trimmed = file_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut comps = std::path::Path::new(trimmed).components();
+        matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+    }
+
+    /// Cancels an active worker and waits up to 3 seconds for it to drop file handles and exit.
+    async fn stop_and_await_worker(&self, id: &DownloadId) {
         {
             let mut controls = self.active_controls.lock();
             if let Some(worker) = controls.get_mut(id) {
@@ -2899,11 +2909,59 @@ impl CoreManager {
                 worker.ctrl.cancel();
             }
         }
-
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while self.active_controls.lock().contains_key(id) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    fn cleanup_partial_artifacts(&self, d: &DownloadItem) {
+        let safe_name = Self::is_safe_single_filename(&d.file_name);
+        if safe_name {
+            let full = PathBuf::from(&d.dir).join(&d.file_name);
+            let part = fluxa_engine::part_file_path(&full);
+            let _ = std::fs::remove_file(part);
+            let _ = std::fs::remove_file(full.with_extension("fluxa-hls.ts"));
+            let _ = std::fs::remove_file(full.with_extension("fluxa-hls.meta"));
+            let _ = std::fs::remove_file(full.with_extension("fluxa-dash.meta"));
+            let _ = std::fs::remove_file(full.with_extension("fluxa-dash-video.m4s"));
+            let _ = std::fs::remove_file(full.with_extension("fluxa-dash-audio.m4s"));
+
+            if d.kind == DownloadKind::YtDlp
+                || d.media_type.as_deref() == Some("ytdlp")
+                || d.media_format_id.is_some()
+            {
+                let dir = std::path::Path::new(&d.dir);
+                if dir.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(dir) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if name.starts_with(&d.file_name) && name.contains(".part") {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(settings) = self.db.load_settings() {
+            let temp_dir = self.resolve_temp_dir(&settings);
+            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.id)));
+            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.id)));
+            if safe_name {
+                let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.file_name)));
+                let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.file_name)));
+                let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.ts", d.file_name)));
+                let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.meta", d.file_name)));
+                let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash-video.m4s", d.file_name)));
+                let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash.meta", d.file_name)));
+            }
+        }
+    }
+
+    pub async fn restart_download(self: &Arc<Self>, id: &DownloadId) -> FluxaResult<()> {
+        self.stop_and_await_worker(id).await;
 
         let mut item = match self.db.list_downloads()?.into_iter().find(|d| &d.id == id) {
             Some(it) => it,
@@ -2912,12 +2970,25 @@ impl CoreManager {
 
         if item.kind == DownloadKind::Torrent || item.kind == DownloadKind::Magnet {
             if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&item.url) {
-                let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, false).await;
+                let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, true).await;
             } else if std::path::Path::new(&item.url).exists() {
                 if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&item.url)) {
-                    let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, false).await;
+                    let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, true).await;
                 }
             }
+            if Self::is_safe_single_filename(&item.file_name) {
+                let dir_path = PathBuf::from(&item.dir);
+                let target = dir_path.join(&item.file_name);
+                if target != dir_path && target.parent() == Some(dir_path.as_path()) {
+                    if let Err(e) = std::fs::remove_dir_all(&target) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            let _ = std::fs::remove_file(&target);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.cleanup_partial_artifacts(&item);
         }
 
         let _ = self.db.delete_segments(id);
@@ -2967,15 +3038,11 @@ impl CoreManager {
 
     pub async fn delete_download(&self, id: &DownloadId, delete_file_on_disk: bool) -> FluxaResult<()> {
         self.mark_cancelled_or_deleted(id);
-        {
-            let mut controls = self.active_controls.lock();
-            if let Some(w) = controls.get_mut(id) {
-                w.stopping = true;
-                w.ctrl.cancel();
-            }
-        }
+        self.stop_and_await_worker(id).await;
         self.batcher.remove_download(id);
         if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| &x.id == id) {
+            let safe_name = Self::is_safe_single_filename(&d.file_name);
+            let dir_path = PathBuf::from(&d.dir);
             if d.kind == DownloadKind::Torrent || d.kind == DownloadKind::Magnet {
                 if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&d.url) {
                     let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, delete_file_on_disk).await;
@@ -2984,40 +3051,23 @@ impl CoreManager {
                         let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, delete_file_on_disk).await;
                     }
                 }
-                if delete_file_on_disk {
-                    let subfolder = PathBuf::from(&d.dir).join(&d.file_name);
-                    if let Err(e) = std::fs::remove_dir_all(&subfolder) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            let _ = std::fs::remove_file(&subfolder);
+                if delete_file_on_disk && safe_name {
+                    let subfolder = dir_path.join(&d.file_name);
+                    if subfolder != dir_path && subfolder.parent() == Some(dir_path.as_path()) {
+                        if let Err(e) = std::fs::remove_dir_all(&subfolder) {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                let _ = std::fs::remove_file(&subfolder);
+                            }
                         }
                     }
                     let _ = std::fs::remove_file(self.data_dir.join("torrents").join(format!("{id}.torrent")));
                 }
             } else {
-                let full = PathBuf::from(&d.dir).join(&d.file_name);
-                let part = fluxa_engine::part_file_path(&full);
-                let _ = std::fs::remove_file(part);
-                let _ = std::fs::remove_file(full.with_extension("fluxa-hls.ts"));
-                let _ = std::fs::remove_file(full.with_extension("fluxa-hls.meta"));
-                let _ = std::fs::remove_file(full.with_extension("fluxa-dash.meta"));
-                let _ = std::fs::remove_file(full.with_extension("fluxa-dash-video.m4s"));
-                let _ = std::fs::remove_file(full.with_extension("fluxa-dash-audio.m4s"));
-                if let Ok(settings) = self.db.load_settings() {
-                    let temp_dir = self.resolve_temp_dir(&settings);
-                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.id)));
-                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.id)));
-                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.file_name)));
-                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.file_name)));
-                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.ts", d.file_name)));
-                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.meta", d.file_name)));
-                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash-video.m4s", d.file_name)));
-                    let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash.meta", d.file_name)));
-                }
-                if delete_file_on_disk {
-                    if let Err(e) = std::fs::remove_file(&full) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            let _ = std::fs::remove_dir_all(&full);
-                        }
+                self.cleanup_partial_artifacts(&d);
+                if delete_file_on_disk && safe_name {
+                    let full = dir_path.join(&d.file_name);
+                    if full != dir_path && full.parent() == Some(dir_path.as_path()) && full.is_file() {
+                        let _ = std::fs::remove_file(&full);
                     }
                 }
             }
@@ -3228,48 +3278,31 @@ impl CoreManager {
                 delete_partial_file,
             } => {
                 self.mark_cancelled_or_deleted(&id);
-                {
-                    let mut controls = self.active_controls.lock();
-                    if let Some(w) = controls.get_mut(&id) {
-                        w.stopping = true;
-                        w.ctrl.cancel();
-                    }
-                }
+                self.stop_and_await_worker(&id).await;
                 self.batcher.remove_download(&id);
                 if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
                     if d.kind == DownloadKind::Torrent || d.kind == DownloadKind::Magnet {
                         if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&d.url) {
-                            let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, true).await;
+                            let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, delete_partial_file).await;
                         } else if std::path::Path::new(&d.url).exists() {
                             if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&d.url)) {
-                                let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, true).await;
+                                let _ = self.torrent_mgr.delete_torrent_by_hash(&meta.info_hash_hex, delete_partial_file).await;
                             }
                         }
-                        if delete_partial_file {
-                            let subfolder = PathBuf::from(&d.dir).join(&d.file_name);
-                            let _ = std::fs::remove_dir_all(subfolder);
+                        if delete_partial_file && Self::is_safe_single_filename(&d.file_name) {
+                            let dir_path = PathBuf::from(&d.dir);
+                            let subfolder = dir_path.join(&d.file_name);
+                            if subfolder != dir_path && subfolder.parent() == Some(dir_path.as_path()) {
+                                if let Err(e) = std::fs::remove_dir_all(&subfolder) {
+                                    if e.kind() != std::io::ErrorKind::NotFound {
+                                        let _ = std::fs::remove_file(&subfolder);
+                                    }
+                                }
+                            }
                             let _ = std::fs::remove_file(self.data_dir.join("torrents").join(format!("{id}.torrent")));
                         }
                     } else if delete_partial_file {
-                        let target = PathBuf::from(&d.dir).join(&d.file_name);
-                        let part = fluxa_engine::part_file_path(&target);
-                        let _ = std::fs::remove_file(part);
-                        let _ = std::fs::remove_file(target.with_extension("fluxa-hls.ts"));
-                        let _ = std::fs::remove_file(target.with_extension("fluxa-hls.meta"));
-                        let _ = std::fs::remove_file(target.with_extension("fluxa-dash.meta"));
-                        let _ = std::fs::remove_file(target.with_extension("fluxa-dash-video.m4s"));
-                        let _ = std::fs::remove_file(target.with_extension("fluxa-dash-audio.m4s"));
-                        if let Ok(settings) = self.db.load_settings() {
-                            let temp_dir = self.resolve_temp_dir(&settings);
-                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.id)));
-                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.id)));
-                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa.part", d.file_name)));
-                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-part", d.file_name)));
-                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.ts", d.file_name)));
-                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-hls.meta", d.file_name)));
-                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash-video.m4s", d.file_name)));
-                            let _ = std::fs::remove_file(temp_dir.join(format!("{}.fluxa-dash.meta", d.file_name)));
-                        }
+                        self.cleanup_partial_artifacts(&d);
                     }
                 }
                 self.downloads.write().remove(&id);
@@ -3621,7 +3654,19 @@ impl CoreManager {
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::ImportBackup { source_path } => {
-                let archive = read_backup_file(std::path::Path::new(&source_path))?;
+                let mut archive = read_backup_file(std::path::Path::new(&source_path))?;
+                // Sanitize imported command-execution settings & actions to prevent untrusted
+                // backup archives from persisting arbitrary shell commands.
+                if !archive.settings.antivirus_command.trim().is_empty() {
+                    archive.settings.antivirus_command.clear();
+                    archive.settings.antivirus_enabled = false;
+                }
+                if matches!(
+                    archive.settings.default_post_queue_action,
+                    FinishScheduleAction::RunCommand(_)
+                ) {
+                    archive.settings.default_post_queue_action = FinishScheduleAction::None;
+                }
                 self.db.save_settings(&archive.settings)?;
                 for cat in archive.categories {
                     self.db.upsert_category(&cat)?;
@@ -3629,13 +3674,20 @@ impl CoreManager {
                 for q in archive.queues {
                     self.db.upsert_queue(&q)?;
                 }
-                for s in archive.schedules {
+                for mut s in archive.schedules {
+                    if matches!(s.action_on_finish, FinishScheduleAction::RunCommand(_)) {
+                        s.action_on_finish = FinishScheduleAction::None;
+                    }
                     self.db.upsert_schedule(&s)?;
                 }
                 for r in archive.site_rules {
                     self.db.upsert_site_rule(&r)?;
                 }
-                for d in archive.downloads {
+                for mut d in archive.downloads {
+                    d.file_name = fluxa_engine::sanitize_windows_filename(&d.file_name);
+                    if matches!(d.post_action, fluxa_common::PostDownloadAction::RunCommand(_)) {
+                        d.post_action = fluxa_common::PostDownloadAction::None;
+                    }
                     self.db.upsert_download(&d, None)?;
                 }
                 Ok(serde_json::to_value(self.get_initial_state()?).unwrap())
