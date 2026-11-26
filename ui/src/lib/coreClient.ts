@@ -979,6 +979,41 @@ export class MockCoreClient implements CoreClient {
         return results as CoreCommandMap[K]['result'];
       }
 
+      case 'import_external_urls': {
+        const { format, content } = payload as { format: string; content: string };
+        const fmt = (format || 'txt').toLowerCase();
+        const urls: string[] = [];
+        if (fmt === 'json') {
+          try {
+            const parsed = JSON.parse(content);
+            const list = Array.isArray(parsed)
+              ? parsed
+              : Array.isArray(parsed?.downloads)
+              ? parsed.downloads
+              : Array.isArray(parsed?.urls)
+              ? parsed.urls
+              : [];
+            for (const entry of list) {
+              const u = typeof entry === 'string' ? entry : typeof entry?.url === 'string' ? entry.url : '';
+              if (/^(https?|ftp):\/\/|^magnet:/i.test(u.trim())) {
+                urls.push(u.trim());
+              }
+            }
+          } catch {
+            throw new Error('Invalid JSON import file');
+          }
+        } else {
+          for (const rawLine of (content || '').split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith('#') || line === '<' || line === '>') continue;
+            if (/^(https?|ftp):\/\/|^magnet:/i.test(line)) {
+              urls.push(line);
+            }
+          }
+        }
+        return urls as CoreCommandMap[K]['result'];
+      }
+
       case 'preview_site_grabber': {
         const req = payload as import('./types.gen').SiteGrabberRequest;
         let origin = 'https://example.com';
@@ -1140,10 +1175,10 @@ export class MockCoreClient implements CoreClient {
   }
 
   private expandPattern(pattern: string): string[] {
-    const match = pattern.match(/\[(\d+)-(\d+)\]/);
-    if (match) {
-      const startStr = match[1];
-      const endStr = match[2];
+    const numMatch = pattern.match(/\[(\d+)-(\d+)\]/);
+    if (numMatch) {
+      const startStr = numMatch[1];
+      const endStr = numMatch[2];
       const start = parseInt(startStr, 10);
       const end = parseInt(endStr, 10);
       const pad = startStr.length;
@@ -1151,7 +1186,18 @@ export class MockCoreClient implements CoreClient {
       const step = start <= end ? 1 : -1;
       for (let i = start; start <= end ? i <= end : i >= end; i += step) {
         const numStr = String(i).padStart(pad, '0');
-        results.push(pattern.replace(match[0], numStr));
+        results.push(pattern.replace(numMatch[0], numStr));
+      }
+      return results;
+    }
+    const alphaMatch = pattern.match(/\[([a-zA-Z])-([a-zA-Z])\]/);
+    if (alphaMatch) {
+      const start = alphaMatch[1].charCodeAt(0);
+      const end = alphaMatch[2].charCodeAt(0);
+      const results: string[] = [];
+      const step = start <= end ? 1 : -1;
+      for (let c = start; start <= end ? c <= end : c >= end; c += step) {
+        results.push(pattern.replace(alphaMatch[0], String.fromCharCode(c)));
       }
       return results;
     }

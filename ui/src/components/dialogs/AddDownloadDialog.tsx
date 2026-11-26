@@ -100,10 +100,12 @@ export const AddDownloadDialog: React.FC = () => {
   const [mediaType, setMediaType] = useState<string | null>(null);
   const [torrentBytesB64, setTorrentBytesB64] = useState<string | null>(null);
 
-  // Batch pattern state
+  // Batch pattern & file import state
   const [batchPattern, setBatchPattern] = useState('');
   const [expandedUrls, setExpandedUrls] = useState<string[]>([]);
   const [expanding, setExpanding] = useState(false);
+  const [importSourceLabel, setImportSourceLabel] = useState<string | null>(null);
+  const [batchError, setBatchError] = useState<string | null>(null);
 
   // Submitting
   const [submitting, setSubmitting] = useState(false);
@@ -372,11 +374,13 @@ export const AddDownloadDialog: React.FC = () => {
 
     setSubmitting(true);
     setProbeError(null);
+    setBatchError(null);
     try {
       const requests: AddDownloadRequest[] = expandedUrls.map((u) => ({
         url: u,
         dir: destinationDir || undefined,
         category_id: categoryId || undefined,
+        queue_id: queueId || undefined,
         max_connections: connections,
         start_mode: startMode,
       }));
@@ -385,9 +389,38 @@ export const AddDownloadDialog: React.FC = () => {
       handleClose();
     } catch (err) {
       console.error('[AddDownloadDialog] Batch error:', err);
-      setProbeError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setProbeError(msg);
+      setBatchError(msg);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleImportBatchFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setBatchError(null);
+    setExpanding(true);
+    try {
+      const content = await file.text();
+      const ext = file.name.split('.').pop()?.toLowerCase() || 'txt';
+      const format = ext === 'ef2' || ext === 'json' ? ext : 'txt';
+      const imported = await coreClient.dispatch('import_external_urls', { format, content });
+      const list = Array.isArray(imported) ? imported : [];
+      if (list.length === 0) {
+        setBatchError(`No valid download URLs found in ${file.name}.`);
+      } else {
+        setExpandedUrls(list);
+        setImportSourceLabel(`Imported from ${file.name}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBatchError(msg || 'Failed to import URLs from file.');
+    } finally {
+      setExpanding(false);
     }
   };
 
@@ -405,6 +438,8 @@ export const AddDownloadDialog: React.FC = () => {
     setTorrentBytesB64(null);
     setBatchPattern('');
     setExpandedUrls([]);
+    setImportSourceLabel(null);
+    setBatchError(null);
     setExpectedChecksum('');
   };
 
@@ -908,23 +943,29 @@ export const AddDownloadDialog: React.FC = () => {
             </div>
           </form>
         ) : (
-          /* Tab 2: Batch Pattern */
+          /* Tab 2: Batch Pattern & File Import */
           <form onSubmit={handleSubmitBatch} className="p-5 flex flex-col gap-4">
             <div>
-              <label className="block text-xs font-medium text-content-secondary mb-1">
+              <label htmlFor="batch-pattern-input" className="block text-xs font-medium text-content-secondary mb-1">
                 Batch Pattern Expression
               </label>
               <div className="flex gap-2">
                 <input
+                  id="batch-pattern-input"
+                  data-testid="batch-pattern-input"
                   type="text"
-                  required
                   value={batchPattern}
-                  onChange={(e) => setBatchPattern(e.target.value)}
+                  onChange={(e) => {
+                    setBatchPattern(e.target.value);
+                    setImportSourceLabel(null);
+                    setBatchError(null);
+                  }}
                   placeholder="https://example.com/gallery/img[001-050].jpg"
                   className="flex-1 glass-input text-xs font-mono"
                 />
                 <button
                   type="button"
+                  data-testid="batch-expand-btn"
                   onClick={handleExpandPattern}
                   disabled={expanding || !batchPattern.trim()}
                   className="glass-btn h-9 px-3 text-xs text-content-primary font-medium shrink-0 disabled:opacity-50"
@@ -938,14 +979,111 @@ export const AddDownloadDialog: React.FC = () => {
               </p>
             </div>
 
+            {/* File Import (.ef2 / .json / .txt) */}
+            <div className="flex items-center justify-between gap-2 p-2.5 rounded-control bg-surface border border-border">
+              <div className="text-xs">
+                <div className="font-medium text-content-primary">Import URL List</div>
+                <div className="text-[11px] text-content-muted">
+                  Load links from IDM <code className="font-mono">.ef2</code>, <code className="font-mono">.json</code>, or <code className="font-mono">.txt</code> files
+                </div>
+              </div>
+              <label className="glass-btn h-8 px-3 text-xs font-medium text-content-primary cursor-pointer inline-flex items-center gap-1.5 shrink-0">
+                <FileUp className="w-3.5 h-3.5 text-accent-primary" />
+                <span>Import File</span>
+                <input
+                  type="file"
+                  accept=".ef2,.json,.txt,text/plain,application/json"
+                  data-testid="batch-import-file-input"
+                  onChange={handleImportBatchFile}
+                  className="sr-only"
+                />
+              </label>
+            </div>
+
+            {batchError && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 px-3 py-2 rounded-control border border-status-error/40 bg-status-error/10 text-status-error text-xs"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{batchError}</span>
+              </div>
+            )}
+
+            {/* Destination folder & target queue for batch */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="batch-save-dir" className="block text-xs font-medium text-content-secondary mb-1">
+                  Save To Folder
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    id="batch-save-dir"
+                    type="text"
+                    value={destinationDir}
+                    onChange={(e) => setDestinationDir(e.target.value)}
+                    placeholder="Default download directory"
+                    className="flex-1 glass-input text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await coreClient.pickDirectory();
+                      if (picked) setDestinationDir(picked);
+                    }}
+                    title="Browse folder"
+                    aria-label="Browse folder"
+                    className="glass-btn h-9 w-9 p-0 shrink-0 text-content-secondary hover:text-content-primary"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="batch-queue-select" className="block text-xs font-medium text-content-secondary mb-1">
+                  Target Queue
+                </label>
+                <select
+                  id="batch-queue-select"
+                  data-testid="batch-queue-select"
+                  value={queueId || 'main'}
+                  onChange={(e) => setQueueId(e.target.value)}
+                  className="w-full glass-input text-xs bg-surface text-content-primary"
+                >
+                  {queues.length > 0 ? (
+                    queues.map((q) => (
+                      <option key={q.id} value={q.id} className="bg-base text-content-primary">
+                        {q.name}
+                      </option>
+                    ))
+                  ) : (
+                    <option value="main" className="bg-base text-content-primary">
+                      Main Queue
+                    </option>
+                  )}
+                </select>
+              </div>
+            </div>
+
             {expandedUrls.length > 0 && (
               <div>
                 <div className="flex items-center justify-between text-xs mb-1.5">
-                  <span className="font-medium text-content-primary">
-                    Generated URLs ({expandedUrls.length} items)
+                  <span className="font-medium text-content-primary" data-testid="batch-preview-count">
+                    {importSourceLabel ? `${importSourceLabel} (${expandedUrls.length} items)` : `Generated URLs (${expandedUrls.length} items)`}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExpandedUrls([]);
+                      setImportSourceLabel(null);
+                    }}
+                    className="text-[11px] text-content-muted hover:text-content-primary"
+                  >
+                    Clear
+                  </button>
                 </div>
-                <div className="glass-panel rounded-control p-2 max-h-48 overflow-y-auto text-xs font-mono text-content-muted space-y-1">
+                <div className="glass-panel rounded-control p-2 max-h-40 overflow-y-auto text-xs font-mono text-content-muted space-y-1">
                   {expandedUrls.map((u, i) => (
                     <div key={i} className="truncate hover:text-content-primary">
                       {i + 1}. {u}
@@ -965,6 +1103,7 @@ export const AddDownloadDialog: React.FC = () => {
               </button>
               <button
                 type="submit"
+                data-testid="batch-submit-btn"
                 disabled={submitting || expandedUrls.length === 0}
                 className="gradient-btn h-9 px-5 text-xs font-semibold rounded-control disabled:opacity-50"
               >
