@@ -273,10 +273,11 @@ where
     loop {
         if is_paused() {
             let _ = session_mgr.pause_torrent(&handle).await;
+            let _ = session_mgr.delete_torrent(&handle, false).await;
             return Err(FluxaError::Cancelled);
         }
         if is_cancelled() {
-            let _ = session_mgr.delete_torrent(&handle, true).await;
+            let _ = session_mgr.delete_torrent(&handle, false).await;
             return Err(FluxaError::Cancelled);
         }
 
@@ -441,7 +442,7 @@ pub fn parse_torrent_file(path: &Path) -> FluxaResult<TorrentMeta> {
 
 /// Parses a `.torrent` file and computes its exact SHA-1 `info_hash`.
 pub fn parse_torrent_bytes(raw: &[u8]) -> FluxaResult<TorrentMeta> {
-    let (val, _, info_slice) = parse_bencode_item(raw, 0, true)?;
+    let (val, _, info_slice) = parse_bencode_item(raw, 0, true, 0)?;
     let root = val
         .as_dict()
         .ok_or_else(|| FluxaError::Protocol("Torrent root must be a Bencode dictionary".into()))?;
@@ -570,11 +571,19 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> FluxaResult<TorrentMeta> {
     })
 }
 
+const MAX_BENCODE_DEPTH: usize = 64;
+
 fn parse_bencode_item(
     buf: &[u8],
     pos: usize,
     capture_info: bool,
+    depth: usize,
 ) -> FluxaResult<(BencodeValue, usize, Option<&[u8]>)> {
+    if depth > MAX_BENCODE_DEPTH {
+        return Err(FluxaError::Protocol(
+            "Bencode nesting depth exceeded".into(),
+        ));
+    }
     if pos >= buf.len() {
         return Err(FluxaError::Protocol("Unexpected EOF in Bencode".into()));
     }
@@ -598,7 +607,7 @@ fn parse_bencode_item(
             let mut items = Vec::new();
             let mut captured = None;
             while cur < buf.len() && buf[cur] != b'e' {
-                let (v, next, cap) = parse_bencode_item(buf, cur, false)?;
+                let (v, next, cap) = parse_bencode_item(buf, cur, false, depth + 1)?;
                 if cap.is_some() {
                     captured = cap;
                 }
@@ -615,12 +624,13 @@ fn parse_bencode_item(
             let mut map = BTreeMap::new();
             let mut captured = None;
             while cur < buf.len() && buf[cur] != b'e' {
-                let (k_val, val_start, _) = parse_bencode_item(buf, cur, false)?;
+                let (k_val, val_start, _) = parse_bencode_item(buf, cur, false, depth + 1)?;
                 let BencodeValue::Bytes(key_bytes) = k_val else {
                     return Err(FluxaError::Protocol("Bencode dict key must be bytes".into()));
                 };
                 let is_info_key = capture_info && key_bytes.as_slice() == b"info";
-                let (v_val, next, inner_cap) = parse_bencode_item(buf, val_start, false)?;
+                let (v_val, next, inner_cap) =
+                    parse_bencode_item(buf, val_start, false, depth + 1)?;
                 if is_info_key {
                     captured = Some(&buf[val_start..next]);
                 } else if inner_cap.is_some() {
