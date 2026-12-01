@@ -13,7 +13,7 @@ use crate::downloader::JobControlHandle;
 use crate::limiter::HierarchicalLimiter;
 use crate::storage_io::{part_file_path, PositionalFileWriter};
 
-/// Redacts sensitive passwords in FTP/FTPS URLs for logging and display.
+/// Redacts sensitive passwords in HTTP/HTTPS/FTP/FTPS/SFTP URLs for logging, backups, and display.
 pub fn redact_ftp_credentials(url_str: &str) -> String {
     if let Ok(mut parsed) = Url::parse(url_str) {
         if parsed.password().is_some() {
@@ -62,16 +62,25 @@ where
         .host_str()
         .ok_or_else(|| FluxaError::InvalidUrl("Missing FTP host".into()))?;
     let port = parsed.port().unwrap_or(21);
-    let user = if parsed.username().is_empty() {
+    let raw_user = if parsed.username().is_empty() {
         "anonymous"
     } else {
         parsed.username()
     };
-    let pass = parsed.password().unwrap_or("anonymous@fluxa.local");
+    let raw_pass = parsed.password().unwrap_or("anonymous@fluxa.local");
     let remote_path = parsed.path();
 
+    let user = percent_encoding::percent_decode_str(raw_user).decode_utf8_lossy();
+    let pass = percent_encoding::percent_decode_str(raw_pass).decode_utf8_lossy();
+
     // Prevent FTP CRLF command injection in credentials or path (raw or percent-encoded)
-    for (field, val) in [("username", user), ("password", pass), ("path", remote_path)] {
+    for (field, val) in [
+        ("username", raw_user),
+        ("username", user.as_ref()),
+        ("password", raw_pass),
+        ("password", pass.as_ref()),
+        ("path", remote_path),
+    ] {
         let lower = val.to_ascii_lowercase();
         if val.contains('\r')
             || val.contains('\n')

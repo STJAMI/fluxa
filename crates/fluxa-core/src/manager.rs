@@ -2320,6 +2320,15 @@ impl CoreManager {
                     }
                 }
 
+                if settings.write_mark_of_the_web && final_path.is_file() {
+                    let motw_url = item.final_url.as_deref().unwrap_or(&item.url);
+                    let _ = fluxa_engine::write_mark_of_the_web(
+                        &final_path,
+                        motw_url,
+                        item.referer.as_deref(),
+                    );
+                }
+
                 match execute_post_download_action(
                     &item.post_action,
                     &final_path,
@@ -2329,6 +2338,17 @@ impl CoreManager {
                 .await
                 {
                     Ok(new_path) => {
+                        if settings.write_mark_of_the_web
+                            && new_path != final_path
+                            && new_path.is_file()
+                        {
+                            let motw_url = item.final_url.as_deref().unwrap_or(&item.url);
+                            let _ = fluxa_engine::write_mark_of_the_web(
+                                &new_path,
+                                motw_url,
+                                item.referer.as_deref(),
+                            );
+                        }
                         if let Some(new_name) = new_path.file_name().and_then(|s| s.to_str()) {
                             item.file_name = new_name.to_string();
                         }
@@ -3865,6 +3885,12 @@ impl CoreManager {
                 let mut downloads = self.db.list_downloads()?;
                 for d in &mut downloads {
                     d.url = fluxa_engine::redact_ftp_credentials(&d.url);
+                    if let Some(ref fu) = d.final_url {
+                        d.final_url = Some(fluxa_engine::redact_ftp_credentials(fu));
+                    }
+                    for m in &mut d.mirrors {
+                        *m = fluxa_engine::redact_ftp_credentials(m);
+                    }
                     d.headers.retain(|k, _| {
                         !matches!(
                             k.trim().to_ascii_lowercase().as_str(),
@@ -4073,45 +4099,73 @@ impl CoreManager {
                     }
                 }
             }
-            CoreCommand::OpenFile { path, download_id } => {
-                let p = std::path::PathBuf::from(&path);
-                if let Ok(downloads) = self.db.list_downloads() {
-                    let matching_item = if let Some(ref did) = download_id {
-                        downloads.into_iter().find(|d| &d.id == did)
-                    } else {
-                        downloads.into_iter().find(|d| {
-                            d.status == DownloadStatus::Completed && matches_download_target_path(d, &p)
-                        })
-                    };
-                    if let Some(mut item) = matching_item {
-                        if !p.exists() {
-                            if item.status == DownloadStatus::Completed {
-                                let err_msg = "File not found on disk — it may have been moved or deleted".to_string();
-                                crate::log_error!("OpenFile: Completed download file missing on disk: {}", path);
-                                item.error = Some(err_msg.clone());
-                                {
-                                    let mut d_map = self.downloads.write();
-                                    if let Some(d) = d_map.get_mut(&item.id) {
-                                        d.error = Some(err_msg.clone());
-                                    }
-                                }
-                                let _ = self.db.upsert_download(&item, None);
-                                self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
-                                return Err(FluxaError::Io(err_msg));
-                            } else {
-                                return Err(FluxaError::Io("Download is not yet completed".to_string()));
-                            }
-                        }
-                    }
+            CoreCommand::OpenFile {
+                path: _ignored_caller_path,
+                download_id,
+            } => {
+                let Some(did) = download_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(FluxaError::SecurityViolation(
+                        "OpenFile requires a valid completed download_id".to_string(),
+                    ));
+                };
+
+                let matching_item = self
+                    .db
+                    .list_downloads()?
+                    .into_iter()
+                    .find(|d| d.id == did)
+                    .or_else(|| self.downloads.read().get(did).cloned());
+
+                let Some(mut item) = matching_item else {
+                    return Err(FluxaError::NotFound(format!(
+                        "Download not found for OpenFile: {did}"
+                    )));
+                };
+
+                if item.status != DownloadStatus::Completed {
+                    return Err(FluxaError::Io(
+                        "Download is not yet completed".to_string(),
+                    ));
                 }
 
-                match crate::post_actions::open_file(&p).await {
+                let derived_path = std::path::PathBuf::from(&item.dir).join(&item.file_name);
+                if !derived_path.exists() {
+                    let err_msg =
+                        "File not found on disk — it may have been moved or deleted".to_string();
+                    crate::log_error!(
+                        "OpenFile: Completed download file missing on disk: {}",
+                        derived_path.display()
+                    );
+                    item.error = Some(err_msg.clone());
+                    let _ = self.safe_upsert_download(&item, None);
+                    self.emit_upserted(item);
+                    return Err(FluxaError::Io(err_msg));
+                }
+                if !derived_path.is_file() {
+                    return Err(FluxaError::Io(
+                        "Target is a directory; use Open Folder instead".to_string(),
+                    ));
+                }
+
+                match crate::post_actions::open_file(&derived_path).await {
                     Ok(()) => {
-                        crate::log_info!("OpenFile succeeded for path: {}", path);
+                        crate::log_info!(
+                            "OpenFile succeeded for id={}, path={}",
+                            did,
+                            derived_path.display()
+                        );
                         Ok(serde_json::json!({ "ok": true }))
                     }
                     Err(e) => {
-                        crate::log_error!("OpenFile failed for path '{}': {e}", path);
+                        crate::log_error!(
+                            "OpenFile failed for id={}, path='{}': {e}",
+                            did,
+                            derived_path.display()
+                        );
                         Err(e)
                     }
                 }

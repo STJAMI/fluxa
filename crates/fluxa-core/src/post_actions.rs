@@ -81,6 +81,20 @@ pub fn get_recorded_launches() -> Option<Vec<OsLaunchTarget>> {
     guard.clone()
 }
 
+/// Normalizes a Windows path for Win32 shell/explorer launches, converting
+/// `\\?\UNC\server\share\...` to `\\server\share\...` before stripping `\\?\`.
+pub fn normalize_windows_launch_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let stripped = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(verbatim) = s.strip_prefix(r"\\?\") {
+        verbatim.to_string()
+    } else {
+        s.into_owned()
+    };
+    stripped.replace('/', "\\")
+}
+
 /// Opens a file with the default system application.
 pub async fn open_file(path: &Path) -> FluxaResult<()> {
     if !path.exists() {
@@ -102,34 +116,38 @@ pub async fn open_file(path: &Path) -> FluxaResult<()> {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        let verb: Vec<u16> = std::ffi::OsStr::new("open")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let file_wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let normalized = normalize_windows_launch_path(path);
+        let display_path = path.display().to_string();
+        tokio::task::spawn_blocking(move || {
+            let verb: Vec<u16> = std::ffi::OsStr::new("open")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let file_wide: Vec<u16> = std::ffi::OsStr::new(&normalized)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
 
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                file_wide.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        let code = result as isize;
-        if code <= 32 {
-            return Err(FluxaError::Io(format!(
-                "Failed to open file via ShellExecuteW (code {code}): {}",
-                path.display()
-            )));
-        }
-        Ok(())
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    file_wide.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            let code = result as isize;
+            if code <= 32 {
+                return Err(FluxaError::Io(format!(
+                    "Failed to open file via ShellExecuteW (code {code}): {display_path}"
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| FluxaError::Io(format!("Open file task panicked: {e}")))?
     }
 
     #[cfg(not(windows))]
@@ -147,14 +165,10 @@ pub async fn open_file(path: &Path) -> FluxaResult<()> {
 ///
 /// Windows Explorer requires the syntax `/select,"<path>"` where:
 /// 1. Path separators must be Windows backslashes (`\`).
-/// 2. Verbatim namespace prefixes (`\\?\`) must be stripped.
+/// 2. Verbatim namespace prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``) must be stripped.
 /// 3. Double quotes enclose ONLY the path string, NEVER the `/select,` prefix.
 pub fn build_windows_explorer_select_raw_arg(path: &Path) -> String {
-    let mut s = path.to_string_lossy().to_string();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        s = stripped.to_string();
-    }
-    let normalized = s.replace('/', "\\");
+    let normalized = normalize_windows_launch_path(path);
     format!(r#"/select,"{}""#, normalized)
 }
 
@@ -203,11 +217,7 @@ pub async fn open_folder(path: &Path) -> FluxaResult<()> {
             let raw_arg = build_windows_explorer_select_raw_arg(&target_path);
             cmd.as_std_mut().raw_arg(&raw_arg);
         } else {
-            let mut s = target_path.to_string_lossy().to_string();
-            if let Some(stripped) = s.strip_prefix(r"\\?\") {
-                s = stripped.to_string();
-            }
-            let normalized_dir = s.replace('/', "\\");
+            let normalized_dir = normalize_windows_launch_path(&target_path);
             cmd.arg(&normalized_dir);
         }
         cmd.spawn()

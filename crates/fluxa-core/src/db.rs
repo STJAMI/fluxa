@@ -174,10 +174,14 @@ fn decrypt_headers_from_db(headers: BTreeMap<String, String>) -> BTreeMap<String
 
 fn encrypt_url_password_for_db(raw_url: &str) -> FluxaResult<String> {
     if let Ok(mut parsed) = url::Url::parse(raw_url) {
-        if matches!(parsed.scheme(), "ftp" | "ftps" | "sftp") {
+        if matches!(
+            parsed.scheme(),
+            "http" | "https" | "ftp" | "ftps" | "sftp"
+        ) {
             if let Some(pw) = parsed.password() {
-                if !pw.is_empty() && !pw.starts_with(DPAPI_PREFIX) {
-                    let enc = encrypt_secret_value(pw)?;
+                let decoded = percent_encoding::percent_decode_str(pw).decode_utf8_lossy();
+                if !decoded.is_empty() && !decoded.starts_with(DPAPI_PREFIX) {
+                    let enc = encrypt_secret_value(&decoded)?;
                     let _ = parsed.set_password(Some(&enc));
                     return Ok(parsed.to_string());
                 }
@@ -189,7 +193,10 @@ fn encrypt_url_password_for_db(raw_url: &str) -> FluxaResult<String> {
 
 fn decrypt_url_password_from_db(raw_url: &str) -> String {
     if let Ok(mut parsed) = url::Url::parse(raw_url) {
-        if matches!(parsed.scheme(), "ftp" | "ftps" | "sftp") {
+        if matches!(
+            parsed.scheme(),
+            "http" | "https" | "ftp" | "ftps" | "sftp"
+        ) {
             if let Some(pw) = parsed.password() {
                 let decoded = percent_encoding::percent_decode_str(pw).decode_utf8_lossy();
                 if decoded.starts_with(DPAPI_PREFIX) {
@@ -244,8 +251,12 @@ pub fn dpapi_decrypt_from_hex(hex_str: &str) -> Option<String> {
             }
             return Some(text);
         }
+        None
     }
-    String::from_utf8(raw).ok()
+    #[cfg(not(windows))]
+    {
+        String::from_utf8(raw).ok()
+    }
 }
 
 pub const CURRENT_DB_VERSION: u32 = 2;
@@ -764,10 +775,19 @@ impl StorageDb {
         item: &DownloadItem,
         raw_cookies: Option<&str>,
     ) -> FluxaResult<()> {
-        let mirrors_json = serde_json::to_string(&item.mirrors).unwrap_or_else(|_| "[]".into());
+        let enc_mirrors: Vec<String> = item
+            .mirrors
+            .iter()
+            .map(|m| encrypt_url_password_for_db(m))
+            .collect::<FluxaResult<Vec<String>>>()?;
+        let mirrors_json = serde_json::to_string(&enc_mirrors).unwrap_or_else(|_| "[]".into());
         let enc_headers = encrypt_headers_for_db(&item.headers)?;
         let headers_json = serde_json::to_string(&enc_headers).unwrap_or_else(|_| "{}".into());
         let enc_url = encrypt_url_password_for_db(&item.url)?;
+        let enc_final_url = match item.final_url.as_deref() {
+            Some(u) => Some(encrypt_url_password_for_db(u)?),
+            None => None,
+        };
         let post_json =
             serde_json::to_string(&item.post_action).unwrap_or_else(|_| "{\"type\":\"none\"}".into());
         let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".into());
@@ -834,7 +854,7 @@ impl StorageDb {
             params![
                 item.id,
                 enc_url,
-                item.final_url,
+                enc_final_url,
                 mirrors_json,
                 item.file_name,
                 item.dir,
@@ -990,11 +1010,17 @@ impl StorageDb {
                     _ => StreamMode::Segmented,
                 };
                 let algo_s: Option<String> = r.get(22)?;
+                let raw_final_url: Option<String> = r.get(2)?;
+                let dec_mirrors: Vec<String> = serde_json::from_str::<Vec<String>>(&mirrors_s)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| decrypt_url_password_from_db(&m))
+                    .collect();
                 Ok(DownloadItem {
                     id,
                     url: decrypt_url_password_from_db(&r.get::<_, String>(1)?),
-                    final_url: r.get(2)?,
-                    mirrors: serde_json::from_str(&mirrors_s).unwrap_or_default(),
+                    final_url: raw_final_url.map(|u| decrypt_url_password_from_db(&u)),
+                    mirrors: dec_mirrors,
                     file_name: r.get(4)?,
                     dir: r.get(5)?,
                     size: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),

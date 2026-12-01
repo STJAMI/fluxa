@@ -2538,10 +2538,53 @@ async fn test_open_folder_open_file_and_rename_by_template_post_action() {
     let test_file = tmp.path().join("existing.bin");
     std::fs::write(&test_file, b"data").unwrap();
 
+    let completed_dl = DownloadItem {
+        id: "open-file-completed-1".into(),
+        url: "https://example.com/existing.bin".into(),
+        final_url: None,
+        mirrors: Vec::new(),
+        file_name: "existing.bin".into(),
+        dir: tmp.path().to_str().unwrap().into(),
+        size: Some(4),
+        downloaded: 4,
+        status: DownloadStatus::Completed,
+        kind: fluxa_common::models::DownloadKind::Https,
+        mode: fluxa_common::models::StreamMode::Single,
+        category_id: "other".into(),
+        queue_id: Some("main".into()),
+        max_connections: 4,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: Some(1010),
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: Vec::new(),
+        post_action: Default::default(),
+        tags: Vec::new(),
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: None,
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&completed_dl, None).unwrap();
+
     let res_open_file = mgr
         .handle_command(CoreCommand::OpenFile {
             path: test_file.to_str().unwrap().into(),
-            download_id: None,
+            download_id: Some(completed_dl.id.clone()),
         })
         .await;
     assert!(res_open_file.is_ok(), "OpenFile on existing file must succeed");
