@@ -352,7 +352,7 @@ pub async fn execute_post_download_action(
                     .file_name()
                     .unwrap_or_else(|| std::ffi::OsStr::new("download.bin")),
             );
-            std::fs::rename(file_path, &dest)?;
+            fluxa_engine::move_file_cross_device(file_path, &dest)?;
             Ok(dest)
         }
         PostDownloadAction::RenameByTemplate(tpl) => {

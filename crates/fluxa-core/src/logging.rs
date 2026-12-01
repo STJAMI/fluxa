@@ -7,25 +7,36 @@
 //! - Non-blocking: logs are pushed over an unbounded mpsc channel to a dedicated background thread.
 //! - Zero file I/O on UI thread or async reactors.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::thread;
 
 use chrono::{Datelike, Local, Utc};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 static LOG_TXS: RwLock<Vec<Sender<String>>> = RwLock::new(Vec::new());
+static INITIALIZED_LOG_DIRS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 pub const MAX_LOG_SIZE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
 pub const MAX_ROTATIONS: usize = 5;
 
 /// Initializes the background logger thread writing to `<data_dir>/logs/fluxa.log`.
-/// Safe to call multiple times; if called with a new directory, registers a destination.
+/// Safe to call multiple times; idempotent per `data_dir` so duplicate logger threads are never spawned.
 pub fn init_logging(data_dir: &Path) {
     let logs_dir = data_dir.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
+
+    let canonical_logs_dir = fs::canonicalize(&logs_dir).unwrap_or_else(|_| logs_dir.clone());
+    {
+        let mut guard = INITIALIZED_LOG_DIRS.lock();
+        let set = guard.get_or_insert_with(HashSet::new);
+        if !set.insert(canonical_logs_dir) {
+            return;
+        }
+    }
 
     let (tx, rx) = channel::<String>();
     LOG_TXS.write().push(tx);

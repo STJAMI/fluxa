@@ -261,13 +261,26 @@ pub fn move_file_cross_device(src: &Path, dst: &Path) -> FluxaResult<()> {
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
-            std::fs::copy(src, dst).map_err(|copy_err| {
-                FluxaError::Io(format!(
+            let tmp_dst = PathBuf::from(format!("{}.fluxa-copy-tmp", dst.display()));
+            let _ = std::fs::remove_file(&tmp_dst);
+            if let Err(copy_err) = std::fs::copy(src, &tmp_dst) {
+                let _ = std::fs::remove_file(&tmp_dst);
+                return Err(FluxaError::Io(format!(
                     "Failed to move file across devices from {} to {}: rename ({rename_err}), copy ({copy_err})",
                     src.display(),
                     dst.display()
-                ))
-            })?;
+                )));
+            }
+            if let Ok(f) = File::open(&tmp_dst) {
+                let _ = f.sync_all();
+            }
+            if let Err(final_rename_err) = std::fs::rename(&tmp_dst, dst) {
+                let _ = std::fs::remove_file(&tmp_dst);
+                return Err(FluxaError::Io(format!(
+                    "Failed to finalize cross-device copy to {}: {final_rename_err}",
+                    dst.display()
+                )));
+            }
             let _ = std::fs::remove_file(src);
             Ok(())
         }

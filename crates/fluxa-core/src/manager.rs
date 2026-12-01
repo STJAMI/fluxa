@@ -1341,6 +1341,7 @@ impl CoreManager {
             (gen, ctrl)
         };
 
+        self.batcher.unremove_download(&id);
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             let _ = mgr.execute_download_task(id, gen, ctrl).await;
@@ -2927,26 +2928,44 @@ impl CoreManager {
         }
 
         if item.kind == DownloadKind::Torrent || item.kind == DownloadKind::Magnet {
-            let is_single_file = if item.kind == DownloadKind::Torrent {
+            if item.kind == DownloadKind::Torrent {
                 if let Ok(meta) = fluxa_torrent::parse_torrent_file(std::path::Path::new(&item.url)) {
-                    meta.files.len() == 1
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if is_single_file {
-                return final_path.exists();
-            } else {
-                let out_dir = final_path;
-                if out_dir.is_dir() {
-                    if let Ok(mut entries) = std::fs::read_dir(&out_dir) {
-                        return entries.next().is_some();
+                    if meta.files.len() == 1 {
+                        if final_path.exists() {
+                            return true;
+                        }
+                        if !meta.name.is_empty()
+                            && PathBuf::from(&item.dir).join(&meta.name).exists()
+                        {
+                            return true;
+                        }
+                        if let Some(first) = meta.files.first() {
+                            if PathBuf::from(&item.dir).join(&first.path).exists() {
+                                return true;
+                            }
+                        }
+                        return false;
                     }
                 }
-                return false;
             }
+
+            let mut candidate_dirs = vec![final_path];
+            if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&item.url) {
+                let hash8 = &spec.info_hash_hex[..8.min(spec.info_hash_hex.len())];
+                candidate_dirs.push(PathBuf::from(&item.dir).join(format!("torrent-{hash8}")));
+            }
+            candidate_dirs.push(PathBuf::from(&item.dir).join("magnet-download"));
+
+            for dir_cand in candidate_dirs {
+                if dir_cand.is_dir() {
+                    if let Ok(mut entries) = std::fs::read_dir(&dir_cand) {
+                        if entries.next().is_some() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
 
         if item.kind == DownloadKind::Hls {
@@ -2961,17 +2980,32 @@ impl CoreManager {
             return m4s_temp.exists() && meta_temp.exists();
         }
 
+        let temp_dir = if let Ok(settings) = self.db.load_settings() {
+            self.resolve_temp_dir(&settings)
+        } else {
+            self.data_dir.join("temp")
+        };
+
         if item.kind == DownloadKind::YtDlp
             || item.media_type.as_deref() == Some("ytdlp")
             || item.media_format_id.is_some()
         {
-            let dir = std::path::Path::new(&item.dir);
-            if dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(dir) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if name.starts_with(&item.file_name) && name.contains(".part") {
-                            return true;
+            let stem = std::path::Path::new(&item.file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&item.file_name);
+            for search_dir in [std::path::Path::new(&item.dir), temp_dir.as_path()] {
+                if search_dir.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(search_dir) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            let matches_prefix =
+                                name.starts_with(&item.file_name) || name.starts_with(stem);
+                            let is_partial = name.contains(".part") || name.ends_with(".ytdl");
+                            if matches_prefix && is_partial {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -2983,12 +3017,6 @@ impl CoreManager {
         if part_path.exists() {
             return true;
         }
-
-        let temp_dir = if let Ok(settings) = self.db.load_settings() {
-            self.resolve_temp_dir(&settings)
-        } else {
-            self.data_dir.join("temp")
-        };
         let temp_part_id = temp_dir.join(format!("{}.fluxa.part", item.id));
         let temp_part_id2 = temp_dir.join(format!("{}.fluxa-part", item.id));
         let temp_part_name = temp_dir.join(format!("{}.fluxa.part", item.file_name));
@@ -3050,12 +3078,20 @@ impl CoreManager {
                 || d.media_type.as_deref() == Some("ytdlp")
                 || d.media_format_id.is_some()
             {
+                let stem = std::path::Path::new(&d.file_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&d.file_name);
                 let dir = std::path::Path::new(&d.dir);
                 if dir.is_dir() {
                     if let Ok(entries) = std::fs::read_dir(dir) {
                         for entry in entries.flatten() {
                             let name = entry.file_name().to_string_lossy().to_string();
-                            if name.starts_with(&d.file_name) && name.contains(".part") {
+                            let matches_prefix =
+                                name.starts_with(&d.file_name) || name.starts_with(stem);
+                            let is_partial = name.contains(".part") || name.ends_with(".ytdl");
+                            if matches_prefix && is_partial {
                                 let _ = std::fs::remove_file(entry.path());
                             }
                         }
@@ -3136,6 +3172,7 @@ impl CoreManager {
         }
 
         self.safe_upsert_download(&item, None)?;
+        self.batcher.unremove_download(id);
         self.emit_upserted(item.clone());
         self.batcher.record_diff(ProgressDiff {
             id: id.clone(),
