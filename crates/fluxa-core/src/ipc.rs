@@ -186,36 +186,103 @@ pub fn resolve_native_host_paths(data_dir: &Path) -> (std::path::PathBuf, std::p
     (host_exe_path, manifest_path)
 }
 
-/// Parses a `fluxa://add?url=...&dir=...&referer=...` deep link or CLI invocation into an `AddDownloadRequest`.
-pub fn parse_deep_link_or_cli_url(raw: &str) -> FluxaResult<AddDownloadRequest> {
+/// Action resolved from a `fluxa://` deep link or CLI URL argument.
+#[derive(Debug, Clone)]
+pub enum DeepLinkAction {
+    /// `fluxa://open` — bring the main Fluxa window to the foreground without adding a download.
+    OpenApp,
+    /// `fluxa://add?url=...` — open the Add Download confirmation dialog (`BrowserCaptureRequested`),
+    /// never starting silently and never honoring untrusted `?dir=` overrides.
+    CaptureDialog(AddDownloadRequest),
+    /// Direct CLI URL (`http://`, `https://`, `ftp://`, `magnet:`).
+    DirectCliAdd(AddDownloadRequest),
+}
+
+fn validate_deep_link_target_url(url_str: &str) -> FluxaResult<String> {
+    let trimmed = url_str.trim();
+    if trimmed.is_empty() {
+        return Err(FluxaError::InvalidUrl(
+            "Deep link target URL must not be empty".into(),
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        FluxaError::SecurityViolation(format!("Invalid deep link target URL '{trimmed}': {e}"))
+    })?;
+    match parsed.scheme() {
+        "http" | "https" | "ftp" => {
+            if parsed.host_str().is_none() {
+                return Err(FluxaError::SecurityViolation(format!(
+                    "Deep link target URL missing host: '{trimmed}'"
+                )));
+            }
+            Ok(trimmed.to_string())
+        }
+        "magnet" => Ok(trimmed.to_string()),
+        other => Err(FluxaError::SecurityViolation(format!(
+            "Disallowed deep link target URL scheme '{other}'; only http, https, ftp, and magnet are permitted"
+        ))),
+    }
+}
+
+/// Parses a `fluxa://open` / `fluxa://add?url=...` deep link or raw CLI URL into a typed `DeepLinkAction`.
+pub fn parse_deep_link_action(raw: &str) -> FluxaResult<DeepLinkAction> {
     let trimmed = raw.trim();
     let scheme_prefix = format!("{URL_SCHEME}://");
     if trimmed.to_ascii_lowercase().starts_with(&scheme_prefix) {
         let parsed = Url::parse(trimmed).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
+        let action_host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let action_path = parsed.path().trim_matches('/').to_ascii_lowercase();
+        let action = if !action_host.is_empty() {
+            action_host.as_str()
+        } else {
+            action_path.as_str()
+        };
+
+        if action == "open" {
+            return Ok(DeepLinkAction::OpenApp);
+        }
+        if action != "add" {
+            return Err(FluxaError::InvalidUrl(format!(
+                "Unsupported fluxa:// deep link action '{action}'"
+            )));
+        }
+
         let mut target_url: Option<String> = None;
         let mut file_name: Option<String> = None;
-        let mut dir: Option<String> = None;
         let mut referer: Option<String> = None;
-        let mut start_now = true;
 
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
                 "url" => target_url = Some(v.into_owned()),
-                "name" | "filename" => file_name = Some(v.into_owned()),
-                "dir" => dir = Some(v.into_owned()),
-                "referer" => referer = Some(v.into_owned()),
-                "queue" if v == "1" || v == "true" => start_now = false,
+                "name" | "filename" => {
+                    let candidate = v.trim();
+                    if !candidate.is_empty() {
+                        file_name = Some(fluxa_engine::sanitize_windows_filename(candidate));
+                    }
+                }
+                // Deliberately ignore untrusted `dir` parameter on `fluxa://add` deep links!
+                "dir" => {}
+                "referer" => {
+                    let ref_trimmed = v.trim();
+                    if let Ok(ref_parsed) = Url::parse(ref_trimmed) {
+                        if matches!(ref_parsed.scheme(), "http" | "https") {
+                            referer = Some(ref_trimmed.to_string());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
 
-        let url = target_url
+        let raw_target = target_url
             .ok_or_else(|| FluxaError::InvalidUrl("Deep link missing ?url= parameter".into()))?;
-        return Ok(AddDownloadRequest {
+        let url = validate_deep_link_target_url(&raw_target)?;
+
+        return Ok(DeepLinkAction::CaptureDialog(AddDownloadRequest {
             url,
             mirrors: Vec::new(),
             file_name,
-            dir,
+            dir: None,
             category_id: None,
             queue_id: None,
             max_connections: None,
@@ -230,11 +297,7 @@ pub fn parse_deep_link_or_cli_url(raw: &str) -> FluxaResult<AddDownloadRequest> 
             checksum_algo: None,
             expected_checksum: None,
             conflict_policy: Default::default(),
-            start_mode: if start_now {
-                StartMode::StartNow
-            } else {
-                StartMode::AddToQueue
-            },
+            start_mode: StartMode::AddToQueue,
             post_action: Default::default(),
             media_type: None,
             media_format_id: None,
@@ -247,16 +310,12 @@ pub fn parse_deep_link_or_cli_url(raw: &str) -> FluxaResult<AddDownloadRequest> 
             notes: None,
             page_url: None,
             known_size: None,
-        });
+        }));
     }
 
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("ftp://")
-        || trimmed.starts_with("magnet:")
-    {
-        return Ok(AddDownloadRequest {
-            url: trimmed.to_string(),
+    if let Ok(validated) = validate_deep_link_target_url(trimmed) {
+        return Ok(DeepLinkAction::DirectCliAdd(AddDownloadRequest {
+            url: validated,
             mirrors: Vec::new(),
             file_name: None,
             dir: None,
@@ -287,12 +346,22 @@ pub fn parse_deep_link_or_cli_url(raw: &str) -> FluxaResult<AddDownloadRequest> 
             notes: None,
             page_url: None,
             known_size: None,
-        });
+        }));
     }
 
     Err(FluxaError::InvalidUrl(format!(
         "Unrecognized URL or deep link: {trimmed}"
     )))
+}
+
+/// Parses a `fluxa://add?url=...` deep link or CLI URL argument into an `AddDownloadRequest`.
+pub fn parse_deep_link_or_cli_url(raw: &str) -> FluxaResult<AddDownloadRequest> {
+    match parse_deep_link_action(raw)? {
+        DeepLinkAction::OpenApp => Err(FluxaError::InvalidUrl(
+            "fluxa://open focuses the desktop window and does not carry a download URL".into(),
+        )),
+        DeepLinkAction::CaptureDialog(req) | DeepLinkAction::DirectCliAdd(req) => Ok(req),
+    }
 }
 
 #[derive(Debug, Deserialize)]

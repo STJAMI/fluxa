@@ -182,10 +182,60 @@ pub async fn forward_to_core_over_pipe_path(
         });
     }
 
+    // Passive background notifications (`SniffedMedia`, `GetTabMedia`) must NEVER auto-launch
+    // `fluxa.exe` when the desktop app is not running.
+    if matches!(msg, ExtensionToHostMessage::SniffedMedia(_)) {
+        if let Ok(mut client) = open_pipe_with_busy_retry(pipe_path).await {
+            let mut line =
+                serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
+            line.push('\n');
+            if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
+                let mut reader = BufReader::new(client);
+                let mut resp_line = String::new();
+                if reader.read_line(&mut resp_line).await.is_ok() {
+                    if let Ok(reply) =
+                        serde_json::from_str::<HostToExtensionMessage>(resp_line.trim())
+                    {
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
+        return Ok(HostToExtensionMessage::DownloadAccepted {
+            ok: true,
+            download_id: "ignored_core_offline".into(),
+        });
+    }
+
+    if let ExtensionToHostMessage::GetTabMedia { tab_id } = msg {
+        if let Ok(mut client) = open_pipe_with_busy_retry(pipe_path).await {
+            let mut line =
+                serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
+            line.push('\n');
+            if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
+                let mut reader = BufReader::new(client);
+                let mut resp_line = String::new();
+                if reader.read_line(&mut resp_line).await.is_ok() {
+                    if let Ok(reply) =
+                        serde_json::from_str::<HostToExtensionMessage>(resp_line.trim())
+                    {
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
+        return Ok(HostToExtensionMessage::TabMediaList {
+            ok: true,
+            tab_id: *tab_id,
+            items: Vec::new(),
+        });
+    }
+
+    let spawn_in_background = !matches!(msg, ExtensionToHostMessage::OpenApp);
     let mut pipe = match open_pipe_with_busy_retry(pipe_path).await {
         Ok(client) => client,
         Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND_CODE) => {
-            try_spawn_core_background();
+            try_spawn_core(spawn_in_background);
             let mut connected = None;
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -218,7 +268,7 @@ pub async fn forward_to_core_over_pipe_path(
     Ok(reply)
 }
 
-fn try_spawn_core_background() {
+fn try_spawn_core(background: bool) {
     if let Ok(cur_exe) = std::env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
             // Avoid spawning stale binary if running inside test target directory `deps`
@@ -227,9 +277,11 @@ fn try_spawn_core_background() {
             }
             let core_exe = dir.join("fluxa.exe");
             if core_exe.exists() {
-                let _ = std::process::Command::new(core_exe)
-                    .arg("--background")
-                    .spawn();
+                let mut cmd = std::process::Command::new(core_exe);
+                if background {
+                    cmd.arg("--background");
+                }
+                let _ = cmd.spawn();
             }
         }
     }

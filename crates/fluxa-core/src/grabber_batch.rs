@@ -63,8 +63,12 @@ pub fn expand_batch_pattern(pattern: &str) -> FluxaResult<Vec<String>> {
     } else if let (Some(start_c), Some(end_c)) = (caps.get(3), caps.get(4)) {
         let sc = start_c.as_str().chars().next().unwrap();
         let ec = end_c.as_str().chars().next().unwrap();
-        if (ec as u32) < (sc as u32) || (ec as u32) - (sc as u32) > 26 {
-            return Err(FluxaError::InvalidUrl("Invalid character range".into()));
+        let same_case = (sc.is_ascii_lowercase() && ec.is_ascii_lowercase())
+            || (sc.is_ascii_uppercase() && ec.is_ascii_uppercase());
+        if !same_case || (ec as u32) < (sc as u32) {
+            return Err(FluxaError::InvalidUrl(
+                "Character batch range must be ascending and use matching case (a-z or A-Z)".into(),
+            ));
         }
         for code in (sc as u8)..=(ec as u8) {
             out.push(format!("{prefix}{}{suffix}", code as char));
@@ -609,11 +613,27 @@ pub fn parse_external_import_urls(format: &str, content: &str) -> FluxaResult<Ve
         .collect())
 }
 
+fn is_allowed_external_import_url(raw: &str) -> bool {
+    let t = raw.trim();
+    if !(t.starts_with("http://")
+        || t.starts_with("https://")
+        || t.starts_with("ftp://")
+        || t.starts_with("magnet:"))
+    {
+        return false;
+    }
+    if let Ok(parsed) = Url::parse(t) {
+        matches!(parsed.scheme(), "http" | "https" | "ftp" | "magnet")
+    } else {
+        false
+    }
+}
+
 fn collect_urls_from_json(val: &serde_json::Value, out: &mut Vec<String>) {
     match val {
         serde_json::Value::String(s) => {
-            if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("magnet:") {
-                out.push(s.clone());
+            if is_allowed_external_import_url(s) {
+                out.push(s.trim().to_string());
             }
         }
         serde_json::Value::Array(arr) => {
@@ -623,7 +643,9 @@ fn collect_urls_from_json(val: &serde_json::Value, out: &mut Vec<String>) {
         }
         serde_json::Value::Object(map) => {
             if let Some(serde_json::Value::String(u)) = map.get("url") {
-                out.push(u.clone());
+                if is_allowed_external_import_url(u) {
+                    out.push(u.trim().to_string());
+                }
             } else {
                 for v in map.values() {
                     collect_urls_from_json(v, out);

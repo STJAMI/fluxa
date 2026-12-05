@@ -72,6 +72,8 @@ pub struct CoreManager {
     pub torrent_mgr: Arc<fluxa_torrent::TorrentSessionManager>,
     pub downloads: Arc<parking_lot::RwLock<HashMap<DownloadId, DownloadItem>>>,
     pub peak_speed_bps: Arc<std::sync::atomic::AtomicU64>,
+    focus_tx: broadcast::Sender<()>,
+    focus_requests: std::sync::atomic::AtomicU64,
 }
 
 pub static TICKER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -195,6 +197,7 @@ impl CoreManager {
             None
         };
         let (event_tx, _) = broadcast::channel(512);
+        let (focus_tx, _) = broadcast::channel(32);
         let initial_downloads: HashMap<DownloadId, DownloadItem> = db
             .list_downloads()
             .unwrap_or_default()
@@ -231,6 +234,8 @@ impl CoreManager {
             torrent_mgr: Arc::new(fluxa_torrent::TorrentSessionManager::new(data_dir.join("torrents"))),
             downloads: Arc::new(parking_lot::RwLock::new(initial_downloads)),
             peak_speed_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            focus_tx,
+            focus_requests: std::sync::atomic::AtomicU64::new(0),
         });
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
@@ -694,6 +699,41 @@ impl CoreManager {
 
     pub fn resolve_native_host_paths(&self) -> (PathBuf, PathBuf) {
         crate::ipc::resolve_native_host_paths(&self.data_dir)
+    }
+
+    pub fn subscribe_window_focus(&self) -> broadcast::Receiver<()> {
+        self.focus_tx.subscribe()
+    }
+
+    pub fn request_window_focus(&self) {
+        self.focus_requests.fetch_add(1, Ordering::SeqCst);
+        let _ = self.focus_tx.send(());
+    }
+
+    pub fn focus_request_count(&self) -> u64 {
+        self.focus_requests.load(Ordering::SeqCst)
+    }
+
+    /// Handles a `fluxa://open` / `fluxa://add?...` deep link or direct CLI URL safely:
+    /// - `fluxa://open` requests main window focus without adding a download.
+    /// - `fluxa://add?...` emits `BrowserCaptureRequested` (never silent `StartNow`, ignoring `?dir=`).
+    /// - Direct CLI URLs (`http://`, `https://`, `ftp://`, `magnet:`) add a download directly.
+    pub async fn handle_deep_link_or_cli_arg(self: &Arc<Self>, raw: &str) -> FluxaResult<()> {
+        match crate::ipc::parse_deep_link_action(raw)? {
+            crate::ipc::DeepLinkAction::OpenApp => {
+                self.request_window_focus();
+                Ok(())
+            }
+            crate::ipc::DeepLinkAction::CaptureDialog(req) => {
+                self.request_window_focus();
+                self.emit(CoreEvent::BrowserCaptureRequested(Box::new(req)));
+                Ok(())
+            }
+            crate::ipc::DeepLinkAction::DirectCliAdd(req) => {
+                let _ = self.add_download(req).await?;
+                Ok(())
+            }
+        }
     }
 
     pub fn duplicate_worker_spawns_detected(&self) -> u64 {
@@ -1352,6 +1392,7 @@ impl CoreManager {
 
         if was_authoritative {
             if relaunch {
+                self.in_flight_tasks.lock().remove(id);
                 self.spawn_download_worker(id.clone());
             } else if pump_if_freed {
                 if let Ok(all) = self.db.list_downloads() {
@@ -3428,7 +3469,9 @@ impl CoreManager {
                             .iter()
                             .filter(|d| {
                                 d.queue_id.as_deref() == Some(&q.id)
-                                    && (controls.get(&d.id).is_some_and(|w| !w.stopping)
+                                    && (controls
+                                        .get(&d.id)
+                                        .is_some_and(|w| !w.stopping || w.relaunch_on_exit)
                                         || (d.status == DownloadStatus::Downloading
                                             && !controls.contains_key(&d.id)))
                             })
@@ -3444,33 +3487,50 @@ impl CoreManager {
 
                         if let Some(ref qid) = d.queue_id {
                             let slots = queue_slots.entry(qid.clone()).or_insert(0);
-                            if *slots > 0 && !controls.contains_key(&d.id) {
-                                *slots -= 1;
-                                let gen = self
-                                    .next_worker_generation
-                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                let ctrl = JobControlHandle::new();
-                                controls.insert(
-                                    d.id.clone(),
-                                    ActiveWorker {
-                                        generation: gen,
-                                        ctrl: ctrl.clone(),
-                                        stopping: false,
-                                        relaunch_on_exit: false,
-                                    },
-                                );
-                                d.status = DownloadStatus::Downloading;
-                                let _ = self.db.upsert_download(&d, None);
-                                self.emit_upserted(d.clone());
-                                to_spawn.push((d.id, gen, ctrl));
+                            if *slots > 0 {
+                                if let Some(worker) = controls.get_mut(&d.id) {
+                                    if worker.stopping {
+                                        *slots -= 1;
+                                        worker.relaunch_on_exit = true;
+                                        d.status = DownloadStatus::Downloading;
+                                        let _ = self.safe_upsert_download(&d, None);
+                                        self.emit_upserted(d.clone());
+                                    }
+                                } else {
+                                    *slots -= 1;
+                                    let gen = self
+                                        .next_worker_generation
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let ctrl = JobControlHandle::new();
+                                    controls.insert(
+                                        d.id.clone(),
+                                        ActiveWorker {
+                                            generation: gen,
+                                            ctrl: ctrl.clone(),
+                                            stopping: false,
+                                            relaunch_on_exit: false,
+                                        },
+                                    );
+                                    d.status = DownloadStatus::Downloading;
+                                    let _ = self.safe_upsert_download(&d, None);
+                                    self.emit_upserted(d.clone());
+                                    to_spawn.push((d.id, gen, ctrl));
+                                }
                             } else if d.status == DownloadStatus::Paused {
                                 d.status = DownloadStatus::Queued;
                                 d.speed_bps = 0;
                                 d.eta_secs = None;
-                                let _ = self.db.upsert_download(&d, None);
+                                let _ = self.safe_upsert_download(&d, None);
                                 self.emit_upserted(d.clone());
                             }
-                        } else if !controls.contains_key(&d.id) {
+                        } else if let Some(worker) = controls.get_mut(&d.id) {
+                            if worker.stopping {
+                                worker.relaunch_on_exit = true;
+                                d.status = DownloadStatus::Downloading;
+                                let _ = self.safe_upsert_download(&d, None);
+                                self.emit_upserted(d.clone());
+                            }
+                        } else {
                             let gen = self
                                 .next_worker_generation
                                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3485,7 +3545,7 @@ impl CoreManager {
                                 },
                             );
                             d.status = DownloadStatus::Downloading;
-                            let _ = self.db.upsert_download(&d, None);
+                            let _ = self.safe_upsert_download(&d, None);
                             self.emit_upserted(d.clone());
                             to_spawn.push((d.id, gen, ctrl));
                         }
@@ -4044,7 +4104,28 @@ impl CoreManager {
                     if matches!(d.post_action, fluxa_common::PostDownloadAction::RunCommand(_)) {
                         d.post_action = fluxa_common::PostDownloadAction::None;
                     }
+                    if matches!(
+                        d.status,
+                        DownloadStatus::Downloading
+                            | DownloadStatus::Retrying
+                            | DownloadStatus::Probing
+                            | DownloadStatus::Merging
+                            | DownloadStatus::Verifying
+                    ) {
+                        d.status = DownloadStatus::Paused;
+                        d.speed_bps = 0;
+                        d.eta_secs = None;
+                    }
+                    self.cancelled_ids.lock().remove(&d.id);
+                    self.batcher.unremove_download(&d.id);
                     self.db.upsert_download(&d, None)?;
+                }
+                if let Ok(reloaded) = self.db.list_downloads() {
+                    let mut map = self.downloads.write();
+                    map.clear();
+                    for item in reloaded {
+                        map.insert(item.id.clone(), item);
+                    }
                 }
                 Ok(serde_json::to_value(self.get_initial_state()?).unwrap())
             }
@@ -4425,6 +4506,16 @@ impl CoreManager {
                 connected: true,
                 active_downloads: self.active_download_count(),
             },
+            Ok(ExtensionToHostMessage::OpenApp) => {
+                self.request_window_focus();
+                HostToExtensionMessage::StatusAck {
+                    ok: true,
+                    app_name: fluxa_common::brand::APP_NAME.to_string(),
+                    version: fluxa_common::brand::APP_VERSION.to_string(),
+                    connected: true,
+                    active_downloads: self.active_download_count(),
+                }
+            }
             Ok(ExtensionToHostMessage::Handshake { .. }) => HostToExtensionMessage::HandshakeAck {
                 ok: true,
                 app_name: fluxa_common::brand::APP_NAME.to_string(),

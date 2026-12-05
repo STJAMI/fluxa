@@ -274,6 +274,8 @@ fn default_false() -> bool {
 pub enum ExtensionToHostMessage {
     #[serde(alias = "status")]
     Ping,
+    #[serde(alias = "open_desktop_app")]
+    OpenApp,
     Handshake {
         extension_version: String,
     },
@@ -389,7 +391,7 @@ pub type LinkCheckList = Vec<LinkCheckItem>;
 /// Validates URLs and parameters in incoming extension messages (Blueprint §11).
 pub fn validate_extension_message(msg: &ExtensionToHostMessage) -> crate::FluxaResult<()> {
     match msg {
-        ExtensionToHostMessage::Ping => Ok(()),
+        ExtensionToHostMessage::Ping | ExtensionToHostMessage::OpenApp => Ok(()),
         ExtensionToHostMessage::Handshake { extension_version } => {
             if extension_version.is_empty() || extension_version.len() > 32 {
                 return Err(crate::FluxaError::SecurityViolation(

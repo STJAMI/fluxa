@@ -1889,6 +1889,17 @@ async fn test_cancel_during_backoff_removes_row_with_no_resurrection() {
     .await
     .expect("cancel download");
 
+    // Drain any pre-cancel events buffered in `rx` through `DownloadRemoved` before waiting
+    // across the backoff window so DB-poll select races cannot leave a pre-cancel `Retrying`
+    // event unread in the channel.
+    while let Ok(ev) = rx.try_recv() {
+        if let CoreEvent::DownloadRemoved { ref id } = ev {
+            if id == &item.id {
+                break;
+            }
+        }
+    }
+
     tokio::time::sleep(Duration::from_millis(1200)).await;
 
     let downloads = mgr.db.list_downloads().unwrap();

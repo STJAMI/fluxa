@@ -130,12 +130,12 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                 let core = Arc::clone(&state.core);
                 for arg in argv.into_iter().skip(1) {
                     if !arg.starts_with('-') {
-                        if let Ok(req) = fluxa_core::parse_deep_link_or_cli_url(&arg) {
-                            tauri::async_runtime::spawn(async move {
-                                let _ = core.add_download(req).await;
-                            });
-                            break;
-                        }
+                        let core_dl = Arc::clone(&core);
+                        let raw_arg = arg.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = core_dl.handle_deep_link_or_cli_arg(&raw_arg).await;
+                        });
+                        break;
                     }
                 }
             }
@@ -186,9 +186,7 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                         let _ = core_cli.add_download(req).await;
                     }
                 } else if let Some(raw_url) = opts_clone.direct_url {
-                    if let Ok(req) = fluxa_core::parse_deep_link_or_cli_url(&raw_url) {
-                        let _ = core_cli.add_download(req).await;
-                    }
+                    let _ = core_cli.handle_deep_link_or_cli_arg(&raw_url).await;
                 }
             });
 
@@ -284,6 +282,19 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                     _ => {}
                 })
                 .build(app)?;
+
+            // Forward window-focus requests (`fluxa://open` and `OPEN_DESKTOP_APP`) to the main window
+            let mut focus_rx = core.subscribe_window_focus();
+            let app_handle_focus = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while focus_rx.recv().await.is_ok() {
+                    if let Some(w) = app_handle_focus.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                }
+            });
 
             // Forward batched `CoreEvent`s to the WebView
             let mut rx = core.subscribe_events();
