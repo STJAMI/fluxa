@@ -1,0 +1,1127 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fluxa — Fast, Offline-First Windows 11 Download Manager</title>
+  <meta name="description" content="Fast, offline-first Windows 11 download manager built with Rust, Tauri 2 &amp; React — strictly GPL-free. Multi-segment HTTP/HTTPS, HLS/DASH, yt-dlp, Apache-2.0 BitTorrent, and Firefox MV2 integration." />
+  <meta name="theme-color" content="#0B0D14" id="meta-theme-color" />
+  <meta property="og:title" content="Fluxa — Fast, Offline-First Windows 11 Download Manager" />
+  <meta property="og:description" content="Built with Rust, Tauri 2 &amp; React — strictly GPL-free. 7.36x segmented speedup, 9.29 MiB installer, zero telemetry." />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="assets/hero-dark.png" />
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('fluxa-site-theme');
+        var prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+        var theme = saved === 'light' || saved === 'dark' ? saved : (prefersLight ? 'light' : 'dark');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    :root,
+    :root[data-theme="dark"] {
+      --bg: #0B0D14;
+      --bg-subtle: #111521;
+      --surface: #141928;
+      --surface-elevated: #1A2033;
+      --border: rgba(255, 255, 255, 0.11);
+      --border-strong: rgba(255, 255, 255, 0.2);
+      --text: #F8FAFC;
+      --text-secondary: #CBD5E1;
+      --text-muted: #94A3B8;
+      --accent: #9D80FF;
+      --accent-hover: #8C6DFF;
+      --accent-2: #22D3EE;
+      --success: #34D399;
+      --btn-text: #0B0D14;
+      --glow: radial-gradient(60% 50% at 50% 0%, rgba(157, 128, 255, 0.16) 0%, rgba(34, 211, 238, 0.06) 45%, transparent 100%);
+      --frame-shadow: 0 28px 80px -20px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.1);
+      color-scheme: dark;
+    }
+
+    :root[data-theme="light"] {
+      --bg: #F4F6FB;
+      --bg-subtle: #EAEFF8;
+      --surface: #FFFFFF;
+      --surface-elevated: #F8FAFC;
+      --border: rgba(15, 23, 42, 0.1);
+      --border-strong: rgba(15, 23, 42, 0.2);
+      --text: #0F172A;
+      --text-secondary: #334155;
+      --text-muted: #475569;
+      --accent: #6A4BFF;
+      --accent-hover: #5835EB;
+      --accent-2: #0EA5C6;
+      --success: #059669;
+      --btn-text: #FFFFFF;
+      --glow: radial-gradient(60% 50% at 50% 0%, rgba(106, 75, 255, 0.12) 0%, rgba(14, 165, 198, 0.05) 45%, transparent 100%);
+      --frame-shadow: 0 24px 64px -20px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--bg);
+      background-image: var(--glow);
+      background-repeat: no-repeat;
+      color: var(--text);
+      line-height: 1.6;
+      font-size: 16px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    a:focus-visible,
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 6px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .header-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+    }
+
+    .brand img {
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+      display: block;
+    }
+
+    .version-pill {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 12%, transparent);
+      border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .header-nav {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .nav-link {
+      font-size: 0.92rem;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: color 0.15s ease;
+    }
+
+    .nav-link:hover {
+      color: var(--text);
+    }
+
+    .theme-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 0.85rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .theme-toggle:hover {
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .theme-toggle svg {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 72px 0 48px;
+    }
+
+    .hero-copy {
+      max-width: 740px;
+    }
+
+    .hero-brand-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+
+    .hero-logo {
+      width: 56px;
+      height: 56px;
+      border-radius: 14px;
+      display: block;
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-size: clamp(2.25rem, 4.8vw, 3.5rem);
+      font-weight: 800;
+      line-height: 1.08;
+      letter-spacing: -0.035em;
+    }
+
+    .hero-tagline {
+      margin: 18px 0 0;
+      font-size: clamp(1.05rem, 1.8vw, 1.25rem);
+      color: var(--text-secondary);
+      max-width: 62ch;
+      line-height: 1.55;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-top: 28px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 22px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+      color: #0B0D14;
+      font-weight: 700;
+      font-size: 0.96rem;
+      border: 1px solid transparent;
+      transition: transform 0.15s ease, filter 0.15s ease;
+    }
+
+    :root[data-theme="light"] .btn-primary {
+      color: #FFFFFF;
+    }
+
+    .btn-primary:hover {
+      filter: brightness(1.06);
+      transform: translateY(-1px);
+    }
+
+    .btn-primary .btn-size {
+      font-weight: 600;
+      font-size: 0.82rem;
+      opacity: 0.85;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 18px;
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.92rem;
+      border: 1px solid var(--border);
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--border-strong);
+      background: var(--surface-elevated);
+    }
+
+    .btn-secondary .btn-size {
+      font-weight: 500;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .secondary-downloads {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 18px;
+      margin-top: 14px;
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+
+    .secondary-downloads a {
+      color: var(--text-secondary);
+      text-decoration: underline;
+      text-decoration-color: var(--border-strong);
+      text-underline-offset: 3px;
+    }
+
+    .secondary-downloads a:hover {
+      color: var(--accent);
+      text-decoration-color: var(--accent);
+    }
+
+    /* Showcase */
+    .showcase {
+      margin-top: 40px;
+    }
+
+    .showcase-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .view-tabs {
+      display: inline-flex;
+      padding: 4px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      gap: 4px;
+    }
+
+    .view-tab {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 0.86rem;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .view-tab[aria-selected="true"] {
+      background: var(--surface-elevated);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+    }
+
+    .showcase-caption {
+      font-size: 0.86rem;
+      color: var(--text-muted);
+      margin: 0;
+    }
+
+    .window-frame {
+      border-radius: 14px;
+      overflow: hidden;
+      background: var(--surface);
+      box-shadow: var(--frame-shadow);
+    }
+
+    .window-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .drawer-stage {
+      display: none;
+      padding: 28px;
+      background: #0B0D14;
+      align-items: center;
+      justify-content: center;
+      gap: 32px;
+    }
+
+    .drawer-stage.active {
+      display: grid;
+      grid-template-columns: minmax(0, 380px) minmax(0, 1fr);
+    }
+
+    .drawer-stage img {
+      width: 100%;
+      max-width: 380px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .drawer-notes {
+      color: #CBD5E1;
+      max-width: 46ch;
+    }
+
+    .drawer-notes h3 {
+      margin: 0 0 10px;
+      color: #F8FAFC;
+      font-size: 1.25rem;
+      letter-spacing: -0.02em;
+    }
+
+    .drawer-notes ul {
+      margin: 14px 0 0;
+      padding-left: 18px;
+      display: grid;
+      gap: 8px;
+      font-size: 0.94rem;
+    }
+
+    /* Benchmarks strip */
+    .benchmarks {
+      padding: 64px 0;
+      border-top: 1px solid var(--border);
+      margin-top: 56px;
+    }
+
+    .section-head {
+      max-width: 62ch;
+      margin-bottom: 32px;
+    }
+
+    .section-head h2 {
+      margin: 0 0 8px;
+      font-size: clamp(1.5rem, 2.8vw, 2rem);
+      font-weight: 750;
+      letter-spacing: -0.025em;
+    }
+
+    .section-head p {
+      margin: 0;
+      color: var(--text-secondary);
+      font-size: 0.98rem;
+    }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+
+    .metric-cell {
+      padding: 24px 22px;
+      border-right: 1px solid var(--border);
+    }
+
+    .metric-cell:last-child {
+      border-right: 0;
+    }
+
+    .metric-value {
+      font-size: clamp(1.75rem, 3vw, 2.25rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+
+    .metric-label {
+      margin-top: 8px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .metric-detail {
+      margin-top: 4px;
+      font-size: 0.83rem;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+
+    .speed-compare {
+      margin-top: 20px;
+      padding: 20px 22px;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: var(--surface);
+      display: grid;
+      gap: 14px;
+    }
+
+    .bar-row {
+      display: grid;
+      grid-template-columns: 185px 1fr 125px;
+      align-items: center;
+      gap: 14px;
+      font-size: 0.88rem;
+    }
+
+    .bar-track {
+      height: 10px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      overflow: hidden;
+    }
+
+    .bar-fill-single {
+      height: 100%;
+      width: 13.6%;
+      border-radius: 999px;
+      background: var(--text-muted);
+    }
+
+    .bar-fill-fluxa {
+      height: 100%;
+      width: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
+    }
+
+    .bar-stat {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+
+    /* Features */
+    .features {
+      padding: 64px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .feature-card {
+      padding: 28px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .feature-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: color-mix(in srgb, var(--accent) 14%, transparent);
+      color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+    }
+
+    .feature-card h3 {
+      margin: 2px 0 0;
+      font-size: 1.12rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .feature-card p {
+      margin: 0;
+      color: var(--text-secondary);
+      font-size: 0.94rem;
+      line-height: 1.6;
+    }
+
+    .feature-list {
+      margin: 4px 0 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .feature-list li {
+      font-size: 0.8rem;
+      font-weight: 500;
+      color: var(--text-muted);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      padding: 3px 9px;
+      border-radius: 6px;
+    }
+
+    /* Download band */
+    .download-band {
+      padding: 56px 0 72px;
+      border-top: 1px solid var(--border);
+    }
+
+    .download-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .dl-card {
+      padding: 24px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .dl-card.recommended {
+      border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    }
+
+    .dl-card h3 {
+      margin: 0 0 6px;
+      font-size: 1.05rem;
+      font-weight: 700;
+    }
+
+    .dl-file {
+      font-size: 0.83rem;
+      color: var(--text-muted);
+      word-break: break-all;
+      margin: 0 0 10px;
+    }
+
+    .dl-card p {
+      margin: 0;
+      font-size: 0.9rem;
+      color: var(--text-secondary);
+    }
+
+    .dl-action {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px 14px;
+      border-radius: 9px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-elevated);
+      color: var(--text);
+      transition: border-color 0.15s ease;
+    }
+
+    .dl-card.recommended .dl-action {
+      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+      color: #0B0D14;
+      border-color: transparent;
+      font-weight: 700;
+    }
+
+    :root[data-theme="light"] .dl-card.recommended .dl-action {
+      color: #FFFFFF;
+    }
+
+    .dl-action:hover {
+      border-color: var(--border-strong);
+    }
+
+    /* Footer */
+    .site-footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 0 44px;
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+
+    .footer-links a {
+      color: var(--text-secondary);
+    }
+
+    .footer-links a:hover {
+      color: var(--accent);
+    }
+
+    /* Responsive */
+    @media (max-width: 900px) {
+      .metrics-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .metric-cell:nth-child(2) {
+        border-right: 0;
+      }
+      .metric-cell:nth-child(1),
+      .metric-cell:nth-child(2) {
+        border-bottom: 1px solid var(--border);
+      }
+      .features-grid,
+      .download-grid {
+        grid-template-columns: 1fr;
+      }
+      .drawer-stage.active {
+        grid-template-columns: 1fr;
+      }
+      .drawer-stage img {
+        margin: 0 auto;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .hero {
+        padding: 44px 0 32px;
+      }
+      .header-nav .nav-link {
+        display: none;
+      }
+      .metrics-grid {
+        grid-template-columns: 1fr;
+      }
+      .metric-cell {
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+      .metric-cell:last-child {
+        border-bottom: 0;
+      }
+      .bar-row {
+        grid-template-columns: 1fr;
+        gap: 6px;
+      }
+      .bar-stat {
+        text-align: left;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Fluxa home">
+        <img src="assets/logo.png" alt="Fluxa logo" width="30" height="30" />
+        <span>Fluxa</span>
+        <span class="version-pill">v1.0.0</span>
+      </a>
+      <nav class="header-nav" aria-label="Primary">
+        <a class="nav-link" href="#features">Features</a>
+        <a class="nav-link" href="#benchmarks">Benchmarks</a>
+        <a class="nav-link" href="#download">Download</a>
+        <a class="nav-link" href="https://github.com/STJAMI/fluxa" rel="noopener">GitHub</a>
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch color theme">
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+          <span id="theme-label">Light</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="hero-copy">
+          <div class="hero-brand-row">
+            <img class="hero-logo" src="assets/logo.png" alt="" width="56" height="56" />
+            <h1>Fluxa</h1>
+          </div>
+          <p class="hero-tagline">
+            Fast, offline-first Windows 11 download manager built with Rust, Tauri 2 &amp; React &mdash; strictly GPL-free.
+          </p>
+
+          <div class="cta-row">
+            <a class="btn-primary" href="https://github.com/STJAMI/fluxa/releases/latest">
+              <span>Download Windows Installer</span>
+              <span class="btn-size">9.29 MiB</span>
+            </a>
+            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest">
+              <span>Portable ZIP</span>
+              <span class="btn-size">13.06 MiB</span>
+            </a>
+            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest">
+              <span>Firefox MV2 .xpi</span>
+              <span class="btn-size">42 KiB</span>
+            </a>
+            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa" rel="noopener">
+              <span>GitHub Repo</span>
+            </a>
+          </div>
+
+          <div class="secondary-downloads">
+            <span>Windows 11 x64 (per-user install, no admin required)</span>
+            <a href="https://github.com/STJAMI/fluxa/releases/latest">Verify with SHA256SUMS.txt</a>
+          </div>
+        </div>
+
+        <div class="showcase" aria-label="Application preview">
+          <div class="showcase-toolbar">
+            <div class="view-tabs" role="tablist" aria-label="Screenshot view">
+              <button type="button" class="view-tab" role="tab" id="tab-main" aria-selected="true" aria-controls="panel-main">Main Window</button>
+              <button type="button" class="view-tab" role="tab" id="tab-drawer" aria-selected="false" aria-controls="panel-drawer">5-Tab Detail Drawer</button>
+            </div>
+            <p class="showcase-caption" id="showcase-caption">
+              Automatically adapts to your dark or light theme.
+            </p>
+          </div>
+
+          <div class="window-frame">
+            <div id="panel-main" role="tabpanel" aria-labelledby="tab-main">
+              <img
+                id="hero-screenshot"
+                src="assets/hero-dark.png"
+                data-dark="assets/hero-dark.png"
+                data-light="assets/hero-light.png"
+                alt="Fluxa main window showing active segmented downloads, queue filters, and live progress bars"
+                width="1280"
+                height="800"
+              />
+            </div>
+
+            <div id="panel-drawer" class="drawer-stage" role="tabpanel" aria-labelledby="tab-drawer">
+              <img
+                src="assets/detail-drawer-dark.png"
+                alt="Fluxa 5-tab Detail Drawer showing Overview, Segments, Headers, Checksum Verify, and Info Notes"
+                loading="lazy"
+              />
+              <div class="drawer-notes">
+                <h3>Inspect every byte without leaving the queue</h3>
+                <p>
+                  The slide-out Detail Drawer gives instant visibility into active and completed transfers without blocking the 60 FPS virtualized list.
+                </p>
+                <ul>
+                  <li>Live per-segment progress map and throughput readout</li>
+                  <li>HTTP response headers, ETag, and redirect inspection</li>
+                  <li>Non-blocking MD5, SHA-1, SHA-256, and SHA-512 checksum verification</li>
+                  <li>Per-download post-actions, tags, ratings, and notes</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="benchmarks" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2>Verified benchmarks and footprint</h2>
+          <p>Measured offline on Windows 11 x64 using the reproducible scripts and test suites in the repository.</p>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-cell">
+            <div class="metric-value">7.36x</div>
+            <div class="metric-label">8-segment speedup</div>
+            <div class="metric-detail">1.09 s (14.74 MiB/s) vs 7.99 s single-stream on a 16 MiB @ 2 MiB/s throttled source, SHA-256 verified.</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-value">16.8 ms</div>
+            <div class="metric-label">p95 60 FPS UI frame time</div>
+            <div class="metric-detail">0 dropped frames across 5 Playwright passes with 20 active downloads, 4-segment canvases, and 5 Hz diffs.</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-value">9.29 MiB</div>
+            <div class="metric-label">Native NSIS installer</div>
+            <div class="metric-detail">Built on Tauri 2 and system WebView2 with no bundled Chromium. Main UI bundle is 181.12 kB (46.64 kB gzip).</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-value">345</div>
+            <div class="metric-label">Automated tests passing</div>
+            <div class="metric-detail">177 Rust workspace tests, 154 Vitest UI/extension tests, 14 Playwright E2E checks, and 0 Clippy warnings.</div>
+          </div>
+        </div>
+
+        <div class="speed-compare" aria-label="16 MiB throughput comparison">
+          <div class="bar-row">
+            <span>Single-stream HTTP</span>
+            <div class="bar-track"><div class="bar-fill-single"></div></div>
+            <span class="bar-stat">2.00 MiB/s (7.99 s)</span>
+          </div>
+          <div class="bar-row">
+            <strong>Fluxa (8 segments)</strong>
+            <div class="bar-track"><div class="bar-fill-fluxa"></div></div>
+            <span class="bar-stat">14.74 MiB/s (1.09 s)</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="features" id="features">
+      <div class="container">
+        <div class="section-head">
+          <h2>Built for reliable, high-speed transfers</h2>
+          <p>One native Rust core powers HTTP/HTTPS, adaptive media streams, BitTorrent, and Firefox auto-capture.</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+            </div>
+            <h3>Segmented HTTP/HTTPS Engine</h3>
+            <p>
+              Dynamic range splitting with work stealing maximizes throughput on throttled servers. Pause and resume safely across restarts with ETag validation, exponential backoff retries, proxy support, and Mark-of-the-Web (MOTW) tagging.
+            </p>
+            <ul class="feature-list">
+              <li>Dynamic range splitting</li>
+              <li>ETag resume check</li>
+              <li>Per-item &amp; global limiters</li>
+              <li>HTTP / SOCKS5 proxy</li>
+              <li>MOTW tagging</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+                <polygon points="10 9 15 12 10 15 10 9"></polygon>
+              </svg>
+            </div>
+            <h3>HLS/DASH, yt-dlp &amp; Apache-2.0 BitTorrent</h3>
+            <p>
+              Download native HLS (<code>.m3u8</code>) and DASH (<code>.mpd</code>) streams directly, pair with optional <code>yt-dlp</code> and <code>ffmpeg</code> sidecars for format selection, fetch FTP/FTPS files, and handle magnets or <code>.torrent</code> files via Apache-2.0 <code>librqbit</code>.
+            </p>
+            <ul class="feature-list">
+              <li>Native HLS &amp; DASH</li>
+              <li>yt-dlp &amp; ffmpeg sidecars</li>
+              <li>librqbit (Apache-2.0)</li>
+              <li>RFC 959 FTP / FTPS</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="8" y1="6" x2="21" y2="6"></line>
+                <line x1="8" y1="12" x2="21" y2="12"></line>
+                <line x1="8" y1="18" x2="21" y2="18"></line>
+                <line x1="3" y1="6" x2="3.01" y2="6"></line>
+                <line x1="3" y1="12" x2="3.01" y2="12"></line>
+                <line x1="3" y1="18" x2="3.01" y2="18"></line>
+              </svg>
+            </div>
+            <h3>Queues, Scheduler, Site Grabber &amp; Checksums</h3>
+            <p>
+              Organize parallel queues with local-time start/stop schedules and cancellable finish countdowns. Crawl pages with <code>robots.txt</code> and SSRF protection, expand batch patterns like <code>[01-50]</code> and <code>[a-z]</code>, and verify MD5/SHA-1/SHA-256/SHA-512 hashes.
+            </p>
+            <ul class="feature-list">
+              <li>Multi-queue limits</li>
+              <li>Local-time scheduler</li>
+              <li>Site Grabber</li>
+              <li>Batch URL patterns</li>
+              <li>SHA-256 / SHA-512</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+              </svg>
+            </div>
+            <h3>Hardened Security &amp; Privacy</h3>
+            <p>
+              Stored cookies and credentials are encrypted with Windows DPAPI. The Firefox MV2 extension communicates through <code>fluxa-host.exe</code> over an owner-only Named Pipe DACL with public-suffix-aware SameSite cookie isolation, zero telemetry, and 100% GPL-free dependencies.
+            </p>
+            <ul class="feature-list">
+              <li>Windows DPAPI</li>
+              <li>Owner-only Named Pipe</li>
+              <li>PSL SameSite isolation</li>
+              <li>Zero telemetry</li>
+              <li>MIT / Apache-2.0</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="download-band" id="download">
+      <div class="container">
+        <div class="section-head">
+          <h2>Download Fluxa v1.0.0</h2>
+          <p>Choose the per-user installer for automatic Firefox host setup, or the self-contained Portable ZIP.</p>
+        </div>
+
+        <div class="download-grid">
+          <div class="dl-card recommended">
+            <div>
+              <h3>Windows 11 x64 Installer</h3>
+              <p class="dl-file">Fluxa_1.0.0_x64-setup.exe (9.29 MiB)</p>
+              <p>Per-user NSIS installer with no UAC prompt. Installs <code>fluxa.exe</code> and auto-registers <code>fluxa-host.exe</code> for Firefox.</p>
+            </div>
+            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest">Download Installer</a>
+          </div>
+
+          <div class="dl-card">
+            <div>
+              <h3>Portable ZIP</h3>
+              <p class="dl-file">Fluxa-1.0.0-win64-portable.zip (13.06 MiB)</p>
+              <p>Ships with <code>portable.flag</code> so SQLite, temp files, WebView2 data, and native-host config stay inside <code>.\data\</code>.</p>
+            </div>
+            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest">Download Portable ZIP</a>
+          </div>
+
+          <div class="dl-card">
+            <div>
+              <h3>Firefox MV2 Extension</h3>
+              <p class="dl-file">fluxa-firefox-ext-1.0.0.xpi (42 KiB)</p>
+              <p>Auto-capture downloadable files, hold Alt to bypass, and sniff HLS/DASH media streams straight into Fluxa.</p>
+            </div>
+            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest">Download .xpi</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Fluxa v1.0.0 &mdash; Offline-first Windows 11 download manager. Strictly GPL/LGPL/AGPL-free.</span>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="https://github.com/STJAMI/fluxa" rel="noopener">GitHub</a>
+        <a href="https://github.com/STJAMI/fluxa/releases/latest" rel="noopener">Releases</a>
+        <a href="https://github.com/STJAMI/fluxa/releases/latest" rel="noopener">SHA256SUMS.txt</a>
+        <a href="https://github.com/STJAMI/fluxa/blob/master/LICENSE" rel="noopener">MIT License</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var metaTheme = document.getElementById('meta-theme-color');
+      var toggleBtn = document.getElementById('theme-toggle');
+      var themeLabel = document.getElementById('theme-label');
+      var iconSun = document.getElementById('theme-icon-sun');
+      var iconMoon = document.getElementById('theme-icon-moon');
+      var heroImg = document.getElementById('hero-screenshot');
+
+      function applyTheme(theme, persist) {
+        root.setAttribute('data-theme', theme);
+        if (metaTheme) {
+          metaTheme.setAttribute('content', theme === 'light' ? '#F4F6FB' : '#0B0D14');
+        }
+        if (heroImg) {
+          heroImg.src = theme === 'light' ? heroImg.getAttribute('data-light') : heroImg.getAttribute('data-dark');
+        }
+        if (themeLabel) {
+          themeLabel.textContent = theme === 'light' ? 'Dark' : 'Light';
+        }
+        if (iconSun && iconMoon) {
+          iconSun.style.display = theme === 'light' ? 'none' : 'block';
+          iconMoon.style.display = theme === 'light' ? 'block' : 'none';
+        }
+        if (persist) {
+          try { localStorage.setItem('fluxa-site-theme', theme); } catch (e) {}
+        }
+      }
+
+      var initial = root.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      applyTheme(initial, false);
+
+      if (toggleBtn) {
+        toggleBtn.addEventListener('click', function () {
+          var next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+          applyTheme(next, true);
+        });
+      }
+
+      var tabMain = document.getElementById('tab-main');
+      var tabDrawer = document.getElementById('tab-drawer');
+      var panelMain = document.getElementById('panel-main');
+      var panelDrawer = document.getElementById('panel-drawer');
+      var caption = document.getElementById('showcase-caption');
+
+      function selectView(view) {
+        var isMain = view === 'main';
+        if (tabMain) tabMain.setAttribute('aria-selected', String(isMain));
+        if (tabDrawer) tabDrawer.setAttribute('aria-selected', String(!isMain));
+        if (panelMain) panelMain.style.display = isMain ? 'block' : 'none';
+        if (panelDrawer) panelDrawer.classList.toggle('active', !isMain);
+        if (caption) {
+          caption.textContent = isMain
+            ? 'Automatically adapts to your dark or light theme.'
+            : '5-tab Detail Drawer: Overview, Segments, Headers, Checksum Verify, and Info & Notes.';
+        }
+      }
+
+      if (tabMain) tabMain.addEventListener('click', function () { selectView('main'); });
+      if (tabDrawer) tabDrawer.addEventListener('click', function () { selectView('drawer'); });
+    })();
+  </script>
+</body>
+</html>
