@@ -1087,11 +1087,13 @@ pub async fn get_sidecars_status(settings: &AppSettings, data_dir: &Path) -> Sid
     SidecarsStatus { yt_dlp, ffmpeg }
 }
 
-/// Creates a temporary Netscape-formatted cookie file that is automatically deleted when dropped.
+/// Creates a temporary Netscape-formatted cookie file, closes the write handle via
+/// `.into_temp_path()` so external processes (`yt-dlp`) can read/replace it without
+/// sharing violations, and deletes the file automatically when dropped.
 pub fn create_netscape_cookie_file(
     cookie_str: &str,
     target_url: &str,
-) -> FluxaResult<tempfile::NamedTempFile> {
+) -> FluxaResult<tempfile::TempPath> {
     let configured_dir = COOKIE_TEMP_DIR
         .get()
         .and_then(|m| m.lock().ok())
@@ -1157,7 +1159,7 @@ pub fn create_netscape_cookie_file(
     temp.flush()
         .map_err(|e| FluxaError::Io(format!("Failed to flush cookie file: {e}")))?;
 
-    Ok(temp)
+    Ok(temp.into_temp_path())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1327,17 +1329,18 @@ pub fn validate_http_media_url(url: &str) -> FluxaResult<Url> {
     Ok(parsed)
 }
 
-/// Validates a `yt-dlp` format selector (`^[A-Za-z0-9.+_/-]{1,64}$`, must not start with `-`).
+/// Validates a `yt-dlp` format selector (rejects empty strings, leading `-`, ASCII control
+/// characters `\x00-\x1f`/`\x7f`, shell metacharacters `;`/`|`/`\``, or length `> 128`).
 pub fn validate_ytdlp_format_id(fmt: &str) -> FluxaResult<&str> {
     let trimmed = fmt.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.starts_with('-') {
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('-') {
         return Err(FluxaError::SecurityViolation(format!(
             "Invalid yt-dlp format selector: '{trimmed}'"
         )));
     }
-    let valid = trimmed.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'/' | b'-')
-    });
+    let valid = trimmed
+        .bytes()
+        .all(|b| !(b < 0x20 || b == 0x7f || matches!(b, b';' | b'|' | b'`')));
     if !valid {
         return Err(FluxaError::SecurityViolation(format!(
             "Invalid characters in yt-dlp format selector: '{trimmed}'"
@@ -1389,7 +1392,7 @@ pub async fn probe_media_url(
             cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
 
             if let Some(ref guard) = cookie_guard {
-                cmd.arg("--cookies").arg(guard.path());
+                cmd.arg("--cookies").arg(guard.as_os_str());
             }
             if let Some(ref ref_url) = referrer.as_ref().filter(|s| !s.trim().is_empty()) {
                 cmd.arg("--referer").arg(ref_url);
@@ -1715,6 +1718,66 @@ pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtDlpProgress> {
     None
 }
 
+fn is_audio_only_ytdlp_download(format_id: Option<&str>, output_template: &str) -> bool {
+    let tmpl_lower = output_template.trim().to_ascii_lowercase();
+    if [
+        ".m4a", ".mp3", ".opus", ".ogg", ".oga", ".flac", ".wav", ".aac", ".weba", ".mka",
+    ]
+    .iter()
+    .any(|ext| tmpl_lower.ends_with(ext))
+    {
+        return true;
+    }
+
+    let Some(raw) = format_id else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.contains("bv")
+        || lower.contains("bestvideo")
+        || lower.contains("wv")
+        || lower.contains("worstvideo")
+    {
+        return false;
+    }
+    if lower.starts_with("ba")
+        || lower.starts_with("bestaudio")
+        || lower.starts_with("wa")
+        || lower.starts_with("worstaudio")
+        || lower.contains("[vcodec=none]")
+        || (lower.contains("audio") && !lower.contains("video"))
+    {
+        return true;
+    }
+
+    let base_itag = lower.strip_suffix("-drc").unwrap_or(&lower);
+    matches!(
+        base_itag,
+        "139"
+            | "140"
+            | "141"
+            | "171"
+            | "172"
+            | "249"
+            | "250"
+            | "251"
+            | "256"
+            | "258"
+            | "325"
+            | "328"
+            | "599"
+            | "600"
+            | "m4a"
+            | "mp3"
+            | "opus"
+            | "aac"
+            | "flac"
+            | "ogg"
+            | "wav"
+    )
+}
+
 pub fn build_ytdlp_download_args(
     url: &str,
     format_id: Option<&str>,
@@ -1725,6 +1788,12 @@ pub fn build_ytdlp_download_args(
     ffmpeg_location: Option<&Path>,
 ) -> FluxaResult<Vec<String>> {
     validate_http_media_url(url)?;
+    let validated_fmt = match format_id.filter(|s| !s.trim().is_empty()) {
+        Some(raw_fmt) => Some(validate_ytdlp_format_id(raw_fmt)?),
+        None => None,
+    };
+    let audio_only = is_audio_only_ytdlp_download(validated_fmt, output_template);
+
     let mut args = vec![
         "--no-playlist".to_string(),
         "--no-quiet".to_string(),
@@ -1741,17 +1810,23 @@ pub fn build_ytdlp_download_args(
     if let Some(ffmpeg) = ffmpeg_location {
         args.push("--ffmpeg-location".to_string());
         args.push(ffmpeg.to_string_lossy().to_string());
-        args.push("--merge-output-format".to_string());
-        args.push("mp4".to_string());
+        if !audio_only {
+            args.push("--merge-output-format".to_string());
+            args.push("mp4".to_string());
+        }
     }
 
-    if let Some(raw_fmt) = format_id.filter(|s| !s.trim().is_empty()) {
-        let fmt = validate_ytdlp_format_id(raw_fmt)?;
+    if let Some(fmt) = validated_fmt {
         args.push("-f".to_string());
-        if fmt.contains('+') || fmt.starts_with("best") || fmt.starts_with("ba") || fmt.starts_with("bv") {
+        if fmt.contains('+')
+            || fmt.contains('/')
+            || fmt.starts_with("best")
+            || fmt.starts_with("ba")
+            || fmt.starts_with("bv")
+        {
             args.push(fmt.to_string());
         } else {
-            args.push(format!("{fmt}+ba/best/{fmt}"));
+            args.push(format!("{fmt}+ba/{fmt}/best"));
         }
     } else {
         args.push("-f".to_string());
@@ -1873,6 +1948,7 @@ where
                         kill_process_tree(pid).await;
                     }
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
                     return Err(FluxaError::Cancelled);
                 }
             }
@@ -1986,7 +2062,7 @@ where
         has_cookies
     };
 
-    let make_cookie_guard = |with_cookies: bool| -> FluxaResult<Option<tempfile::NamedTempFile>> {
+    let make_cookie_guard = |with_cookies: bool| -> FluxaResult<Option<tempfile::TempPath>> {
         if with_cookies {
             if let Some(cookie_str) = cookies.filter(|s| !s.trim().is_empty()) {
                 return Ok(Some(create_netscape_cookie_file(cookie_str, url)?));
@@ -2003,7 +2079,7 @@ where
         url,
         format_id,
         &out_template,
-        cookie_guard.as_ref().map(|g| g.path()),
+        cookie_guard.as_deref(),
         referrer,
         user_agent,
         &is_paused,
@@ -2024,7 +2100,7 @@ where
                 url,
                 format_id,
                 &out_template,
-                cookie_guard.as_ref().map(|g| g.path()),
+                cookie_guard.as_deref(),
                 referrer,
                 user_agent,
                 &is_paused,
@@ -2450,7 +2526,7 @@ mod tests {
     fn netscape_cookie_tempfile_created_and_cleaned_up() {
         let cookie_str = "SID=abc123xyz; HSID=def456uvw";
         let cookie_guard = create_netscape_cookie_file(cookie_str, "https://www.youtube.com/watch?v=123").unwrap();
-        let path = cookie_guard.path().to_path_buf();
+        let path = cookie_guard.to_path_buf();
         assert!(path.exists());
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains(".youtube.com"));
