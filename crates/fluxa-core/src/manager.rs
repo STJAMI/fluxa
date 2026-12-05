@@ -288,29 +288,77 @@ impl CoreManager {
                 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
                 use tokio::net::windows::named_pipe::ServerOptions;
 
-                let mut is_first_instance = true;
                 let max_line_bytes = fluxa_common::MAX_NATIVE_MESSAGE_BYTES + 4096;
+                let mut current_pipe_name;
+                let mut server = loop {
+                    current_pipe_name = mgr_ipc.get_ipc_pipe_name();
+                    match create_owner_only_named_pipe(
+                        &current_pipe_name,
+                        true,
+                        ServerOptions::new(),
+                    ) {
+                        Ok(s) => break s,
+                        Err(e) => {
+                            crate::log_warn!(
+                                "Named pipe initial creation failed on {current_pipe_name}: {e}; retrying"
+                            );
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                };
 
                 loop {
-                    let pipe_name = mgr_ipc.get_ipc_pipe_name();
-                    let server_res = create_owner_only_named_pipe(
-                        &pipe_name,
-                        is_first_instance,
-                        ServerOptions::new(),
-                    );
-                    let Ok(server) = server_res else {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        continue;
-                    };
-                    is_first_instance = false;
+                    let configured_name = mgr_ipc.get_ipc_pipe_name();
+                    if configured_name != current_pipe_name {
+                        current_pipe_name = configured_name;
+                        match create_owner_only_named_pipe(
+                            &current_pipe_name,
+                            true,
+                            ServerOptions::new(),
+                        ) {
+                            Ok(s) => server = s,
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                continue;
+                            }
+                        }
+                    }
 
                     if server.connect().await.is_err() {
+                        if let Ok(next) = create_owner_only_named_pipe(
+                            &current_pipe_name,
+                            false,
+                            ServerOptions::new(),
+                        ) {
+                            server = next;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                         continue;
                     }
 
+                    // Pre-create the next pipe server instance immediately BEFORE spawning the
+                    // connected client handler so back-to-back native messages never hit an accept gap.
+                    let next_server = loop {
+                        match create_owner_only_named_pipe(
+                            &current_pipe_name,
+                            false,
+                            ServerOptions::new(),
+                        ) {
+                            Ok(s) => break s,
+                            Err(e) => {
+                                crate::log_warn!(
+                                    "Named pipe next-instance creation failed on {current_pipe_name}: {e}; retrying"
+                                );
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        }
+                    };
+                    let connected_server = std::mem::replace(&mut server, next_server);
+
                     let m_conn = Arc::clone(&mgr_ipc);
                     tokio::spawn(async move {
-                        let mut reader = BufReader::new(server);
+                        let mut reader = BufReader::new(connected_server);
                         let mut line = String::new();
                         loop {
                             line.clear();
@@ -4554,41 +4602,37 @@ fn normalize_path_for_compare(p: &std::path::Path) -> String {
 }
 
 #[cfg(windows)]
-fn create_owner_only_named_pipe(
-    pipe_name: &str,
-    first_instance: bool,
-    mut opts: tokio::net::windows::named_pipe::ServerOptions,
-) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+fn resolve_current_user_pipe_sddl() -> Option<&'static str> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    opts.first_pipe_instance(first_instance);
+    const _: () = assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<TOKEN_USER>());
+    static OWNER_SDDL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
-    let owner_sddl: Option<String> = unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            None
-        } else {
+    OWNER_SDDL
+        .get_or_init(|| unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
             let mut needed: u32 = 0;
             let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-            let mut buf = vec![0u8; needed as usize];
+            let mut aligned_buf = vec![0u64; (needed as usize).div_ceil(8)];
+            let cap_bytes = (aligned_buf.len() * std::mem::size_of::<u64>()) as u32;
             let sid_opt = if needed > 0
                 && GetTokenInformation(
                     token,
                     TokenUser,
-                    buf.as_mut_ptr() as *mut core::ffi::c_void,
-                    needed,
+                    aligned_buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    cap_bytes,
                     &mut needed,
                 ) != 0
             {
-                let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+                let token_user = &*(aligned_buf.as_ptr() as *const TOKEN_USER);
                 let mut sid_ptr: *mut u16 = std::ptr::null_mut();
                 if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) != 0
                     && !sid_ptr.is_null()
@@ -4597,7 +4641,8 @@ fn create_owner_only_named_pipe(
                     while *sid_ptr.add(len) != 0 {
                         len += 1;
                     }
-                    let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+                    let sid_str =
+                        String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
                     LocalFree(sid_ptr as *mut core::ffi::c_void);
                     Some(format!("D:P(A;;GA;;;{sid_str})"))
                 } else {
@@ -4608,38 +4653,61 @@ fn create_owner_only_named_pipe(
             };
             CloseHandle(token);
             sid_opt
-        }
+        })
+        .as_deref()
+}
+
+#[cfg(windows)]
+fn create_owner_only_named_pipe(
+    pipe_name: &str,
+    first_instance: bool,
+    mut opts: tokio::net::windows::named_pipe::ServerOptions,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+    opts.first_pipe_instance(first_instance);
+
+    let Some(sddl) = resolve_current_user_pipe_sddl() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Failed to resolve current user SID for owner-only named pipe DACL",
+        ));
     };
 
-    if let Some(sddl) = owner_sddl {
-        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_wide.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok != 0 && !sd.is_null() {
-            let mut sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd,
-                bInheritHandle: 0,
-            };
-            let res = unsafe {
-                opts.create_with_security_attributes_raw(
-                    pipe_name,
-                    &mut sa as *mut SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
-                )
-            };
-            unsafe {
-                LocalFree(sd);
-            }
-            return res;
-        }
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Failed to build owner-only security descriptor for named pipe",
+        ));
     }
 
-    opts.create(pipe_name)
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let res = unsafe {
+        opts.create_with_security_attributes_raw(
+            pipe_name,
+            &mut sa as *mut SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
+        )
+    };
+    unsafe {
+        LocalFree(sd);
+    }
+    res
 }

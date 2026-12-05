@@ -57,6 +57,31 @@ pub fn write_native_frame<W: Write>(
     Ok(())
 }
 
+const ERROR_FILE_NOT_FOUND_CODE: i32 = 2;
+const ERROR_PIPE_BUSY_CODE: i32 = 231;
+
+/// Opens the Fluxa IPC named pipe client, retrying on `ERROR_PIPE_BUSY` (OS error 231)
+/// with short exponential backoff up to ~2 seconds before failing.
+async fn open_pipe_with_busy_retry(
+    pipe_path: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut delay_ms = 15u64;
+    loop {
+        match ClientOptions::new().open(pipe_path) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY_CODE) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms.saturating_mul(2)).min(100);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Forwards an `ExtensionToHostMessage` to the running `fluxa` core over the Windows Named Pipe,
 /// launching `fluxa.exe --background` if the pipe is not yet open.
 pub async fn forward_to_core_over_pipe(
@@ -72,7 +97,7 @@ pub async fn forward_to_core_over_pipe_path(
     pipe_path: &str,
 ) -> FluxaResult<HostToExtensionMessage> {
     if let ExtensionToHostMessage::Ping = msg {
-        if let Ok(mut client) = ClientOptions::new().open(pipe_path) {
+        if let Ok(mut client) = open_pipe_with_busy_retry(pipe_path).await {
             let mut line = serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
             line.push('\n');
             if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
@@ -95,23 +120,41 @@ pub async fn forward_to_core_over_pipe_path(
     }
 
     if let ExtensionToHostMessage::Handshake { .. } = msg {
-        let running = ClientOptions::new().open(pipe_path).is_ok();
+        if let Ok(mut client) = open_pipe_with_busy_retry(pipe_path).await {
+            let mut line = serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
+            line.push('\n');
+            if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
+                let mut reader = BufReader::new(client);
+                let mut resp_line = String::new();
+                if reader.read_line(&mut resp_line).await.is_ok() {
+                    if let Ok(reply) = serde_json::from_str::<HostToExtensionMessage>(resp_line.trim()) {
+                        return Ok(reply);
+                    }
+                }
+            }
+            return Ok(HostToExtensionMessage::HandshakeAck {
+                ok: true,
+                app_name: APP_NAME.to_string(),
+                host_version: APP_VERSION.to_string(),
+                core_running: true,
+            });
+        }
         return Ok(HostToExtensionMessage::HandshakeAck {
             ok: true,
             app_name: APP_NAME.to_string(),
             host_version: APP_VERSION.to_string(),
-            core_running: running,
+            core_running: false,
         });
     }
 
-    let mut pipe = match ClientOptions::new().open(pipe_path) {
+    let mut pipe = match open_pipe_with_busy_retry(pipe_path).await {
         Ok(client) => client,
-        Err(_) => {
+        Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND_CODE) => {
             try_spawn_core_background();
             let mut connected = None;
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                if let Ok(c) = ClientOptions::new().open(pipe_path) {
+                if let Ok(c) = open_pipe_with_busy_retry(pipe_path).await {
                     connected = Some(c);
                     break;
                 }
@@ -119,6 +162,11 @@ pub async fn forward_to_core_over_pipe_path(
             connected.ok_or_else(|| {
                 FluxaError::Io("Could not connect to Fluxa core named pipe".into())
             })?
+        }
+        Err(e) => {
+            return Err(FluxaError::Io(format!(
+                "Could not connect to Fluxa core named pipe: {e}"
+            )));
         }
     };
 

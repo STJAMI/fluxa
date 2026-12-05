@@ -90,10 +90,13 @@ pub fn show_native_error_dialog(title: &str, message: &str) {
 pub fn run_desktop_app(opts: DesktopLaunchOptions) {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.unminimize();
-                let _ = w.set_focus();
+            let is_background = argv.iter().skip(1).any(|a| a == "--background");
+            if !is_background {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
             }
             if let Some(state) = app.try_state::<AppState>() {
                 let core = Arc::clone(&state.core);
