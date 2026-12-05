@@ -2421,7 +2421,10 @@ impl CoreManager {
                 item.eta_secs = Some(0);
                 self.safe_upsert_download(&item, None)?;
 
-                let today = Utc::now().format("%Y-%m-%d").to_string();
+                let today = chrono::Local::now()
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string();
                 let _ = self.db.record_daily_stats(&today, total_bytes, 0, 1);
 
                 self.emit_upserted(item.clone());
@@ -3860,8 +3863,25 @@ impl CoreManager {
                     .list_downloads()?
                     .into_iter()
                     .find(|x| x.id == id)
+                    .or_else(|| self.downloads.read().get(&id).cloned())
                     .ok_or(FluxaError::NotFound(id))?;
+                if d.status != DownloadStatus::Completed {
+                    return Err(FluxaError::Io(
+                        "Checksum computation requires a completed download".to_string(),
+                    ));
+                }
                 let path = PathBuf::from(&d.dir).join(&d.file_name);
+                if !path.exists() {
+                    return Err(FluxaError::Io(format!(
+                        "File not found on disk: {}",
+                        path.display()
+                    )));
+                }
+                if path.is_dir() {
+                    return Err(FluxaError::Io(
+                        "Cannot compute single-file checksum on a directory download".to_string(),
+                    ));
+                }
                 let hex_digest =
                     tokio::task::spawn_blocking(move || compute_file_checksum(&path, algo))
                         .await
@@ -3869,17 +3889,47 @@ impl CoreManager {
                 Ok(serde_json::json!({ "algo": algo, "checksum": hex_digest }))
             }
             CoreCommand::VerifyChecksum { id, algo, expected } => {
+                let initial = self
+                    .db
+                    .list_downloads()?
+                    .into_iter()
+                    .find(|x| x.id == id)
+                    .or_else(|| self.downloads.read().get(&id).cloned())
+                    .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
+                if initial.status != DownloadStatus::Completed {
+                    return Err(FluxaError::Io(
+                        "Checksum verification requires a completed download".to_string(),
+                    ));
+                }
+                let path = PathBuf::from(&initial.dir).join(&initial.file_name);
+                if !path.exists() {
+                    return Err(FluxaError::Io(format!(
+                        "File not found on disk: {}",
+                        path.display()
+                    )));
+                }
+                if path.is_dir() {
+                    return Err(FluxaError::Io(
+                        "Cannot compute single-file checksum on a directory download".to_string(),
+                    ));
+                }
+
+                let actual =
+                    tokio::task::spawn_blocking(move || compute_file_checksum(&path, algo))
+                        .await
+                        .map_err(|e| FluxaError::Io(format!("checksum task failed: {e}")))??;
+
+                if self.is_cancelled_or_deleted(&id) {
+                    return Err(FluxaError::Cancelled);
+                }
+
                 let mut d = self
                     .db
                     .list_downloads()?
                     .into_iter()
                     .find(|x| x.id == id)
-                    .ok_or(FluxaError::NotFound(id))?;
-                let path = PathBuf::from(&d.dir).join(&d.file_name);
-                let actual =
-                    tokio::task::spawn_blocking(move || compute_file_checksum(&path, algo))
-                        .await
-                        .map_err(|e| FluxaError::Io(format!("checksum task failed: {e}")))??;
+                    .or_else(|| self.downloads.read().get(&id).cloned())
+                    .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
 
                 let normalized_expected = expected
                     .as_deref()
@@ -3901,9 +3951,8 @@ impl CoreManager {
                 d.checksum_algo = Some(algo);
                 d.expected_checksum = normalized_expected.clone();
                 d.computed_checksum = Some(actual.clone());
-                d.revision = d.revision.saturating_add(1);
-                self.db.upsert_download(&d, None)?;
-                self.emit(CoreEvent::DownloadUpserted(Box::new(d)));
+                self.safe_upsert_download(&d, None)?;
+                self.emit_upserted(d);
 
                 let result = fluxa_common::ChecksumVerifyResult {
                     algo,
@@ -4272,7 +4321,7 @@ impl CoreManager {
                     .map(|d| (d.date.clone(), d))
                     .collect();
 
-                let today = Utc::now().date_naive();
+                let today = chrono::Local::now().date_naive();
                 let today_str = today.format("%Y-%m-%d").to_string();
                 let (today_bytes, today_count) = daily_map
                     .get(&today_str)

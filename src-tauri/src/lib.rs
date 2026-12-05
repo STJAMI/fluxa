@@ -31,22 +31,50 @@ async fn fluxa_dispatch(
         .map_err(|e| e.to_string())
 }
 
+static PICK_FOLDER_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct PickFolderGuard;
+
+impl Drop for PickFolderGuard {
+    fn drop(&mut self) {
+        PICK_FOLDER_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 async fn pick_folder(
     window: tauri::WebviewWindow,
     initial_dir: Option<String>,
 ) -> Result<Option<String>, String> {
+    if PICK_FOLDER_OPEN
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let _guard = PickFolderGuard;
+
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("Select Download Folder")
         .set_parent(&window);
     if let Some(dir) = initial_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let path = std::path::Path::new(dir);
-        if path.is_dir() {
-            dialog = dialog.set_directory(path);
+        let normalized = fluxa_core::normalize_windows_launch_path(std::path::Path::new(dir));
+        let path = std::path::Path::new(&normalized);
+        if let Some(existing_dir) = path
+            .ancestors()
+            .find(|p| !p.as_os_str().is_empty() && p.is_dir())
+        {
+            dialog = dialog.set_directory(existing_dir);
         }
     }
     let picked = dialog.pick_folder().await;
-    Ok(picked.map(|handle| handle.path().to_string_lossy().to_string()))
+    Ok(picked.map(|handle| fluxa_core::normalize_windows_launch_path(handle.path())))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -135,9 +163,14 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                 core: Arc::clone(&core),
             });
 
-            // Register Firefox Native Messaging Host on startup if `fluxa-host.exe` sits next to `fluxa.exe`
-            let (host_exe, manifest_path) = core.resolve_native_host_paths();
-            let _ = register_firefox_native_host(&host_exe, &manifest_path);
+            // Only auto-register Firefox Native Messaging Host in HKCU when NOT running in
+            // portable mode and `fluxa-host.exe` sits beside `fluxa.exe`.
+            if !core.portable_mode {
+                let (host_exe, manifest_path) = core.resolve_native_host_paths();
+                if host_exe.is_file() {
+                    let _ = register_firefox_native_host(&host_exe, &manifest_path);
+                }
+            }
 
             // Handle CLI commands if any were provided on first launch
             let core_cli = Arc::clone(&core);
@@ -165,16 +198,41 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
             });
             let start_minimized = opts.background || settings.start_minimized;
 
-            if let Some(window) = app.get_webview_window("main") {
-                #[cfg(target_os = "windows")]
-                {
-                    if window_vibrancy::apply_mica(&window, None).is_err() {
-                        let _ = window_vibrancy::apply_acrylic(&window, Some((11, 13, 20, 210)));
-                    }
+            let window = if let Some(existing) = app.get_webview_window("main") {
+                existing
+            } else {
+                let win_cfg = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|w| w.label == "main")
+                    .cloned();
+                let mut win_builder = if let Some(ref cfg) = win_cfg {
+                    tauri::WebviewWindowBuilder::from_config(app.handle(), cfg)?
+                } else {
+                    tauri::WebviewWindowBuilder::new(
+                        app.handle(),
+                        "main",
+                        tauri::WebviewUrl::default(),
+                    )
+                };
+                if core.portable_mode {
+                    let wv2_dir = core.data_dir.join("webview2");
+                    let _ = std::fs::create_dir_all(&wv2_dir);
+                    win_builder = win_builder.data_directory(wv2_dir);
                 }
-                if start_minimized {
-                    let _ = window.hide();
+                win_builder.build()?
+            };
+
+            #[cfg(target_os = "windows")]
+            {
+                if window_vibrancy::apply_mica(&window, None).is_err() {
+                    let _ = window_vibrancy::apply_acrylic(&window, Some((11, 13, 20, 210)));
                 }
+            }
+            if start_minimized {
+                let _ = window.hide();
             }
 
             // Build system tray icon & menu

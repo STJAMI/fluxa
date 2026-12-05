@@ -28,19 +28,24 @@ pub struct FirefoxNativeHostManifest {
 
 impl FirefoxNativeHostManifest {
     pub fn for_binary_path(host_exe_path: &Path) -> Self {
+        let clean_path = if cfg!(windows) {
+            crate::post_actions::normalize_windows_launch_path(host_exe_path)
+        } else {
+            host_exe_path.to_string_lossy().into_owned()
+        };
         Self {
             name: NATIVE_HOST_NAME.to_string(),
             description: "Fluxa Download Manager Native Messaging Bridge".to_string(),
-            path: host_exe_path.to_string_lossy().into_owned(),
+            path: clean_path,
             kind: "stdio".to_string(),
             allowed_extensions: vec![EXTENSION_ID.to_string()],
         }
     }
 }
 
-/// Writes the native host JSON manifest to `manifest_path` and registers it in
-/// `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host` (no admin privileges required).
-pub fn register_firefox_native_host(
+/// Writes the UTF-8-without-BOM native host JSON manifest to `manifest_path` without modifying
+/// the Windows registry.
+pub fn write_firefox_native_host_manifest(
     host_exe_path: &Path,
     manifest_path: &Path,
 ) -> FluxaResult<()> {
@@ -52,7 +57,38 @@ pub fn register_firefox_native_host(
         .map_err(|e| FluxaError::Io(e.to_string()))?;
     // UTF-8 explicitly without BOM
     std::fs::write(manifest_path, json.as_bytes())?;
+    Ok(())
+}
 
+/// Writes the native host JSON manifest to `manifest_path` and registers it in
+/// `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host` (no admin privileges required).
+pub fn register_firefox_native_host(
+    host_exe_path: &Path,
+    manifest_path: &Path,
+) -> FluxaResult<()> {
+    write_firefox_native_host_manifest(host_exe_path, manifest_path)?;
+
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+
+        let clean_manifest = crate::post_actions::normalize_windows_launch_path(manifest_path);
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key_path = format!(r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}");
+        let (key, _) = hkcu
+            .create_subkey(&key_path)
+            .map_err(|e| FluxaError::Io(format!("Registry write failed: {e}")))?;
+        key.set_value("", &clean_manifest)
+            .map_err(|e| FluxaError::Io(format!("Registry value set failed: {e}")))?;
+    }
+
+    Ok(())
+}
+
+/// Removes `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host` and deletes the
+/// native messaging manifest file if present.
+pub fn unregister_firefox_native_host(manifest_path: &Path) -> FluxaResult<()> {
     #[cfg(windows)]
     {
         use winreg::enums::HKEY_CURRENT_USER;
@@ -60,13 +96,15 @@ pub fn register_firefox_native_host(
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let key_path = format!(r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}");
-        let (key, _) = hkcu
-            .create_subkey(&key_path)
-            .map_err(|e| FluxaError::Io(format!("Registry write failed: {e}")))?;
-        key.set_value("", &manifest_path.to_string_lossy().as_ref())
-            .map_err(|e| FluxaError::Io(format!("Registry value set failed: {e}")))?;
+        let _ = hkcu.delete_subkey_all(&key_path);
     }
 
+    if manifest_path.exists() {
+        let _ = std::fs::remove_file(manifest_path);
+    }
+    if let Some(parent) = manifest_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
     Ok(())
 }
 

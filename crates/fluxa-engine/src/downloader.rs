@@ -200,6 +200,17 @@ pub fn build_http_client(
     proxy: Option<&ProxyConfig>,
     opts: HttpClientOptions<'_>,
 ) -> FluxaResult<reqwest::Client> {
+    build_http_client_with_redirect_policy(proxy, opts, None)
+}
+
+/// Builds a `reqwest::Client` using Fluxa's shared proxy/header/TLS configuration plus an
+/// optional custom `reqwest::redirect::Policy` (used by Site Grabber to enforce SSRF and
+/// `same_domain_only` policies on every redirect hop).
+pub fn build_http_client_with_redirect_policy(
+    proxy: Option<&ProxyConfig>,
+    opts: HttpClientOptions<'_>,
+    custom_redirect: Option<reqwest::redirect::Policy>,
+) -> FluxaResult<reqwest::Client> {
     let mut headers = HeaderMap::new();
     if let Some(hdr_map) = opts.headers {
         for (k, v) in hdr_map {
@@ -241,7 +252,9 @@ pub fn build_http_client(
     if let Some(t) = opts.timeout {
         builder = builder.timeout(t);
     }
-    if let Some(hops) = opts.redirect_limit {
+    if let Some(policy) = custom_redirect {
+        builder = builder.redirect(policy);
+    } else if let Some(hops) = opts.redirect_limit {
         builder = builder.redirect(reqwest::redirect::Policy::limited(hops));
     }
 

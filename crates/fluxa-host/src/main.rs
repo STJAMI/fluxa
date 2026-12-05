@@ -1,10 +1,42 @@
 use std::io::{self, BufReader};
 
 use fluxa_common::HostToExtensionMessage;
-use fluxa_host::{forward_to_core_over_pipe, read_native_frame, write_native_frame};
+use fluxa_host::{
+    forward_to_core_over_pipe, read_native_frame, register_native_host_for_exe,
+    unregister_native_host_for_exe, write_native_frame,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--register-native-host") {
+        let cur_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Failed to resolve fluxa-host executable path: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = register_native_host_for_exe(&cur_exe) {
+            eprintln!("Failed to register Firefox native messaging host: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--unregister-native-host") {
+        let cur_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Failed to resolve fluxa-host executable path: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = unregister_native_host_for_exe(&cur_exe) {
+            eprintln!("Failed to unregister Firefox native messaging host: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut stdout = io::stdout();

@@ -1,66 +1,32 @@
 ; Fluxa Download Manager — Tauri 2 NSIS Installer Hooks
-; Registers and unregisters the Firefox Native Messaging host manifest (UTF-8, no BOM)
-; under HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host.
+; Delegates Firefox Native Messaging host registration (UTF-8 without BOM) to
+; `fluxa-host.exe --register-native-host` / `--unregister-native-host` under
+; HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host.
 
-!macro FluxaEscapeJsonPath INPUT OUTPUT
-  Push $0
-  Push $1
-  Push $2
-  Push $3
-  Push $4
-  StrCpy $0 "${INPUT}"
-  StrCpy $1 ""
-  StrLen $2 $0
-  IntCmp $2 0 fluxa_esc_done
-  StrCpy $3 0
-fluxa_esc_loop:
-  StrCpy $4 $0 1 $3
-  StrCmp $4 "" fluxa_esc_done
-  StrCmp $4 "\" 0 fluxa_esc_not_bs
-    StrCpy $1 "$1\\"
-    Goto fluxa_esc_next
-fluxa_esc_not_bs:
-  StrCpy $1 "$1$4"
-fluxa_esc_next:
-  IntOp $3 $3 + 1
-  Goto fluxa_esc_loop
-fluxa_esc_done:
-  StrCpy ${OUTPUT} $1
-  Pop $4
-  Pop $3
-  Pop $2
-  Pop $1
-  Pop $0
-!macroend
+!include "LogicLib.nsh"
 
 !macro NSIS_HOOK_POSTINSTALL
-  CreateDirectory "$APPDATA\Fluxa"
-  CreateDirectory "$APPDATA\Fluxa\native-messaging"
+  nsExec::ExecToLog '"$INSTDIR\fluxa-host.exe" --register-native-host'
+!macroend
 
-  Push $5
-  Push $6
-  !insertmacro FluxaEscapeJsonPath "$INSTDIR\fluxa-host.exe" $5
-
-  FileOpen $6 "$APPDATA\Fluxa\native-messaging\com.fluxa.host.json" w
-  FileWrite $6 '{$\r$\n'
-  FileWrite $6 '  "name": "com.fluxa.host",$\r$\n'
-  FileWrite $6 '  "description": "Fluxa Download Manager Native Messaging Bridge",$\r$\n'
-  FileWrite $6 '  "path": "$5",$\r$\n'
-  FileWrite $6 '  "type": "stdio",$\r$\n'
-  FileWrite $6 '  "allowed_extensions": [$\r$\n'
-  FileWrite $6 '    "fluxa-extension@fluxa.app"$\r$\n'
-  FileWrite $6 '  ]$\r$\n'
-  FileWrite $6 '}$\r$\n'
-  FileClose $6
-
-  WriteRegStr HKCU "Software\Mozilla\NativeMessagingHosts\com.fluxa.host" "" "$APPDATA\Fluxa\native-messaging\com.fluxa.host.json"
-
-  Pop $6
-  Pop $5
+!macro NSIS_HOOK_PREUNINSTALL
+  ${If} $UpdateMode <> 1
+    IfFileExists "$INSTDIR\fluxa-host.exe" 0 +2
+      nsExec::ExecToLog '"$INSTDIR\fluxa-host.exe" --unregister-native-host'
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.fluxa.host"
-  Delete "$APPDATA\Fluxa\native-messaging\com.fluxa.host.json"
-  RMDir "$APPDATA\Fluxa\native-messaging"
+  ${If} $UpdateMode <> 1
+    IfFileExists "$INSTDIR\fluxa-host.exe" 0 +2
+      nsExec::ExecToLog '"$INSTDIR\fluxa-host.exe" --unregister-native-host'
+    DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.fluxa.host"
+    Delete "$APPDATA\Fluxa\native-messaging\com.fluxa.host.json"
+    RMDir "$APPDATA\Fluxa\native-messaging"
+    ${If} $DeleteAppDataCheckboxState = 1
+      RMDir /r "$APPDATA\Fluxa"
+    ${Else}
+      RMDir "$APPDATA\Fluxa"
+    ${EndIf}
+  ${EndIf}
 !macroend

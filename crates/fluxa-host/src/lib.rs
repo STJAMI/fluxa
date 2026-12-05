@@ -6,10 +6,11 @@
 //!   and auto-launches `fluxa.exe --background` if the core is not yet running.
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fluxa_common::{
-    brand::{APP_NAME, APP_VERSION, NAMED_PIPE_PATH},
+    brand::{APP_NAME, APP_VERSION, NAMED_PIPE_PATH, NATIVE_HOST_NAME},
     ExtensionToHostMessage, FluxaError, FluxaResult, HostToExtensionMessage,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,6 +18,40 @@ use tokio::net::windows::named_pipe::ClientOptions;
 
 /// Maximum allowed Native Messaging frame size (1 MiB) to prevent memory exhaustion.
 pub use fluxa_common::{validate_extension_message, MAX_NATIVE_MESSAGE_BYTES};
+
+/// Resolves the Firefox Native Messaging manifest path corresponding to `host_exe_path`
+/// (honoring `portable.flag` beside `host_exe_path` or `%APPDATA%\Fluxa\native-messaging`).
+pub fn resolve_manifest_path_for_host_exe(host_exe_path: &Path) -> PathBuf {
+    let exe_dir = host_exe_path.parent().unwrap_or_else(|| Path::new("."));
+    let (data_dir, _) = fluxa_core::resolve_data_directory_for_exe(exe_dir);
+    data_dir
+        .join("native-messaging")
+        .join(format!("{NATIVE_HOST_NAME}.json"))
+}
+
+/// Writes the UTF-8-without-BOM Firefox Native Messaging manifest for `host_exe_path` to
+/// `manifest_path` (used by `--register-native-host` and offline manifest encoding tests).
+pub fn write_native_host_manifest_for_exe(
+    host_exe_path: &Path,
+    manifest_path: &Path,
+) -> FluxaResult<()> {
+    fluxa_core::write_firefox_native_host_manifest(host_exe_path, manifest_path)
+}
+
+/// Writes the UTF-8-without-BOM Firefox Native Messaging manifest and registers
+/// `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host` for `host_exe_path`.
+pub fn register_native_host_for_exe(host_exe_path: &Path) -> FluxaResult<PathBuf> {
+    let manifest_path = resolve_manifest_path_for_host_exe(host_exe_path);
+    fluxa_core::register_firefox_native_host(host_exe_path, &manifest_path)?;
+    Ok(manifest_path)
+}
+
+/// Removes `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host` and deletes the
+/// manifest file associated with `host_exe_path`.
+pub fn unregister_native_host_for_exe(host_exe_path: &Path) -> FluxaResult<()> {
+    let manifest_path = resolve_manifest_path_for_host_exe(host_exe_path);
+    fluxa_core::unregister_firefox_native_host(&manifest_path)
+}
 
 /// Reads a single 32-bit length-prefixed Native Messaging JSON frame from `reader`.
 pub fn read_native_frame<R: Read>(reader: &mut R) -> FluxaResult<Option<ExtensionToHostMessage>> {

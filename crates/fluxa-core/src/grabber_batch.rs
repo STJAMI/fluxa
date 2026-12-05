@@ -18,7 +18,8 @@ use fluxa_common::{
     LinkCheckItem, ProxyConfig, QueueConfig, ScheduleConfig, SiteGrabberRequest, SiteRule,
 };
 use fluxa_engine::{
-    build_http_client, filename_from_url, parse_metalink_xml, probe_url, HttpClientOptions,
+    build_http_client_with_redirect_policy, filename_from_url, parse_metalink_xml, probe_url,
+    HttpClientOptions,
 };
 use glob::Pattern;
 use regex::Regex;
@@ -73,10 +74,166 @@ pub fn expand_batch_pattern(pattern: &str) -> FluxaResult<Vec<String>> {
     Ok(out)
 }
 
-/// Evaluates whether `path` is permitted by `robots.txt` rules for `User-agent: *`.
+/// Maximum response body bytes read for `robots.txt` or HTML pages in Site Grabber (2 MiB).
+pub const MAX_GRABBER_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns `true` if `ip` is loopback, private, link-local (including cloud metadata
+/// `169.254.169.254`), unspecified, broadcast, multicast, or Carrier-Grade NAT (`100.64.0.0/10`).
+pub fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ssrf_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+        }
+    }
+}
+
+fn is_always_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_always_blocked_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local
+        }
+    }
+}
+
+fn validate_grabber_url_sync(url: &Url) -> Result<(), &'static str> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Site Grabber only supports http:// and https:// URLs");
+    }
+    let Some(host) = url.host() else {
+        return Err("Site Grabber URL is missing a host");
+    };
+    match host {
+        url::Host::Ipv4(v4) => {
+            let ip = std::net::IpAddr::V4(v4);
+            if is_always_blocked_ip(ip) {
+                return Err("Disallowed link-local, unspecified, or multicast IP address");
+            }
+            #[cfg(not(test))]
+            if is_disallowed_ssrf_ip(ip) {
+                return Err("Disallowed loopback or private IP address in Site Grabber");
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            let ip = std::net::IpAddr::V6(v6);
+            if is_always_blocked_ip(ip) {
+                return Err("Disallowed link-local, unspecified, or multicast IPv6 address");
+            }
+            #[cfg(not(test))]
+            if is_disallowed_ssrf_ip(ip) {
+                return Err("Disallowed loopback or private IPv6 address in Site Grabber");
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() {
+                return Err("Site Grabber URL host is empty");
+            }
+            #[cfg(not(test))]
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err("Disallowed local hostname in Site Grabber");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn validate_grabber_url_target(
+    url: &Url,
+    #[allow(unused_variables)] proxy: Option<&ProxyConfig>,
+) -> FluxaResult<()> {
+    validate_grabber_url_sync(url).map_err(|msg| FluxaError::SecurityViolation(msg.to_string()))?;
+
+    #[cfg(not(test))]
+    {
+        let uses_explicit_proxy = matches!(
+            proxy.map(|p| &p.kind),
+            Some(
+                fluxa_common::ProxyKind::Http
+                    | fluxa_common::ProxyKind::Https
+                    | fluxa_common::ProxyKind::Socks5
+            )
+        );
+        if !uses_explicit_proxy {
+            if let Some(url::Host::Domain(domain)) = url.host() {
+                let port = url.port_or_known_default().unwrap_or(80);
+                if let Ok(addrs) = tokio::net::lookup_host((domain, port)).await {
+                    for addr in addrs {
+                        if is_disallowed_ssrf_ip(addr.ip()) {
+                            return Err(FluxaError::SecurityViolation(format!(
+                                "Disallowed private or loopback DNS resolution for host '{domain}'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_response_text_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> FluxaResult<String> {
+    use futures_util::StreamExt;
+
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| FluxaError::Network(e.to_string()))?;
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take_len = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take_len]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Evaluates whether `path` is permitted by `robots.txt` rules for `User-agent: *` (or `Fluxa`),
+/// properly handling stacked `User-agent:` group headers and longest-prefix `Allow`/`Disallow` rules.
 pub fn is_allowed_by_robots_txt(robots_txt: &str, url_path: &str) -> bool {
-    let mut in_wildcard_agent = false;
-    let mut disallows: Vec<String> = Vec::new();
+    let mut group_matches = false;
+    let mut seen_rule_in_group = false;
+    // (is_allow, prefix)
+    let mut rules: Vec<(bool, String)> = Vec::new();
 
     for raw_line in robots_txt.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -87,14 +244,45 @@ pub fn is_allowed_by_robots_txt(robots_txt: &str, url_path: &str) -> bool {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if key == "user-agent" {
-                in_wildcard_agent = val == "*";
-            } else if key == "disallow" && in_wildcard_agent && !val.is_empty() {
-                disallows.push(val.to_string());
+                if seen_rule_in_group {
+                    group_matches = false;
+                    seen_rule_in_group = false;
+                }
+                let ua_lower = val.to_ascii_lowercase();
+                if val == "*" || ua_lower.contains("fluxa") {
+                    group_matches = true;
+                }
+            } else {
+                seen_rule_in_group = true;
+                if group_matches && !val.is_empty() {
+                    if key == "disallow" {
+                        rules.push((false, val.to_string()));
+                    } else if key == "allow" {
+                        rules.push((true, val.to_string()));
+                    }
+                }
             }
         }
     }
 
-    !disallows.iter().any(|rule| url_path.starts_with(rule))
+    let mut best_match: Option<(usize, bool)> = None;
+    for (is_allow, prefix) in &rules {
+        if url_path.starts_with(prefix.as_str()) {
+            let len = prefix.len();
+            let replace = match best_match {
+                None => true,
+                Some((best_len, best_allow)) => len > best_len || (len == best_len && *is_allow && !best_allow),
+            };
+            if replace {
+                best_match = Some((len, *is_allow));
+            }
+        }
+    }
+
+    match best_match {
+        Some((_, is_allow)) => is_allow,
+        None => true,
+    }
 }
 
 /// Crawls a website up to `req.max_depth` (1..=5) and returns matching downloadable files
@@ -104,24 +292,51 @@ pub async fn crawl_site_grabber(
     categories: &[Category],
     proxy: Option<&ProxyConfig>,
 ) -> FluxaResult<Vec<GrabbedFileCandidate>> {
-    let start_url =
+    let mut start_url =
         Url::parse(&req.start_url).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
+    start_url.set_fragment(None);
+    validate_grabber_url_target(&start_url, proxy).await?;
+
     let start_host = start_url.host_str().unwrap_or("").to_ascii_lowercase();
     let max_depth = req.max_depth.clamp(1, 5);
     let max_files = req.max_files.clamp(1, 2000);
 
-    let client = build_http_client(
+    let same_domain_only = req.same_domain_only;
+    let redirect_start_host = start_host.clone();
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects in Site Grabber");
+        }
+        let next_url = attempt.url();
+        if let Err(reason) = validate_grabber_url_sync(next_url) {
+            return attempt.error(reason);
+        }
+        if same_domain_only
+            && next_url.host_str().unwrap_or("").to_ascii_lowercase() != redirect_start_host
+        {
+            return attempt.error("Cross-domain redirect blocked by same_domain_only");
+        }
+        attempt.follow()
+    });
+
+    let client = build_http_client_with_redirect_policy(
         proxy,
         HttpClientOptions {
             timeout: Some(Duration::from_secs(12)),
             ..HttpClientOptions::default()
         },
+        Some(redirect_policy),
     )?;
 
     let robots_txt = if req.respect_robots_txt {
-        if let Ok(robots_url) = start_url.join("/robots.txt") {
+        if let Ok(mut robots_url) = start_url.join("/robots.txt") {
+            robots_url.set_fragment(None);
             match client.get(robots_url).send().await {
-                Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
+                Ok(resp) if resp.status().is_success() => {
+                    read_response_text_capped(resp, MAX_GRABBER_BODY_BYTES)
+                        .await
+                        .unwrap_or_default()
+                }
                 _ => String::new(),
             }
         } else {
@@ -153,6 +368,9 @@ pub async fn crawl_site_grabber(
         if candidates.len() >= max_files {
             break;
         }
+        if validate_grabber_url_target(&current_url, proxy).await.is_err() {
+            continue;
+        }
         if req.respect_robots_txt
             && !robots_txt.is_empty()
             && !is_allowed_by_robots_txt(&robots_txt, current_url.path())
@@ -179,17 +397,21 @@ pub async fn crawl_site_grabber(
             .to_ascii_lowercase();
 
         if content_type.contains("text/html") {
-            let Ok(html) = resp.text().await else {
+            let Ok(html) = read_response_text_capped(resp, MAX_GRABBER_BODY_BYTES).await else {
                 continue;
             };
             let links = extract_links_from_html(&current_url, &html);
-            for link in links {
+            for mut link in links {
+                link.set_fragment(None);
                 let link_str = link.to_string();
                 if visited_urls.contains(&link_str) {
                     continue;
                 }
                 visited_urls.insert(link_str.clone());
 
+                if validate_grabber_url_sync(&link).is_err() {
+                    continue;
+                }
                 if req.same_domain_only
                     && link.host_str().unwrap_or("").to_ascii_lowercase() != start_host
                 {
@@ -235,8 +457,6 @@ pub async fn crawl_site_grabber(
                     if candidates.len() >= max_files {
                         break;
                     }
-                } else if depth < max_depth {
-                    queue.push_back((link, depth + 1));
                 }
             }
         }
@@ -261,8 +481,9 @@ fn extract_links_from_html(base: &Url, html: &str) -> Vec<Url> {
                 {
                     continue;
                 }
-                if let Ok(resolved) = base.join(raw) {
+                if let Ok(mut resolved) = base.join(raw) {
                     if resolved.scheme() == "http" || resolved.scheme() == "https" {
+                        resolved.set_fragment(None);
                         urls.push(resolved);
                     }
                 }
