@@ -2,8 +2,72 @@
  * Fluxa Floating Video Download Button Content Script
  * Uses Shadow DOM to isolate styles from the host page.
  */
+function getVideoExtApi() {
+  if (typeof browser !== 'undefined' && browser) {
+    return { raw: browser, isPromise: true };
+  }
+  if (typeof chrome !== 'undefined' && chrome) {
+    return { raw: chrome, isPromise: false };
+  }
+  return { raw: null, isPromise: false };
+}
+
+function queryExtensionStorage(keys) {
+  const ctx = getVideoExtApi();
+  if (!ctx.raw || !ctx.raw.storage || !ctx.raw.storage.local) {
+    return Promise.resolve({});
+  }
+  if (ctx.isPromise) {
+    try {
+      return Promise.resolve(ctx.raw.storage.local.get(keys))
+        .then((v) => v || {})
+        .catch(() => ({}));
+    } catch {
+      return Promise.resolve({});
+    }
+  }
+  return new Promise((resolve) => {
+    try {
+      ctx.raw.storage.local.get(keys, (stored) => resolve(stored || {}));
+    } catch {
+      resolve({});
+    }
+  });
+}
+
+function sendExtensionMessage(msg, cb) {
+  const ctx = getVideoExtApi();
+  if (!ctx.raw || !ctx.raw.runtime || !ctx.raw.runtime.sendMessage) {
+    cb({ ok: false, error: 'host_unreachable' });
+    return;
+  }
+  if (ctx.isPromise) {
+    try {
+      Promise.resolve(ctx.raw.runtime.sendMessage(msg))
+        .then((res) => cb(res))
+        .catch(() => cb({ ok: false, error: 'host_unreachable' }));
+    } catch {
+      cb({ ok: false, error: 'host_unreachable' });
+    }
+    return;
+  }
+  try {
+    ctx.raw.runtime.sendMessage(msg, (res) => {
+      if (ctx.raw.runtime && ctx.raw.runtime.lastError) {
+        cb({ ok: false, error: 'host_unreachable' });
+      } else {
+        cb(res);
+      }
+    });
+  } catch {
+    cb({ ok: false, error: 'host_unreachable' });
+  }
+}
+
 (() => {
-  const api = typeof browser !== 'undefined' ? browser : (typeof chrome !== 'undefined' ? chrome : null);
+  if (typeof document === 'undefined') return;
+  const ctx = getVideoExtApi();
+  const api = ctx.raw;
 
   let attachedVideos = new WeakSet();
   let overlayContainer = null;
@@ -18,25 +82,14 @@
   }
 
   function initVideoButtonPreference() {
-    if (!api || !api.storage || !api.storage.local) return;
-    try {
-      const maybePromise = api.storage.local.get('videoButtonEnabled', (stored) => {
-        if (stored && stored.videoButtonEnabled === false) {
-          videoButtonEnabled = false;
-          hideAllOverlays();
-        }
-      });
-      if (maybePromise && typeof maybePromise.then === 'function') {
-        maybePromise.then((stored) => {
-          if (stored && stored.videoButtonEnabled === false) {
-            videoButtonEnabled = false;
-            hideAllOverlays();
-          }
-        }).catch(() => {});
+    queryExtensionStorage('videoButtonEnabled').then((stored) => {
+      if (stored && stored.videoButtonEnabled === false) {
+        videoButtonEnabled = false;
+        hideAllOverlays();
       }
-    } catch {}
+    });
 
-    if (api.storage.onChanged && api.storage.onChanged.addListener) {
+    if (api && api.storage && api.storage.onChanged && api.storage.onChanged.addListener) {
       api.storage.onChanged.addListener((changes, areaName) => {
         if ((areaName === 'local' || !areaName) && changes && Object.prototype.hasOwnProperty.call(changes, 'videoButtonEnabled')) {
           videoButtonEnabled = changes.videoButtonEnabled.newValue !== false;
@@ -255,19 +308,7 @@
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       handleVideoButtonClick(video, {
-        sendMessage: (msg, cb) => {
-          try {
-            api.runtime.sendMessage(msg, (res) => {
-              if (api.runtime.lastError) {
-                cb({ ok: false, error: 'host_unreachable' });
-              } else {
-                cb(res);
-              }
-            });
-          } catch {
-            cb({ ok: false, error: 'host_unreachable' });
-          }
-        },
+        sendMessage: sendExtensionMessage,
         setButtonState: (state, detail) => {
           if (state === 'sending') {
             btn.disabled = true;
@@ -377,8 +418,16 @@ function handleVideoButtonClick(video, deps) {
 }
 
 if (typeof window !== 'undefined') {
-  window.FluxaVideoButton = { handleVideoButtonClick };
+  window.FluxaVideoButton = {
+    handleVideoButtonClick,
+    queryExtensionStorage,
+    sendExtensionMessage,
+  };
 }
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { handleVideoButtonClick };
+  module.exports = {
+    handleVideoButtonClick,
+    queryExtensionStorage,
+    sendExtensionMessage,
+  };
 }

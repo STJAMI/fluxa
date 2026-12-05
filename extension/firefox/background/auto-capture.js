@@ -208,7 +208,11 @@
     }
 
     var cookieHeader = getCookies
-      ? await getCookies(downloadItem.url, downloadItem.cookieStoreId)
+      ? await getCookies(
+          downloadItem.url,
+          downloadItem.cookieStoreId,
+          downloadItem.referrer || undefined
+        )
       : '';
 
     var fileName = downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : undefined;

@@ -21,6 +21,13 @@
     /slice-\d+/i,
   ];
 
+  function matchesDomain(host, domain) {
+    if (!host || !domain) return false;
+    var h = host.toLowerCase();
+    var d = domain.toLowerCase();
+    return h === d || h.endsWith('.' + d);
+  }
+
   /**
    * Normalizes an adaptive streaming / range-chunk URL into a stable deduplication key.
    * e.g. YouTube googlevideo.com/videoplayback requests with identical id and itag
@@ -34,7 +41,7 @@
       var pathname = parsed.pathname.toLowerCase();
 
       // YouTube videoplayback
-      if (host.includes('googlevideo.com') || pathname.includes('/videoplayback')) {
+      if (matchesDomain(host, 'googlevideo.com') || pathname.includes('/videoplayback')) {
         var id = parsed.searchParams.get('id') || '';
         var itag = parsed.searchParams.get('itag') || '';
         if (id && itag) {
@@ -140,7 +147,7 @@
         try {
           host = new URL(url).hostname.toLowerCase();
         } catch (e) {}
-        if (host.includes('googlevideo.com') || pathname.includes('/videoplayback')) {
+        if (matchesDomain(host, 'googlevideo.com') || pathname.includes('/videoplayback')) {
           return true;
         }
       }
@@ -290,14 +297,14 @@
       var parsed = new URL(url);
       var h = parsed.hostname.toLowerCase();
       return (
-        h.includes('youtube.com') ||
-        h.includes('youtu.be') ||
-        h.includes('vimeo.com') ||
-        h.includes('twitch.tv') ||
-        h.includes('tiktok.com') ||
-        h.includes('twitter.com') ||
-        h.includes('x.com') ||
-        h.includes('dailymotion.com')
+        matchesDomain(h, 'youtube.com') ||
+        matchesDomain(h, 'youtu.be') ||
+        matchesDomain(h, 'vimeo.com') ||
+        matchesDomain(h, 'twitch.tv') ||
+        matchesDomain(h, 'tiktok.com') ||
+        matchesDomain(h, 'twitter.com') ||
+        matchesDomain(h, 'x.com') ||
+        matchesDomain(h, 'dailymotion.com')
       );
     } catch (e) {
       return false;

@@ -4,16 +4,25 @@
  * informs the background script to bypass auto-capture.
  */
 (() => {
+  const api = typeof browser !== 'undefined' ? browser : (typeof chrome !== 'undefined' ? chrome : null);
   let isAltPressed = false;
+
+  function fireAltMessage(payload) {
+    if (!api || !api.runtime || !api.runtime.sendMessage) return;
+    try {
+      const maybePromise = api.runtime.sendMessage(payload);
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => {});
+      }
+    } catch {}
+  }
 
   window.addEventListener(
     'keydown',
     (e) => {
       if (e.key === 'Alt') {
         isAltPressed = true;
-        try {
-          chrome.runtime.sendMessage({ type: 'ALT_KEY_STATE', altKey: true });
-        } catch {}
+        fireAltMessage({ type: 'ALT_KEY_STATE', altKey: true });
       }
     },
     true
@@ -24,9 +33,7 @@
     (e) => {
       if (e.key === 'Alt') {
         isAltPressed = false;
-        try {
-          chrome.runtime.sendMessage({ type: 'ALT_KEY_STATE', altKey: false });
-        } catch {}
+        fireAltMessage({ type: 'ALT_KEY_STATE', altKey: false });
       }
     },
     true
@@ -35,9 +42,7 @@
   function resetAltState() {
     if (isAltPressed) {
       isAltPressed = false;
-      try {
-        chrome.runtime.sendMessage({ type: 'ALT_KEY_STATE', altKey: false });
-      } catch {}
+      fireAltMessage({ type: 'ALT_KEY_STATE', altKey: false });
     }
   }
 
@@ -57,12 +62,10 @@
     'click',
     (e) => {
       if (e.altKey || isAltPressed) {
-        try {
-          chrome.runtime.sendMessage({
-            type: 'ALT_CLICK_REGISTERED',
-            timestamp: Date.now(),
-          });
-        } catch {}
+        fireAltMessage({
+          type: 'ALT_CLICK_REGISTERED',
+          timestamp: Date.now(),
+        });
       }
     },
     true
