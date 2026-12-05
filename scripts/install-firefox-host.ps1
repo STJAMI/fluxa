@@ -17,19 +17,20 @@ param (
 
 $ErrorActionPreference = "Stop"
 
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
 if (-not $HostExePath) {
-    $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
     $localExe = Join-Path $scriptDir "fluxa-host.exe"
     $repoRoot = Split-Path -Parent $scriptDir
     $releaseExe = Join-Path $repoRoot "target\release\fluxa-host.exe"
     $debugExe = Join-Path $repoRoot "target\debug\fluxa-host.exe"
 
-    if (Test-Path $localExe) {
-        $HostExePath = (Resolve-Path $localExe).Path
-    } elseif (Test-Path $releaseExe) {
-        $HostExePath = (Resolve-Path $releaseExe).Path
-    } elseif (Test-Path $debugExe) {
-        $HostExePath = (Resolve-Path $debugExe).Path
+    if (Test-Path -LiteralPath $localExe) {
+        $HostExePath = (Resolve-Path -LiteralPath $localExe).Path
+    } elseif (Test-Path -LiteralPath $releaseExe) {
+        $HostExePath = (Resolve-Path -LiteralPath $releaseExe).Path
+    } elseif (Test-Path -LiteralPath $debugExe) {
+        $HostExePath = (Resolve-Path -LiteralPath $debugExe).Path
     } else {
         $HostExePath = [System.IO.Path]::GetFullPath($releaseExe)
     }
@@ -38,14 +39,19 @@ if (-not $HostExePath) {
 }
 
 if (-not $ManifestPath) {
-    $appData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::ApplicationData)
-    $ManifestPath = Join-Path $appData "Fluxa\native-messaging\com.fluxa.host.json"
+    $portableFlag = Join-Path $scriptDir "portable.flag"
+    if (Test-Path -LiteralPath $portableFlag) {
+        $ManifestPath = Join-Path $scriptDir "data\native-messaging\com.fluxa.host.json"
+    } else {
+        $appData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::ApplicationData)
+        $ManifestPath = Join-Path $appData "Fluxa\native-messaging\com.fluxa.host.json"
+    }
 } else {
     $ManifestPath = [System.IO.Path]::GetFullPath($ManifestPath)
 }
 
 $manifestDir = [System.IO.Path]::GetDirectoryName($ManifestPath)
-if (-not (Test-Path $manifestDir)) {
+if (-not (Test-Path -LiteralPath $manifestDir)) {
     [System.IO.Directory]::CreateDirectory($manifestDir) | Out-Null
 }
 
@@ -67,13 +73,14 @@ $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 $regKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.fluxa.host"
 try {
-    if (-not (Test-Path $regKey)) {
+    if (-not (Test-Path -LiteralPath $regKey)) {
         New-Item -Path $regKey -Force | Out-Null
     }
-    Set-Item -Path $regKey -Value $ManifestPath | Out-Null
+    Set-Item -LiteralPath $regKey -Value $ManifestPath | Out-Null
     Write-Host "  Registry key:  $regKey -> (default) = $ManifestPath"
 } catch {
-    Write-Warning "Could not update registry key $($regKey): $_"
+    [Console]::Error.WriteLine("ERROR: Could not update registry key $($regKey): $_")
+    exit 1
 }
 
 Write-Host "Successfully registered Fluxa Firefox Native Messaging host:"

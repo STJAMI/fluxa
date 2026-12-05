@@ -37,9 +37,9 @@ if (-not $version) {
 }
 
 # 2. Validate zero ES module export/import statements across extension/firefox/**/*.js
-$jsFiles = Get-ChildItem -Path $extDir -Recurse -Filter "*.js" -File
+$jsFiles = @(Get-ChildItem -LiteralPath $extDir -Recurse -Filter "*.js" -File)
 foreach ($js in $jsFiles) {
-    $lines = Get-Content -Path $js.FullName
+    $lines = @(Get-Content -LiteralPath $js.FullName)
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match '^\s*(export|import)\b') {
             throw "Disallowed ES module statement in $($js.FullName):$($i + 1): $($lines[$i])"
