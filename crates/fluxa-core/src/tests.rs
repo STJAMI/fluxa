@@ -5331,3 +5331,565 @@ async fn test_e_portable_flag_keeps_all_runtime_data_under_exe_data_dir() {
     assert_eq!(mgr.resolve_temp_dir(&settings), data_dir.join("temp"));
     assert_eq!(data_dir.join("cookies-tmp"), exe_dir.path().join("data").join("cookies-tmp"));
 }
+
+#[tokio::test]
+async fn test_r2_restart_active_download_untombstones_batcher_and_emits_live_progress() {
+    let server = TestServerHandle::start().await;
+    server
+        .control
+        .throttle_chunk_delay_ms
+        .store(25, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+    let mut rx = mgr.event_tx.subscribe();
+
+    let mut req = sample_request(&server.url("/range/524288"), "restart_live.bin", &tmp);
+    req.max_connections = Some(2);
+    req.speed_limit_bps = Some(65_536);
+    let item = mgr.add_download(req).await.unwrap();
+
+    // Wait until active download emits non-zero progress while still in Downloading state
+    let pre_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut saw_initial_progress = false;
+    while tokio::time::Instant::now() < pre_deadline {
+        if let Ok(Ok(CoreEvent::ProgressBatch(batch))) =
+            tokio::time::timeout(Duration::from_millis(80), rx.recv()).await
+        {
+            if batch.diffs.iter().any(|d| d.id == item.id && d.downloaded > 0) {
+                saw_initial_progress = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_initial_progress,
+        "download must emit initial progress before active restart"
+    );
+
+    // Restart while active (previously tombstoned EventBatcher via remove_download without un-tombstoning!)
+    mgr.handle_command(CoreCommand::RestartDownload {
+        id: item.id.clone(),
+    })
+    .await
+    .expect("RestartDownload on active download must succeed");
+
+    // Drain any queued events from right before restart, then verify live non-zero ProgressBatch diffs arrive
+    let mut saw_post_restart_progress = false;
+    let mut completed = false;
+    let post_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < post_deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            if let CoreEvent::ProgressBatch(batch) = ev {
+                for diff in batch.diffs {
+                    if diff.id == item.id && diff.downloaded > 0 {
+                        saw_post_restart_progress = true;
+                    }
+                    if diff.id == item.id && diff.status == DownloadStatus::Completed {
+                        completed = true;
+                    }
+                }
+            } else if let CoreEvent::DownloadUpserted(up) = ev {
+                if up.id == item.id && up.status == DownloadStatus::Completed {
+                    completed = true;
+                }
+            }
+        }
+        if completed && saw_post_restart_progress {
+            break;
+        }
+        if let Some(d) = mgr
+            .db
+            .list_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == item.id)
+        {
+            if d.status == DownloadStatus::Completed {
+                completed = true;
+                // Flush one more batch tick if needed
+                if saw_post_restart_progress {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_post_restart_progress,
+        "restarted active download must NOT be muted in EventBatcher and must emit non-zero progress diffs"
+    );
+    assert!(completed, "restarted active download must complete cleanly");
+}
+
+#[tokio::test]
+async fn test_r2_dpapi_url_final_url_mirrors_roundtrip_no_double_encoding_and_backup_redaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("dpapi_roundtrip.db");
+    let db = Arc::new(StorageDb::open(&db_path).unwrap());
+    let mgr = CoreManager::new(Arc::clone(&db), tmp.path().to_path_buf(), false);
+
+    let orig_url = "ftp://admin:p%40ss@ftp.example.com/file.zip";
+    let orig_final_url = "https://redir_user:s%40cret@cdn.example.com/file.zip";
+    let orig_mirror_1 = "ftp://m1:m%40ir@mirror1.example.com/file.zip";
+    let orig_mirror_2 = "http://m2:plainpw99@mirror2.example.com/file.zip";
+
+    let item = DownloadItem {
+        id: "dpapi-url-item-1".into(),
+        url: orig_url.into(),
+        final_url: Some(orig_final_url.into()),
+        mirrors: vec![orig_mirror_1.into(), orig_mirror_2.into()],
+        file_name: "file.zip".into(),
+        dir: tmp.path().to_string_lossy().into_owned(),
+        size: Some(1024),
+        downloaded: 1024,
+        status: DownloadStatus::Completed,
+        kind: fluxa_common::models::DownloadKind::Ftp,
+        mode: fluxa_common::models::StreamMode::Single,
+        category_id: "compressed".into(),
+        queue_id: Some("main".into()),
+        max_connections: 1,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: Some(0),
+        created_at: 1000,
+        completed_at: Some(1010),
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: Vec::new(),
+        post_action: Default::default(),
+        tags: Vec::new(),
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: None,
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+
+    db.upsert_download(&item, None).unwrap();
+
+    // Perform 3 consecutive load -> upsert roundtrips to prove zero %2540 double-encoding
+    for _ in 0..3 {
+        let loaded = db
+            .list_downloads()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == item.id)
+            .unwrap();
+        assert_eq!(loaded.url, orig_url, "url must not double-encode %40 to %2540");
+        assert_eq!(
+            loaded.final_url.as_deref(),
+            Some(orig_final_url),
+            "final_url must roundtrip cleanly"
+        );
+        assert_eq!(
+            loaded.mirrors,
+            vec![orig_mirror_1.to_string(), orig_mirror_2.to_string()],
+            "mirrors must roundtrip cleanly"
+        );
+        db.upsert_download(&loaded, None).unwrap();
+    }
+
+    // Inspect raw SQLite columns to prove zero plaintext credentials in url, final_url, or mirrors_json
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (raw_u, raw_fu, raw_m): (String, Option<String>, String) = raw_conn
+            .query_row(
+                "SELECT url, final_url, mirrors_json FROM downloads WHERE id = ?1",
+                rusqlite::params![item.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let raw_fu = raw_fu.expect("raw final_url present");
+        for secret in ["p%40ss", "p@ss", "s%40cret", "s@cret", "m%40ir", "m@ir", "plainpw99"] {
+            assert!(
+                !raw_u.contains(secret) && !raw_fu.contains(secret) && !raw_m.contains(secret),
+                "raw SQLite must NEVER contain plaintext secret '{secret}': u={raw_u}, fu={raw_fu}, m={raw_m}"
+            );
+        }
+        assert!(raw_u.to_ascii_lowercase().contains("dpapi"));
+        assert!(raw_fu.to_ascii_lowercase().contains("dpapi"));
+        assert!(raw_m.to_ascii_lowercase().contains("dpapi"));
+    }
+
+    // Corrupted DPAPI hex on Windows must return None (never fall through to UTF-8 plaintext)
+    #[cfg(windows)]
+    {
+        let fake_hex = hex::encode(b"plaintext-fallback-attempt");
+        assert_eq!(
+            crate::db::dpapi_decrypt_from_hex(&fake_hex),
+            None,
+            "CryptUnprotectData failure on Windows must return None"
+        );
+    }
+
+    // ExportBackup must redact url, final_url, and all mirrors
+    let backup_path = tmp.path().join("redacted.fluxabak");
+    mgr.handle_command(CoreCommand::ExportBackup {
+        destination_path: backup_path.to_string_lossy().into_owned(),
+    })
+    .await
+    .unwrap();
+
+    let archive = crate::grabber_batch::read_backup_file(&backup_path).unwrap();
+    let exported = archive
+        .downloads
+        .iter()
+        .find(|d| d.id == item.id)
+        .expect("exported download");
+    let serialized = serde_json::to_string(&exported).unwrap();
+    for secret in ["p%40ss", "p@ss", "s%40cret", "s@cret", "m%40ir", "m@ir", "plainpw99"] {
+        assert!(
+            !serialized.contains(secret),
+            "ExportBackup leaked credential '{secret}': {serialized}"
+        );
+    }
+    assert!(exported.url.contains(":***@"));
+    assert!(exported.final_url.as_deref().unwrap().contains(":***@"));
+    assert!(exported.mirrors.iter().all(|m| m.contains(":***@")));
+}
+
+#[tokio::test]
+async fn test_r2_open_file_rejects_missing_or_incomplete_download_id_and_ignores_caller_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+    let _launcher_guard = crate::post_actions::lock_test_launcher_recording().await;
+
+    let arbitrary_exe = tmp.path().join("calc_payload.exe");
+    std::fs::write(&arbitrary_exe, b"MZ-fake").unwrap();
+
+    // 1. Missing download_id -> rejected even when file exists on disk
+    let err_none = mgr
+        .handle_command(CoreCommand::OpenFile {
+            path: arbitrary_exe.to_string_lossy().into_owned(),
+            download_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_none,
+        fluxa_common::FluxaError::SecurityViolation(_)
+    ));
+
+    // 2. Unknown download_id -> NotFound
+    let err_unknown = mgr
+        .handle_command(CoreCommand::OpenFile {
+            path: arbitrary_exe.to_string_lossy().into_owned(),
+            download_id: Some("non-existent-id".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_unknown, fluxa_common::FluxaError::NotFound(_)));
+
+    // 3. Non-completed download -> rejected
+    let paused_file = tmp.path().join("partial_doc.pdf");
+    std::fs::write(&paused_file, b"half").unwrap();
+    let paused_item = DownloadItem {
+        id: "openfile-paused-1".into(),
+        url: "https://example.com/partial_doc.pdf".into(),
+        final_url: None,
+        mirrors: Vec::new(),
+        file_name: "partial_doc.pdf".into(),
+        dir: tmp.path().to_string_lossy().into_owned(),
+        size: Some(100),
+        downloaded: 4,
+        status: DownloadStatus::Paused,
+        kind: fluxa_common::models::DownloadKind::Https,
+        mode: fluxa_common::models::StreamMode::Single,
+        category_id: "documents".into(),
+        queue_id: Some("main".into()),
+        max_connections: 4,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: Vec::new(),
+        post_action: Default::default(),
+        tags: Vec::new(),
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 1,
+        media_type: None,
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&paused_item, None).unwrap();
+
+    let err_paused = mgr
+        .handle_command(CoreCommand::OpenFile {
+            path: paused_file.to_string_lossy().into_owned(),
+            download_id: Some(paused_item.id.clone()),
+        })
+        .await
+        .unwrap_err();
+    assert!(err_paused.to_string().contains("not yet completed"));
+    assert!(
+        crate::post_actions::get_recorded_launches()
+            .unwrap()
+            .is_empty(),
+        "zero OS launches must occur for rejected OpenFile calls"
+    );
+
+    // 4. Valid Completed download_id with spoofed caller path -> launches ONLY item.dir + item.file_name
+    let safe_file = tmp.path().join("safe_report.pdf");
+    std::fs::write(&safe_file, b"%PDF-1.7").unwrap();
+    let mut completed_item = paused_item.clone();
+    completed_item.id = "openfile-completed-safe".into();
+    completed_item.file_name = "safe_report.pdf".into();
+    completed_item.status = DownloadStatus::Completed;
+    completed_item.downloaded = 8;
+    completed_item.size = Some(8);
+    mgr.db.upsert_download(&completed_item, None).unwrap();
+
+    mgr.handle_command(CoreCommand::OpenFile {
+        path: arbitrary_exe.to_string_lossy().into_owned(),
+        download_id: Some(completed_item.id.clone()),
+    })
+    .await
+    .unwrap();
+
+    let launches = crate::post_actions::get_recorded_launches().unwrap();
+    assert_eq!(
+        launches,
+        vec![crate::post_actions::OsLaunchTarget::OpenFile(safe_file)],
+        "OpenFile must strictly derive path from item.dir + item.file_name and ignore caller path"
+    );
+
+    // 5. Verify \\?\UNC\server\share normalization
+    assert_eq!(
+        crate::post_actions::normalize_windows_launch_path(std::path::Path::new(
+            r"\\?\UNC\nas01\downloads\archive.zip"
+        )),
+        r"\\nas01\downloads\archive.zip"
+    );
+}
+
+#[tokio::test]
+async fn test_r2_verify_checksum_rejects_incomplete_or_dir_preserves_meta_and_monotonic_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+    let mut rx = mgr.event_tx.subscribe();
+
+    // 1. In-progress item -> rejected
+    let partial_path = tmp.path().join("in_progress.bin");
+    std::fs::write(&partial_path, b"partial").unwrap();
+    let item = DownloadItem {
+        id: "chk-item-1".into(),
+        url: "https://example.com/in_progress.bin".into(),
+        final_url: None,
+        mirrors: Vec::new(),
+        file_name: "in_progress.bin".into(),
+        dir: tmp.path().to_string_lossy().into_owned(),
+        size: Some(100),
+        downloaded: 7,
+        status: DownloadStatus::Downloading,
+        kind: fluxa_common::models::DownloadKind::Https,
+        mode: fluxa_common::models::StreamMode::Single,
+        category_id: "other".into(),
+        queue_id: Some("main".into()),
+        max_connections: 4,
+        speed_limit_bps: None,
+        speed_bps: 0,
+        eta_secs: None,
+        created_at: 1000,
+        completed_at: None,
+        referer: None,
+        user_agent: None,
+        headers: Default::default(),
+        etag: None,
+        last_modified: None,
+        checksum_algo: None,
+        expected_checksum: None,
+        computed_checksum: None,
+        error: None,
+        segments: Vec::new(),
+        post_action: Default::default(),
+        tags: Vec::new(),
+        rating: 0,
+        notes: String::new(),
+        page_url: None,
+        revision: 0,
+        media_type: None,
+        media_format_id: None,
+        upload_speed_bps: None,
+        peers: None,
+    };
+    mgr.db.upsert_download(&item, None).unwrap();
+
+    let err_inprog = mgr
+        .handle_command(CoreCommand::VerifyChecksum {
+            id: item.id.clone(),
+            algo: fluxa_common::ChecksumAlgo::Sha256,
+            expected: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err_inprog.to_string().contains("completed"));
+
+    // 2. Completed directory item (e.g. multi-file torrent folder) -> rejected cleanly
+    let dir_dl_path = tmp.path().join("multi_file_torrent_folder");
+    std::fs::create_dir_all(&dir_dl_path).unwrap();
+    let mut dir_item = item.clone();
+    dir_item.id = "chk-dir-1".into();
+    dir_item.file_name = "multi_file_torrent_folder".into();
+    dir_item.status = DownloadStatus::Completed;
+    mgr.db.upsert_download(&dir_item, None).unwrap();
+
+    let err_dir = mgr
+        .handle_command(CoreCommand::VerifyChecksum {
+            id: dir_item.id.clone(),
+            algo: fluxa_common::ChecksumAlgo::Sha256,
+            expected: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err_dir.to_string().contains("directory"));
+
+    // 3. Completed file: advance revision via UpdateDownloadMeta, then run VerifyChecksum twice
+    let completed_path = tmp.path().join("verified_payload.bin");
+    std::fs::write(&completed_path, b"fluxa-round2-checksum-payload").unwrap();
+    let mut ok_item = item.clone();
+    ok_item.id = "chk-file-ok".into();
+    ok_item.file_name = "verified_payload.bin".into();
+    ok_item.status = DownloadStatus::Completed;
+    ok_item.size = Some(29);
+    ok_item.downloaded = 29;
+    mgr.db.upsert_download(&ok_item, None).unwrap();
+    mgr.downloads.write().insert(ok_item.id.clone(), ok_item.clone());
+
+    mgr.handle_command(CoreCommand::UpdateDownloadMeta {
+        id: ok_item.id.clone(),
+        tags: vec!["release".into(), "verified".into()],
+        rating: 5,
+        notes: "keep-concurrent-notes".into(),
+        post_action: None,
+    })
+    .await
+    .unwrap();
+
+    let mut seen_revisions = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let CoreEvent::DownloadUpserted(d) = ev {
+            if d.id == ok_item.id {
+                seen_revisions.push(d.revision);
+            }
+        }
+    }
+    let meta_rev = *seen_revisions.last().expect("meta upsert emitted");
+    assert!(meta_rev >= 1);
+
+    mgr.handle_command(CoreCommand::VerifyChecksum {
+        id: ok_item.id.clone(),
+        algo: fluxa_common::ChecksumAlgo::Sha256,
+        expected: None,
+    })
+    .await
+    .unwrap();
+
+    mgr.handle_command(CoreCommand::VerifyChecksum {
+        id: ok_item.id.clone(),
+        algo: fluxa_common::ChecksumAlgo::Md5,
+        expected: None,
+    })
+    .await
+    .unwrap();
+
+    let mut verify_upserts = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let CoreEvent::DownloadUpserted(d) = ev {
+            if d.id == ok_item.id {
+                verify_upserts.push(*d);
+            }
+        }
+    }
+    assert_eq!(verify_upserts.len(), 2);
+    assert!(
+        verify_upserts[0].revision > meta_rev
+            && verify_upserts[1].revision > verify_upserts[0].revision,
+        "VerifyChecksum must emit strictly monotonic revisions: meta={meta_rev}, v1={}, v2={}",
+        verify_upserts[0].revision,
+        verify_upserts[1].revision
+    );
+
+    let final_db = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == ok_item.id)
+        .unwrap();
+    assert_eq!(final_db.notes, "keep-concurrent-notes");
+    assert_eq!(final_db.tags, vec!["release".to_string(), "verified".to_string()]);
+    assert_eq!(final_db.rating, 5);
+    assert_eq!(final_db.checksum_algo, Some(fluxa_common::ChecksumAlgo::Md5));
+    assert!(final_db.computed_checksum.is_some());
+}
+
+#[test]
+fn test_r2_site_grabber_stacked_robots_and_ssrf_ip_classification() {
+    let stacked_robots = "\
+User-agent: *\n\
+User-agent: Googlebot\n\
+Disallow: /private/\n\
+Allow: /private/public-readme.pdf\n\
+\n\
+User-agent: OtherBot\n\
+Disallow: /\n";
+
+    assert!(
+        !crate::grabber_batch::is_allowed_by_robots_txt(stacked_robots, "/private/secret.zip"),
+        "stacked User-agent: * + Googlebot group must still disallow /private/secret.zip"
+    );
+    assert!(
+        crate::grabber_batch::is_allowed_by_robots_txt(
+            stacked_robots,
+            "/private/public-readme.pdf"
+        ),
+        "longest-prefix Allow rule must override shorter Disallow"
+    );
+    assert!(
+        crate::grabber_batch::is_allowed_by_robots_txt(stacked_robots, "/downloads/app.exe"),
+        "OtherBot group must not bleed into wildcard group"
+    );
+
+    assert!(crate::grabber_batch::is_disallowed_ssrf_ip(
+        "127.0.0.1".parse().unwrap()
+    ));
+    assert!(crate::grabber_batch::is_disallowed_ssrf_ip(
+        "10.0.0.5".parse().unwrap()
+    ));
+    assert!(crate::grabber_batch::is_disallowed_ssrf_ip(
+        "169.254.169.254".parse().unwrap()
+    ));
+    assert!(crate::grabber_batch::is_disallowed_ssrf_ip(
+        "100.64.1.1".parse().unwrap()
+    ));
+    assert!(crate::grabber_batch::is_disallowed_ssrf_ip(
+        "::1".parse().unwrap()
+    ));
+    assert!(!crate::grabber_batch::is_disallowed_ssrf_ip(
+        "93.184.216.34".parse().unwrap()
+    ));
+}

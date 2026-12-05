@@ -272,4 +272,111 @@ mod tests {
         };
         assert!(validate_extension_message(&bad).is_err());
     }
+
+    #[test]
+    fn native_host_manifest_writes_valid_utf8_without_bom_for_non_ascii_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let non_ascii_dir = tmp.path().join("Jörg_日本語_Загрузки_Fluxa");
+        std::fs::create_dir_all(&non_ascii_dir).unwrap();
+        // Place portable.flag so resolve_manifest_path_for_host_exe resolves inside non_ascii_dir/data
+        std::fs::write(
+            non_ascii_dir.join(fluxa_common::brand::PORTABLE_FLAG_FILE),
+            b"",
+        )
+        .unwrap();
+
+        let host_exe = non_ascii_dir.join("fluxa-host.exe");
+        std::fs::write(&host_exe, b"stub").unwrap();
+
+        let manifest_path = resolve_manifest_path_for_host_exe(&host_exe);
+        assert_eq!(
+            manifest_path,
+            non_ascii_dir
+                .join("data")
+                .join("native-messaging")
+                .join("com.fluxa.host.json")
+        );
+
+        write_native_host_manifest_for_exe(&host_exe, &manifest_path).unwrap();
+
+        let raw_bytes = std::fs::read(&manifest_path).unwrap();
+        assert!(
+            !raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "manifest JSON must never start with a UTF-8 BOM"
+        );
+        let utf8_text =
+            std::str::from_utf8(&raw_bytes).expect("manifest must be valid UTF-8, never ANSI/CP1252");
+        let parsed: fluxa_core::FirefoxNativeHostManifest =
+            serde_json::from_str(utf8_text).expect("valid Firefox native host JSON");
+
+        assert_eq!(parsed.name, "com.fluxa.host");
+        assert_eq!(parsed.kind, "stdio");
+        assert_eq!(parsed.allowed_extensions, vec!["fluxa-extension@fluxa.app"]);
+        assert!(
+            parsed.path.contains("Jörg_日本語_Загрузки_Fluxa"),
+            "non-ASCII directory characters must survive roundtrip intact: {}",
+            parsed.path
+        );
+        assert!(
+            !parsed.path.starts_with(r"\\?\"),
+            "manifest path must not start with verbatim \\\\?\\ prefix: {}",
+            parsed.path
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_client_retries_error_pipe_busy_without_failing() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let pipe_name = format!(r"\\.\pipe\fluxa-host-busy-{}", uuid::Uuid::new_v4());
+        // Create single instance (max_instances(1)) and occupy it immediately so a second open
+        // gets ERROR_PIPE_BUSY (231) until a new server instance is created 80ms later.
+        let server1 = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .unwrap();
+        let _busy_client = ClientOptions::new().open(&pipe_name).unwrap();
+        server1.connect().await.unwrap();
+
+        let pipe_for_srv2 = pipe_name.clone();
+        let srv_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let server2 = ServerOptions::new().create(&pipe_for_srv2).unwrap();
+            server2.connect().await.unwrap();
+            let mut reader = BufReader::new(server2);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let ack = HostToExtensionMessage::HandshakeAck {
+                ok: true,
+                app_name: APP_NAME.to_string(),
+                host_version: APP_VERSION.to_string(),
+                core_running: true,
+            };
+            let mut resp = serde_json::to_string(&ack).unwrap();
+            resp.push('\n');
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+        });
+
+        let reply = forward_to_core_over_pipe_path(
+            &ExtensionToHostMessage::Handshake {
+                extension_version: "1.0.0".into(),
+            },
+            &pipe_name,
+        )
+        .await
+        .unwrap();
+
+        srv_task.await.unwrap();
+        assert_eq!(
+            reply,
+            HostToExtensionMessage::HandshakeAck {
+                ok: true,
+                app_name: APP_NAME.to_string(),
+                host_version: APP_VERSION.to_string(),
+                core_running: true,
+            }
+        );
+    }
 }

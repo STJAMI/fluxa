@@ -249,41 +249,40 @@ impl PositionalFileWriter {
     }
 }
 
-/// Moves a file from `src` to `dst`, seamlessly falling back to `std::fs::copy` +
-/// `std::fs::remove_file` when the paths cross volume/device boundaries (e.g. Windows error 17).
+fn copy_file_via_temp_and_replace(src: &Path, dst: &Path, rename_err: &std::io::Error) -> FluxaResult<()> {
+    let tmp_dst = PathBuf::from(format!("{}.fluxa-copy-tmp", dst.display()));
+    let _ = std::fs::remove_file(&tmp_dst);
+    if let Err(copy_err) = std::fs::copy(src, &tmp_dst) {
+        let _ = std::fs::remove_file(&tmp_dst);
+        return Err(FluxaError::Io(format!(
+            "Failed to move file across devices from {} to {}: rename ({rename_err}), copy ({copy_err})",
+            src.display(),
+            dst.display()
+        )));
+    }
+    if let Ok(f) = File::open(&tmp_dst) {
+        let _ = f.sync_all();
+    }
+    if let Err(final_rename_err) = std::fs::rename(&tmp_dst, dst) {
+        let _ = std::fs::remove_file(&tmp_dst);
+        return Err(FluxaError::Io(format!(
+            "Failed to finalize cross-device copy to {}: {final_rename_err}",
+            dst.display()
+        )));
+    }
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+/// Moves a file from `src` to `dst`, seamlessly falling back to temp-copy + `sync_all()` +
+/// atomic `std::fs::rename` + `remove_file(src)` when crossing volume/device boundaries.
 pub fn move_file_cross_device(src: &Path, dst: &Path) -> FluxaResult<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if dst.exists() {
-        let _ = std::fs::remove_file(dst);
-    }
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(rename_err) => {
-            let tmp_dst = PathBuf::from(format!("{}.fluxa-copy-tmp", dst.display()));
-            let _ = std::fs::remove_file(&tmp_dst);
-            if let Err(copy_err) = std::fs::copy(src, &tmp_dst) {
-                let _ = std::fs::remove_file(&tmp_dst);
-                return Err(FluxaError::Io(format!(
-                    "Failed to move file across devices from {} to {}: rename ({rename_err}), copy ({copy_err})",
-                    src.display(),
-                    dst.display()
-                )));
-            }
-            if let Ok(f) = File::open(&tmp_dst) {
-                let _ = f.sync_all();
-            }
-            if let Err(final_rename_err) = std::fs::rename(&tmp_dst, dst) {
-                let _ = std::fs::remove_file(&tmp_dst);
-                return Err(FluxaError::Io(format!(
-                    "Failed to finalize cross-device copy to {}: {final_rename_err}",
-                    dst.display()
-                )));
-            }
-            let _ = std::fs::remove_file(src);
-            Ok(())
-        }
+        Err(rename_err) => copy_file_via_temp_and_replace(src, dst, &rename_err),
     }
 }
 
@@ -412,5 +411,33 @@ mod tests {
         let ads_text = std::fs::read_to_string(PathBuf::from(ads_os)).unwrap();
         assert!(ads_text.contains("ZoneId=3"));
         assert!(!ads_text.contains("pass"));
+    }
+
+    #[test]
+    fn cross_device_temp_copy_atomically_replaces_dst_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.bin");
+        let dst = dir.path().join("nested").join("dest.bin");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"atomic-cross-volume-payload").unwrap();
+        std::fs::write(&dst, b"old-content").unwrap();
+
+        let sim_exdev = std::io::Error::from_raw_os_error(17);
+        copy_file_via_temp_and_replace(&src, &dst, &sim_exdev).unwrap();
+
+        assert!(!src.exists(), "source must be removed after temp copy + rename");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"atomic-cross-volume-payload");
+        let tmp_dst = PathBuf::from(format!("{}.fluxa-copy-tmp", dst.display()));
+        assert!(!tmp_dst.exists(), "temporary sibling file must not remain");
+
+        // Failure case (missing source): existing dst must remain intact and no .fluxa-copy-tmp left behind
+        let missing_src = dir.path().join("does_not_exist.bin");
+        assert!(copy_file_via_temp_and_replace(&missing_src, &dst, &sim_exdev).is_err());
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"atomic-cross-volume-payload",
+            "failed copy must not clobber existing destination file"
+        );
+        assert!(!tmp_dst.exists(), "failed copy must clean up .fluxa-copy-tmp");
     }
 }

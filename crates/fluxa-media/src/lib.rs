@@ -2787,4 +2787,105 @@ mod tests {
         assert_eq!(args[len - 2], "--");
         assert_eq!(args[len - 1], "https://www.youtube.com/watch?v=aqz-KE-bpKQ");
     }
+
+    #[test]
+    fn test_r2_ytdlp_audio_only_selector_and_real_world_format_ids() {
+        // 1. Audio-only itag 140 produces 140+ba/140/best (NOT 140+ba/best/140) and omits --merge-output-format mp4
+        let audio_args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            Some("140"),
+            "C:\\Downloads\\%(title)s.%(ext)s",
+            None,
+            None,
+            None,
+            Some(Path::new("C:\\bin\\ffmpeg.exe")),
+        )
+        .unwrap();
+        let f_idx = audio_args.iter().position(|a| a == "-f").expect("-f flag");
+        assert_eq!(audio_args[f_idx + 1], "140+ba/140/best");
+        assert!(audio_args.contains(&"--ffmpeg-location".to_string()));
+        assert!(
+            !audio_args.contains(&"--merge-output-format".to_string()),
+            "audio-only format must NOT force --merge-output-format mp4: {audio_args:?}"
+        );
+
+        // Audio-only itag 251 or .m4a output template also omits --merge-output-format mp4
+        let opus_args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            Some("251"),
+            "C:\\Downloads\\song.webm",
+            None,
+            None,
+            None,
+            Some(Path::new("C:\\bin\\ffmpeg.exe")),
+        )
+        .unwrap();
+        let f251_idx = opus_args.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(opus_args[f251_idx + 1], "251+ba/251/best");
+        assert!(!opus_args.contains(&"--merge-output-format".to_string()));
+
+        // Video DASH format 137 keeps --merge-output-format mp4 and uses 137+ba/137/best
+        let video_args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            Some("137"),
+            "C:\\Downloads\\%(title)s.%(ext)s",
+            None,
+            None,
+            None,
+            Some(Path::new("C:\\bin\\ffmpeg.exe")),
+        )
+        .unwrap();
+        let f137_idx = video_args.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(video_args[f137_idx + 1], "137+ba/137/best");
+        assert!(video_args.contains(&"--merge-output-format".to_string()));
+
+        // 2. Real-world yt-dlp selectors with *, :, [, ], (, ), and spaces are accepted
+        let bva_args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            Some("bv*+ba/b"),
+            "out.mp4",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let fbva_idx = bva_args.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(bva_args[fbva_idx + 1], "bv*+ba/b");
+
+        let twitch_args = build_ytdlp_download_args(
+            "https://www.twitch.tv/videos/123456",
+            Some("720p60 (source)"),
+            "stream.mp4",
+            None,
+            None,
+            None,
+            Some(Path::new("C:\\bin\\ffmpeg.exe")),
+        )
+        .unwrap();
+        let ftw_idx = twitch_args.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(
+            twitch_args[ftw_idx + 1],
+            "720p60 (source)+ba/720p60 (source)/best"
+        );
+
+        let filter_args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            Some("bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best"),
+            "filtered.mp4",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(filter_args.iter().any(|a| a.contains("[height<=1080]")));
+
+        // 3. Control chars, empty strings, leading '-', and >128 chars are rejected
+        assert!(validate_ytdlp_format_id("").is_err());
+        assert!(validate_ytdlp_format_id("-f").is_err());
+        assert!(validate_ytdlp_format_id("140\n--exec=calc").is_err());
+        assert!(validate_ytdlp_format_id("140\x7f").is_err());
+        assert!(validate_ytdlp_format_id(&"a".repeat(129)).is_err());
+    }
 }
