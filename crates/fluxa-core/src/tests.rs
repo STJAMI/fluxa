@@ -5904,3 +5904,292 @@ Disallow: /\n";
         "93.184.216.34".parse().unwrap()
     ));
 }
+
+#[tokio::test]
+async fn test_r2b_deep_link_open_and_add_hardening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+    let mut rx = mgr.event_tx.subscribe();
+
+    assert_eq!(mgr.focus_request_count(), 0);
+    assert!(mgr.handle_deep_link_or_cli_arg("fluxa://open").await.is_ok());
+    assert_eq!(mgr.focus_request_count(), 1);
+
+    // Non-HTTP/FTP/magnet schemes must be rejected
+    assert!(crate::ipc::parse_deep_link_action("fluxa://add?url=file:///C:/Windows/win.ini").is_err());
+    assert!(crate::ipc::parse_deep_link_action("fluxa://add?url=javascript:alert(1)").is_err());
+    assert!(mgr.handle_deep_link_or_cli_arg("fluxa://add?url=file:///C:/Windows/win.ini").await.is_err());
+
+    // Valid fluxa://add must ignore untrusted ?dir=, sanitize filename, and open capture dialog (not silent start)
+    let deep_link = "fluxa://add?url=https%3A%2F%2Fexample.com%2Frelease.zip&dir=C%3A%5CWindows%5CSystem32&filename=..%2Fevil.zip";
+    let parsed = crate::ipc::parse_deep_link_action(deep_link).expect("valid fluxa://add must parse");
+    match parsed {
+        crate::ipc::DeepLinkAction::CaptureDialog(req) => {
+            assert_eq!(req.url, "https://example.com/release.zip");
+            assert!(req.dir.is_none(), "untrusted ?dir= query param must be ignored");
+            assert_eq!(req.start_mode, StartMode::AddToQueue);
+            let fname = req.file_name.as_deref().unwrap_or("");
+            assert!(
+                !fname.contains('/') && !fname.contains('\\'),
+                "filename must strip path separators: {:?}",
+                req.file_name
+            );
+        }
+        other => panic!("expected CaptureDialog, got {other:?}"),
+    }
+
+    assert!(mgr.handle_deep_link_or_cli_arg(deep_link).await.is_ok());
+    assert!(
+        mgr.db.list_downloads().unwrap().is_empty(),
+        "fluxa://add must not silently insert/start a download without user confirmation"
+    );
+
+    let mut saw_capture = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let CoreEvent::BrowserCaptureRequested(payload) = evt {
+            if payload.url == "https://example.com/release.zip" {
+                saw_capture = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_capture, "fluxa://add must emit BrowserCaptureRequested");
+}
+
+#[test]
+fn test_r2b_batch_pattern_cross_case_and_json_scheme_filter() {
+    assert!(
+        crate::grabber_batch::expand_batch_pattern("https://example.com/[Z-a].zip").is_err(),
+        "cross-case [Z-a] range must be rejected"
+    );
+    assert!(
+        crate::grabber_batch::expand_batch_pattern("https://example.com/[a-Z].zip").is_err(),
+        "cross-case [a-Z] range must be rejected"
+    );
+
+    let json_payload = r#"[
+        {"url": "https://example.com/ok.zip"},
+        {"url": "ftp://files.example.com/pub/archive.tar.gz"},
+        {"url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"},
+        {"url": "file:///C:/Windows/System32/cmd.exe"},
+        {"url": "javascript:alert(1)"},
+        {"url": "data:text/plain;base64,SGVsbG8="}
+    ]"#;
+    let urls = crate::grabber_batch::parse_external_import_urls("json", json_payload).unwrap();
+    assert_eq!(
+        urls,
+        vec![
+            "https://example.com/ok.zip".to_string(),
+            "ftp://files.example.com/pub/archive.tar.gz".to_string(),
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_r2b_import_backup_normalizes_active_status_and_clears_tombstones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let mut req = sample_request("https://example.com/backup-item.zip", "backup-item.zip", &tmp);
+    req.start_mode = StartMode::SaveForLater;
+    let item = mgr.add_download(req).await.unwrap();
+
+    // Mark the item as actively Downloading in DB before exporting backup
+    let mut active_item = item.clone();
+    active_item.status = DownloadStatus::Downloading;
+    mgr.db.upsert_download(&active_item, None).unwrap();
+
+    let backup_path = tmp.path().join("backup.fluxabackup");
+    mgr.handle_command(CoreCommand::ExportBackup {
+        destination_path: backup_path.to_string_lossy().to_string(),
+    })
+    .await
+    .unwrap();
+
+    // Cancel & remove item so its ID is tombstoned in cancelled_ids and batcher
+    mgr.handle_command(CoreCommand::CancelDownload {
+        id: item.id.clone(),
+        delete_partial_file: true,
+    })
+    .await
+    .unwrap();
+
+    // Import backup
+    mgr.handle_command(CoreCommand::ImportBackup {
+        source_path: backup_path.to_string_lossy().to_string(),
+    })
+    .await
+    .unwrap();
+
+    let in_mem = mgr
+        .downloads
+        .read()
+        .get(&item.id)
+        .cloned()
+        .expect("ImportBackup must reload downloads in memory");
+    assert_eq!(
+        in_mem.status,
+        DownloadStatus::Paused,
+        "ImportBackup must normalize active 'downloading' rows to Paused"
+    );
+    let in_db = mgr
+        .db
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == item.id)
+        .expect("imported item must exist in DB");
+    assert_eq!(in_db.status, DownloadStatus::Paused);
+
+    // Verify batcher tombstone was cleared so progress updates for the re-imported ID are not muted
+    mgr.batcher.record_diff(fluxa_common::ProgressDiff {
+        id: item.id.clone(),
+        revision: 2,
+        downloaded: 123,
+        size: Some(1000),
+        speed_bps: 100,
+        eta_secs: Some(8),
+        status: DownloadStatus::Downloading,
+        error: None,
+        segments: Vec::new(),
+        upload_speed_bps: None,
+        peers: None,
+    });
+    let batch = mgr.batcher.flush_batch();
+    let saw_progress = match batch {
+        Some(CoreEvent::ProgressBatch(payload)) => {
+            payload.diffs.iter().any(|d| d.id == item.id)
+        }
+        _ => false,
+    };
+    assert!(
+        saw_progress,
+        "ImportBackup must clear batcher tombstones so re-imported IDs are not muted"
+    );
+}
+
+#[tokio::test]
+async fn test_r2b_pause_all_then_resume_all_restarts_stopping_unqueued_worker() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Serve a 64 KiB body slowly in chunks so PauseAll hits while the worker is active
+    let payload: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+    let server_payload = payload.clone();
+    let server_task = tokio::spawn(async move {
+        let mut served = 0usize;
+        while served < 6 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            served += 1;
+            let body = server_payload.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let is_head = req_str.starts_with("HEAD ");
+
+                let mut range_start = 0usize;
+                for line in req_str.lines() {
+                    if let Some(val) = line.strip_prefix("Range: bytes=").or_else(|| line.strip_prefix("range: bytes=")) {
+                        if let Some(start_str) = val.split('-').next() {
+                            if let Ok(s) = start_str.trim().parse::<usize>() {
+                                range_start = s.min(body.len());
+                            }
+                        }
+                    }
+                }
+
+                if is_head {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let slice = &body[range_start..];
+                let header = if range_start > 0 {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        range_start,
+                        body.len() - 1,
+                        body.len(),
+                        slice.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    )
+                };
+                if sock.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                for chunk in slice.chunks(4096) {
+                    if sock.write_all(chunk).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+    let mut req = sample_request(&format!("http://{addr}/slow.bin"), "slow.bin", &tmp);
+    req.queue_id = None;
+    req.max_connections = Some(1);
+    req.start_mode = StartMode::StartNow;
+
+    let item = mgr.add_download(req).await.unwrap();
+
+    // Wait until the download enters Downloading
+    let start_wait = std::time::Instant::now();
+    let mut entered_downloading = false;
+    while start_wait.elapsed() < std::time::Duration::from_secs(5) {
+        if mgr
+            .downloads
+            .read()
+            .get(&item.id)
+            .map(|d| d.status == DownloadStatus::Downloading)
+            .unwrap_or(false)
+        {
+            entered_downloading = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        entered_downloading,
+        "unqueued download should enter Downloading state"
+    );
+
+    // PauseAll immediately followed by ResumeAll while worker is stopping
+    mgr.handle_command(CoreCommand::PauseAll).await.unwrap();
+    mgr.handle_command(CoreCommand::ResumeAll).await.unwrap();
+
+    // Wait for completion
+    let mut completed = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(d) = mgr.downloads.read().get(&item.id) {
+            if d.status == DownloadStatus::Completed {
+                completed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    server_task.abort();
+    assert!(
+        completed,
+        "unqueued download must resume and complete after rapid PauseAll -> ResumeAll"
+    );
+}

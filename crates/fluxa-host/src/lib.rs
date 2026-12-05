@@ -431,4 +431,37 @@ mod tests {
             }
         );
     }
+
+    #[tokio::test]
+    async fn passive_sniffed_media_does_not_spawn_core_when_pipe_offline() {
+        let missing_pipe = format!(r"\\.\pipe\fluxa-offline-{}", uuid::Uuid::new_v4());
+        let msg = ExtensionToHostMessage::SniffedMedia(fluxa_common::SniffedMediaItem {
+            id: "sniff-1".into(),
+            tab_id: 7,
+            tab_url: "https://example.com/watch".into(),
+            tab_title: "Example".into(),
+            media_url: "https://cdn.example.com/video.m3u8".into(),
+            content_type: "application/vnd.apple.mpegurl".into(),
+            size: None,
+            kind: fluxa_common::DownloadKind::Hls,
+            detected_at: 1_735_689_600,
+            headers: Default::default(),
+        });
+
+        let start = std::time::Instant::now();
+        let reply = forward_to_core_over_pipe_path(&msg, &missing_pipe)
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "passive SniffedMedia must return immediately without spawning/polling core"
+        );
+        assert_eq!(
+            reply,
+            HostToExtensionMessage::DownloadAccepted {
+                ok: true,
+                download_id: "ignored_core_offline".into(),
+            }
+        );
+    }
 }
