@@ -289,14 +289,18 @@ export const AddDownloadDialog: React.FC = () => {
 
   const handleExpandPattern = async () => {
     if (!batchPattern.trim()) return;
+    setBatchError(null);
+    setImportSourceLabel(null);
     setExpanding(true);
     try {
       const res = await coreClient.dispatch('expand_batch_pattern', {
         pattern: batchPattern.trim(),
       });
-      setExpandedUrls(res);
-    } catch {
-      setExpandedUrls([batchPattern]);
+      setExpandedUrls(Array.isArray(res) ? res : []);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setExpandedUrls([]);
+      setBatchError(msg || 'Invalid batch pattern.');
     } finally {
       setExpanding(false);
     }
@@ -379,7 +383,6 @@ export const AddDownloadDialog: React.FC = () => {
       const requests: AddDownloadRequest[] = expandedUrls.map((u) => ({
         url: u,
         dir: destinationDir || undefined,
-        category_id: categoryId || undefined,
         queue_id: queueId || undefined,
         max_connections: connections,
         start_mode: startMode,
@@ -401,6 +404,14 @@ export const AddDownloadDialog: React.FC = () => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+
+    const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      setExpandedUrls([]);
+      setImportSourceLabel(null);
+      setBatchError(`File "${file.name}" exceeds the 5 MiB import size limit.`);
+      return;
+    }
 
     setBatchError(null);
     setExpanding(true);

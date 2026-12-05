@@ -47,6 +47,8 @@ export const DetailDrawer: React.FC = () => {
   const [checksumError, setChecksumError] = useState<string | null>(null);
   const [copiedHash, setCopiedHash] = useState(false);
   const [computingHash, setComputingHash] = useState(false);
+  const activeItemIdRef = useRef<string | null>(item?.id ?? null);
+  activeItemIdRef.current = item?.id ?? null;
 
   // Metadata form state
   const [tags, setTags] = useState<string[]>([]);
@@ -73,6 +75,7 @@ export const DetailDrawer: React.FC = () => {
           : null
       );
       setChecksumError(null);
+      setComputingHash(false);
       const pa = item.post_action || { type: 'none' };
       if (pa.type === 'rename_by_template') {
         setPostActionType('rename_by_template');
@@ -197,22 +200,27 @@ export const DetailDrawer: React.FC = () => {
   };
 
   const handleComputeChecksum = async () => {
+    const requestItemId = item.id;
     setComputingHash(true);
     setChecksumError(null);
     try {
       const trimmedExpected = expectedHashInput.trim();
       const res = await coreClient.dispatch('verify_checksum', {
-        id: item.id,
+        id: requestItemId,
         algo: checksumAlgo,
         expected: trimmedExpected || null,
       });
+      if (activeItemIdRef.current !== requestItemId) return;
       setComputedHash(res.actual);
       setChecksumMatched(res.matched ?? null);
     } catch (err) {
+      if (activeItemIdRef.current !== requestItemId) return;
       console.error('[DetailDrawer] Checksum error:', err);
       setChecksumError(err instanceof Error ? err.message : String(err));
     } finally {
-      setComputingHash(false);
+      if (activeItemIdRef.current === requestItemId) {
+        setComputingHash(false);
+      }
     }
   };
 

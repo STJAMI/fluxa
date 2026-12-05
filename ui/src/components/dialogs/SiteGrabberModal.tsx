@@ -200,7 +200,7 @@ export const SiteGrabberModal: React.FC = () => {
         dir: saveDir.trim() || undefined,
         queue_id: queueId || undefined,
         category_id: item.category_id || undefined,
-        start_immediately: true,
+        start_mode: 'add_to_queue',
       }));
       await coreClient.dispatch('add_batch', { requests });
       setOpen(false);

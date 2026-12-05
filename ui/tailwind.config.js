@@ -1,3 +1,6 @@
+const withAlpha = (cssVar) =>
+  `color-mix(in srgb, var(${cssVar}) calc(<alpha-value> * 100%), transparent)`;
+
 /** @type {import('tailwindcss').Config} */
 export default {
   content: [
@@ -14,36 +17,36 @@ export default {
         'gradient-glass': 'var(--gradient-glass)',
       },
       colors: {
-        base: 'var(--bg-base)',
+        base: withAlpha('--bg-base'),
         surface: {
-          DEFAULT: 'var(--glass-surface)',
-          hover: 'var(--glass-surface-hover)',
-          active: 'var(--glass-surface-active)',
+          DEFAULT: withAlpha('--glass-surface'),
+          hover: withAlpha('--glass-surface-hover'),
+          active: withAlpha('--glass-surface-active'),
         },
         border: {
-          DEFAULT: 'var(--glass-border)',
-          hover: 'var(--glass-border-hover)',
-          focus: 'var(--glass-border-focus)',
+          DEFAULT: withAlpha('--glass-border'),
+          hover: withAlpha('--glass-border-hover'),
+          focus: withAlpha('--glass-border-focus'),
         },
         content: {
-          primary: 'var(--text-primary)',
-          secondary: 'var(--text-secondary)',
-          muted: 'var(--text-muted)',
+          primary: withAlpha('--text-primary'),
+          secondary: withAlpha('--text-secondary'),
+          muted: withAlpha('--text-muted'),
         },
         accent: {
-          primary: 'var(--accent-primary)',
-          hover: 'var(--accent-hover)',
-          secondary: 'var(--accent-secondary)',
+          primary: withAlpha('--accent-primary'),
+          hover: withAlpha('--accent-hover'),
+          secondary: withAlpha('--accent-secondary'),
         },
         status: {
-          success: 'var(--success)',
-          warning: 'var(--warning)',
-          error: 'var(--error)',
-          downloading: 'var(--status-downloading)',
-          completed: 'var(--status-completed)',
-          paused: 'var(--status-paused)',
-          failed: 'var(--status-failed)',
-          queued: 'var(--status-queued)',
+          success: withAlpha('--success'),
+          warning: withAlpha('--warning'),
+          error: withAlpha('--error'),
+          downloading: withAlpha('--status-downloading'),
+          completed: withAlpha('--status-completed'),
+          paused: withAlpha('--status-paused'),
+          failed: withAlpha('--status-failed'),
+          queued: withAlpha('--status-queued'),
         },
       },
       fontFamily: {

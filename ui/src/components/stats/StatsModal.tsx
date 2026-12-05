@@ -174,7 +174,7 @@ export const StatsModal: React.FC = () => {
 
             <div data-testid="stats-kpi-speed" className="p-3 rounded-control bg-base/50 border border-border">
               <div className="flex items-center gap-1.5 text-[11px] text-content-muted mb-1">
-                <Activity className="w-3.5 h-3.5 text-amber-400" />
+                <Activity className="w-3.5 h-3.5 text-status-warning" />
                 <span>Active Speed</span>
               </div>
               <div className="font-mono text-sm font-bold text-content-primary">
