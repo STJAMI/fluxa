@@ -124,11 +124,31 @@ export const SegmentMapMini: React.FC<SegmentMapMiniProps> = React.memo(
       []
     );
 
+    const segmentsRef = useRef(segments);
+    segmentsRef.current = segments;
+
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas || !segments || segments.length === 0) return;
       drawSegments(canvas, segments);
     }, [segments, drawSegments]);
+
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas || typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        const nextW = entry?.contentRect?.width ?? canvas.clientWidth;
+        if (nextW > 0 && Math.abs(nextW - widthRef.current) >= 1) {
+          widthRef.current = nextW;
+          if (segmentsRef.current && segmentsRef.current.length > 0) {
+            drawSegments(canvas, segmentsRef.current, nextW);
+          }
+        }
+      });
+      observer.observe(canvas);
+      return () => observer.disconnect();
+    }, [drawSegments]);
 
     if (!segments || segments.length === 0) return null;
 

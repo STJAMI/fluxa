@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Search,
@@ -44,16 +44,29 @@ export function isVideoDomainOrYtdlp(url: string, mediaType?: string | null): bo
   }
 }
 
+const MAX_TORRENT_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB safety cap
+
 function formatDuration(secs?: number | null): string {
-  if (!secs) return '';
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
+  if (!secs || !Number.isFinite(secs) || secs <= 0) return '';
+  const total = Math.floor(secs);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
   if (m < 60) {
     return `${m}:${s.toString().padStart(2, '0')}`;
   }
   const h = Math.floor(m / 60);
   const remM = m % 60;
   return `${h}:${remM.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+}
+
+function isSupportedDownloadUrl(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  return (
+    lower.startsWith('http://') ||
+    lower.startsWith('https://') ||
+    lower.startsWith('ftp://') ||
+    lower.startsWith('magnet:')
+  );
 }
 
 function resolveCategoryId(categories: { id: string }[], canonicalId: string): string {
@@ -110,6 +123,9 @@ export const AddDownloadDialog: React.FC = () => {
   // Submitting
   const [submitting, setSubmitting] = useState(false);
 
+  const prevOpenRef = useRef(false);
+  const probeSeqRef = useRef(0);
+
   // Detected protocol / stream kind
   const detectedProtocol = React.useMemo(() => {
     const trimmed = url.trim().toLowerCase();
@@ -122,10 +138,9 @@ export const AddDownloadDialog: React.FC = () => {
     return null;
   }, [url, mediaType]);
 
-  // Auto-fill from clipboard on open and handle Escape key
+  // Escape handler when dialog is open
   useEffect(() => {
     if (!addDialogOpen) return;
-
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -134,15 +149,27 @@ export const AddDownloadDialog: React.FC = () => {
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [addDialogOpen]);
 
-    setDestinationDir(settings.default_download_dir);
-    setCategoryId(resolveCategoryId(categories, 'other'));
-    setConnections(settings.default_connections || 8);
-    setQueueId(settings.default_queue_id || 'main');
+  // Initialize fields ONLY on open transition (prevents background settings updates from wiping user input)
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = addDialogOpen;
+    if (!addDialogOpen || wasOpen) return;
+
+    const latestState = useFluxaStore.getState();
+    const latestSettings = latestState.settings;
+    const latestCategories = latestState.categories;
+
+    setDestinationDir(latestSettings.default_download_dir);
+    setCategoryId(resolveCategoryId(latestCategories, 'other'));
+    setConnections(latestSettings.default_connections || 8);
+    setQueueId(latestSettings.default_queue_id || 'main');
     setStartMode('start_now');
     setTorrentBytesB64(null);
 
-    const pending = useFluxaStore.getState().pendingCaptureRequest;
+    const pending = latestState.pendingCaptureRequest;
     if (pending) {
       setUrl(pending.url);
       if (pending.file_name) {
@@ -162,7 +189,7 @@ export const AddDownloadDialog: React.FC = () => {
       }
       if (pending.torrent_bytes_b64) {
         setTorrentBytesB64(pending.torrent_bytes_b64);
-        setCategoryId(resolveCategoryId(categories, 'torrents'));
+        setCategoryId(resolveCategoryId(latestCategories, 'torrents'));
       }
       // Always default to 'start_now' for the primary submit action when prefilling from capture
       setStartMode('start_now');
@@ -177,12 +204,12 @@ export const AddDownloadDialog: React.FC = () => {
         handleProbe(pending.url, pending.media_type, nextMeta);
       }
       clearPendingCaptureRequest();
-    } else if (settings.clipboard_monitor) {
+    } else if (latestSettings.clipboard_monitor) {
       const tryReadClipboard = async () => {
         try {
-          const text = await navigator.clipboard.readText();
-          if (text && (text.startsWith('http://') || text.startsWith('https://') || text.startsWith('magnet:'))) {
-            setUrl(text.trim());
+          const text = (await navigator.clipboard.readText())?.trim();
+          if (text && isSupportedDownloadUrl(text)) {
+            setUrl(text);
           }
         } catch {
           // Clipboard read permission might be denied
@@ -191,11 +218,7 @@ export const AddDownloadDialog: React.FC = () => {
 
       tryReadClipboard();
     }
-
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [addDialogOpen, settings.default_download_dir, settings.default_connections, settings.clipboard_monitor]);
+  }, [addDialogOpen, clearPendingCaptureRequest]);
 
   const handleProbe = async (
     targetUrl?: string,
@@ -207,9 +230,10 @@ export const AddDownloadDialog: React.FC = () => {
       user_agent?: string | null;
     }
   ) => {
-    const probeTarget = targetUrl || url;
-    if (!probeTarget.trim()) return;
+    const probeTarget = (targetUrl || url).trim();
+    if (!probeTarget) return;
 
+    const seq = ++probeSeqRef.current;
     setProbing(true);
     setProbeError(null);
 
@@ -220,11 +244,12 @@ export const AddDownloadDialog: React.FC = () => {
     if (isVideo) {
       try {
         const mediaRes = await coreClient.dispatch('probe_media_url', {
-          url: probeTarget.trim(),
+          url: probeTarget,
           cookies: effectiveMeta.cookies || undefined,
           referrer: effectiveMeta.referer || undefined,
           user_agent: effectiveMeta.user_agent || undefined,
         });
+        if (probeSeqRef.current !== seq) return;
         setMediaProbeResult(mediaRes);
         setMediaType('ytdlp');
         if (mediaRes.formats && mediaRes.formats.length > 0) {
@@ -234,9 +259,10 @@ export const AddDownloadDialog: React.FC = () => {
         } else {
           setFileName(mediaRes.title);
         }
-        setCategoryId(resolveCategoryId(categories, 'video'));
+        setCategoryId(resolveCategoryId(useFluxaStore.getState().categories, 'video'));
         return;
       } catch (err: any) {
+        if (probeSeqRef.current !== seq) return;
         const errMsg = err?.message || String(err);
         if (errMsg.includes('yt-dlp') || errMsg.includes('not found')) {
           setProbeError('yt-dlp not detected. Please install or configure yt-dlp in Settings > Media Tools.');
@@ -245,28 +271,35 @@ export const AddDownloadDialog: React.FC = () => {
         }
         return;
       } finally {
-        setProbing(false);
+        if (probeSeqRef.current === seq) {
+          setProbing(false);
+        }
       }
     }
 
     try {
       const res = await coreClient.dispatch('probe_url', {
-        url: probeTarget.trim(),
+        url: probeTarget,
         headers: effectiveMeta.headers || {},
         cookies: effectiveMeta.cookies || undefined,
       });
+      if (probeSeqRef.current !== seq) return;
       setProbeResult(res);
       setFileName(res.file_name);
       if (res.suggested_category_id) {
-        const matched = categories.find(
+        const cats = useFluxaStore.getState().categories;
+        const matched = cats.find(
           (c) => c.id === res.suggested_category_id || c.id === `cat-${res.suggested_category_id}`
         );
         setCategoryId(matched ? matched.id : res.suggested_category_id);
       }
-    } catch (err) {
+    } catch {
+      if (probeSeqRef.current !== seq) return;
       setProbeError('Failed to inspect remote URL. Server may be unreachable.');
     } finally {
-      setProbing(false);
+      if (probeSeqRef.current === seq) {
+        setProbing(false);
+      }
     }
   };
 
@@ -308,7 +341,12 @@ export const AddDownloadDialog: React.FC = () => {
 
   const handleSubmitSingle = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!url.trim()) return;
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl) return;
+    if (!torrentBytesB64 && !isSupportedDownloadUrl(trimmedUrl)) {
+      setProbeError('Enter a valid http://, https://, ftp://, or magnet: URL, or choose a .torrent file.');
+      return;
+    }
 
     setSubmitting(true);
     setProbeError(null);
@@ -436,6 +474,8 @@ export const AddDownloadDialog: React.FC = () => {
   };
 
   const handleClose = () => {
+    probeSeqRef.current += 1;
+    setProbing(false);
     setAddDialogOpen(false);
     clearPendingCaptureRequest();
     setCapturedMeta({});
@@ -456,16 +496,39 @@ export const AddDownloadDialog: React.FC = () => {
 
   if (!addDialogOpen) return null;
 
+  const checksumAlgoLabel =
+    checksumAlgo === 'sha256'
+      ? 'SHA-256'
+      : checksumAlgo === 'sha512'
+      ? 'SHA-512'
+      : checksumAlgo === 'sha1'
+      ? 'SHA-1'
+      : 'MD5';
+
+  const singleSubmitLabel = submitting
+    ? 'Adding...'
+    : startMode === 'add_to_queue'
+    ? 'Add to Queue'
+    : startMode === 'save_for_later'
+    ? 'Save (Paused)'
+    : 'Download Now';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-base/60 backdrop-blur-sm animate-in fade-in duration-150">
-      <div data-testid="add-download-dialog" className="glass-panel w-full max-w-xl rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-download-title"
+        data-testid="add-download-dialog"
+        className="glass-panel w-full max-w-xl rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
+      >
         {/* Dialog Header */}
         <div className="h-12 border-b border-border bg-surface px-4 flex items-center justify-between select-none">
           <div className="flex items-center gap-2">
             <div className="p-1 rounded-control bg-accent-primary/10 text-accent-primary">
               <Sparkles className="w-4 h-4" />
             </div>
-            <h2 className="text-sm font-semibold text-content-primary">
+            <h2 id="add-download-title" className="text-sm font-semibold text-content-primary">
               Add New Download
             </h2>
           </div>
@@ -500,7 +563,9 @@ export const AddDownloadDialog: React.FC = () => {
             </div>
 
             <button
+              type="button"
               onClick={handleClose}
+              aria-label="Close Add Download dialog"
               className="text-content-muted hover:text-content-primary p-1 rounded-control transition-colors"
             >
               <X className="w-4 h-4" />
@@ -510,7 +575,7 @@ export const AddDownloadDialog: React.FC = () => {
 
         {/* Tab 1: Single URL */}
         {tab === 'single' ? (
-          <form onSubmit={handleSubmitSingle} className="p-5 flex flex-col gap-4 overflow-y-auto max-h-[80vh]">
+          <form onSubmit={handleSubmitSingle} noValidate className="p-5 flex flex-col gap-4 overflow-y-auto max-h-[80vh]">
             {/* URL Input */}
             <div>
               <div className="flex items-center justify-between mb-1">
@@ -545,8 +610,14 @@ export const AddDownloadDialog: React.FC = () => {
                   value={url}
                   onChange={(e) => {
                     const val = e.target.value;
+                    probeSeqRef.current += 1;
+                    setProbing(false);
                     setUrl(val);
                     setTorrentBytesB64(null);
+                    setProbeResult(null);
+                    setMediaProbeResult(null);
+                    setSelectedFormatId(null);
+                    setProbeError(null);
                     const lower = val.trim().toLowerCase();
                     if (lower.startsWith('magnet:') || lower.endsWith('.torrent')) {
                       const cat = categories.find((c) => c.id === 'cat-torrents' || c.id === 'torrents');
@@ -572,6 +643,10 @@ export const AddDownloadDialog: React.FC = () => {
                           }
                         }
                       } catch {}
+                    } else if (lower.endsWith('.torrent')) {
+                      setMediaType('torrent');
+                    } else {
+                      setMediaType(null);
                     }
                   }}
                   placeholder="https://example.com/file.iso, magnet:?xt=urn:btih:..., ftp://..."
@@ -588,7 +663,16 @@ export const AddDownloadDialog: React.FC = () => {
                     accept=".torrent"
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = '';
                       if (file) {
+                        if (file.size > MAX_TORRENT_FILE_BYTES) {
+                          setProbeError('Torrent file exceeds the 10 MiB safety limit.');
+                          return;
+                        }
+                        setProbeError(null);
+                        setProbeResult(null);
+                        setMediaProbeResult(null);
+                        setSelectedFormatId(null);
                         setUrl(file.name);
                         const strippedName = file.name.replace(/\.torrent$/i, '');
                         setFileName(strippedName);
@@ -608,6 +692,7 @@ export const AddDownloadDialog: React.FC = () => {
                           setTorrentBytesB64(b64);
                         } catch (err) {
                           console.error('Failed to read .torrent file:', err);
+                          setProbeError('Failed to read the selected .torrent file.');
                         }
                       }
                     }}
@@ -868,7 +953,7 @@ export const AddDownloadDialog: React.FC = () => {
                     type="text"
                     value={expectedChecksum}
                     onChange={(e) => setExpectedChecksum(e.target.value)}
-                    placeholder="Paste SHA-256 hash"
+                    placeholder={`Paste ${checksumAlgoLabel} hash`}
                     className="flex-1 glass-input text-xs font-mono"
                   />
                 </div>
@@ -949,13 +1034,13 @@ export const AddDownloadDialog: React.FC = () => {
                 disabled={submitting || !url.trim()}
                 className="gradient-btn h-9 px-5 text-xs font-semibold rounded-control disabled:opacity-50"
               >
-                <span>{submitting ? 'Adding...' : 'Download Now'}</span>
+                <span>{singleSubmitLabel}</span>
               </button>
             </div>
           </form>
         ) : (
           /* Tab 2: Batch Pattern & File Import */
-          <form onSubmit={handleSubmitBatch} className="p-5 flex flex-col gap-4">
+          <form onSubmit={handleSubmitBatch} className="p-5 flex flex-col gap-4 overflow-y-auto max-h-[80vh]">
             <div>
               <label htmlFor="batch-pattern-input" className="block text-xs font-medium text-content-secondary mb-1">
                 Batch Pattern Expression
@@ -1074,6 +1159,48 @@ export const AddDownloadDialog: React.FC = () => {
                     </option>
                   )}
                 </select>
+              </div>
+            </div>
+
+            {/* Batch Start Mode Picker */}
+            <div>
+              <label className="block text-xs font-medium text-content-secondary mb-1.5">
+                Download Action
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStartMode('start_now')}
+                  className={`px-3 py-1.5 rounded-control text-xs font-medium border text-center transition-all ${
+                    startMode === 'start_now'
+                      ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                      : 'border-border text-content-muted hover:text-content-primary hover:bg-surface-hover'
+                  }`}
+                >
+                  Start Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStartMode('add_to_queue')}
+                  className={`px-3 py-1.5 rounded-control text-xs font-medium border text-center transition-all ${
+                    startMode === 'add_to_queue'
+                      ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                      : 'border-border text-content-muted hover:text-content-primary hover:bg-surface-hover'
+                  }`}
+                >
+                  Add to Queue
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStartMode('save_for_later')}
+                  className={`px-3 py-1.5 rounded-control text-xs font-medium border text-center transition-all ${
+                    startMode === 'save_for_later'
+                      ? 'border-accent-primary bg-accent-primary/15 text-accent-primary'
+                      : 'border-border text-content-muted hover:text-content-primary hover:bg-surface-hover'
+                  }`}
+                >
+                  Save (Paused)
+                </button>
               </div>
             </div>
 

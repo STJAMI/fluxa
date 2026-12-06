@@ -33,6 +33,8 @@
 
   --gradient-accent: linear-gradient(135deg, #9D80FF 0%, #22D3EE 100%);
   --gradient-accent-hover: linear-gradient(135deg, #AE95FF 0%, #38BDF8 100%);
+  --gradient-btn-bg: linear-gradient(135deg, #5B3CE8 0%, #0891B2 100%);
+  --gradient-btn-hover: linear-gradient(135deg, #4F32D6 0%, #0E7490 100%);
   --gradient-progress: linear-gradient(90deg, #9D80FF 0%, #22D3EE 100%);
   --gradient-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.0) 100%);
 
@@ -71,6 +73,8 @@
 
   --gradient-accent: linear-gradient(135deg, #6A4BFF 0%, #0EA5C6 100%);
   --gradient-accent-hover: linear-gradient(135deg, #7B5EFF 0%, #0284C7 100%);
+  --gradient-btn-bg: linear-gradient(135deg, #5534E0 0%, #0369A1 100%);
+  --gradient-btn-hover: linear-gradient(135deg, #4928CC 0%, #075985 100%);
   --gradient-progress: linear-gradient(90deg, #6A4BFF 0%, #0EA5C6 100%);
   --gradient-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0.3) 100%);
 

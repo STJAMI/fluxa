@@ -23,6 +23,7 @@ export class MockCoreClient implements CoreClient {
   private subscribers = new Set<(event: CoreEvent) => void>();
   private snapshot: InitialStateSnapshot;
   private downloadRevisions = new Map<string, number>();
+  private simIntervalId: number | null = null;
 
   constructor() {
     this.snapshot = this.createInitialSnapshot();
@@ -49,8 +50,8 @@ export class MockCoreClient implements CoreClient {
     ];
 
     const defaultQueues: QueueConfig[] = [
-      { id: 'queue-main', name: 'Main Queue', max_parallel: 2, speed_limit_bps: null },
-      { id: 'queue-night', name: 'Night Queue', max_parallel: 4, speed_limit_bps: 10_000_000 },
+      { id: 'main', name: 'Main Queue', max_parallel: 2, speed_limit_bps: null },
+      { id: 'night', name: 'Night Queue', max_parallel: 4, speed_limit_bps: 10_000_000 },
     ];
 
     const defaultSchedules: ScheduleConfig[] = [
@@ -59,7 +60,7 @@ export class MockCoreClient implements CoreClient {
         name: 'Overnight Download Window',
         start_time: '02:00',
         stop_time: '07:00',
-        days_of_week: [1, 2, 3, 4, 5, 6, 7],
+        days_of_week: [0, 1, 2, 3, 4, 5, 6],
         repeat: true,
         action_on_finish: { type: 'sleep' },
         speed_limit_during_bps: null,
@@ -113,7 +114,7 @@ export class MockCoreClient implements CoreClient {
         kind: 'https',
         mode: 'segmented',
         category_id: 'cat-programs',
-        queue_id: 'queue-main',
+        queue_id: 'main',
         max_connections: 8,
         speed_limit_bps: null,
         speed_bps: 28_450_000,
@@ -143,7 +144,7 @@ export class MockCoreClient implements CoreClient {
         kind: 'https',
         mode: 'segmented',
         category_id: 'cat-programs',
-        queue_id: 'queue-main',
+        queue_id: 'main',
         max_connections: 4,
         speed_limit_bps: null,
         speed_bps: 12_800_000,
@@ -170,7 +171,7 @@ export class MockCoreClient implements CoreClient {
         kind: 'https',
         mode: 'segmented',
         category_id: 'cat-programs',
-        queue_id: 'queue-main',
+        queue_id: 'main',
         max_connections: 4,
         speed_limit_bps: null,
         speed_bps: 0,
@@ -507,10 +508,23 @@ export class MockCoreClient implements CoreClient {
 
   private startProgressSimulation() {
     if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('static') === '1' || (window as any).__FLUXA_STATIC_MOCK__ === true) {
+        return;
+      }
+    } catch {}
 
-    window.setInterval(() => {
+    this.simIntervalId = window.setInterval(() => {
       this.simulateTick();
     }, 200);
+  }
+
+  public stopProgressSimulation(): void {
+    if (this.simIntervalId !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.simIntervalId);
+      this.simIntervalId = null;
+    }
   }
 
   private emit(event: CoreEvent) {
@@ -719,6 +733,65 @@ export class MockCoreClient implements CoreClient {
         this.snapshot.settings.speed_limiter_enabled = enabled;
         this.snapshot.settings.global_speed_limit_bps = limit_bps;
         this.emit({ event: 'settings_updated', payload: this.snapshot.settings });
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'resolve_conflict': {
+        const { id, policy } = payload as { id: DownloadId; policy: string };
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        if (item) {
+          if (policy === 'skip') {
+            item.status = 'paused';
+            item.error = 'Skipped: file already exists on disk';
+          } else {
+            if (policy === 'rename') {
+              const dot = item.file_name.lastIndexOf('.');
+              item.file_name =
+                dot > 0
+                  ? `${item.file_name.slice(0, dot)} (1)${item.file_name.slice(dot)}`
+                  : `${item.file_name} (1)`;
+            }
+            item.status = 'downloading';
+            item.error = null;
+          }
+          item.revision = this.nextRevision(item.id, item.revision);
+          this.emit({ event: 'download_upserted', payload: item });
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'resolve_remote_changed_decision': {
+        const { id, restart_from_scratch } = payload as {
+          id: DownloadId;
+          restart_from_scratch: boolean;
+        };
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        if (item) {
+          if (restart_from_scratch) {
+            item.downloaded = 0;
+            item.segments = [];
+          }
+          item.etag = null;
+          item.last_modified = null;
+          item.error = null;
+          item.status = 'downloading';
+          item.revision = this.nextRevision(item.id, item.revision);
+          this.emit({ event: 'download_upserted', payload: item });
+        }
+        return { ok: true } as CoreCommandMap[K]['result'];
+      }
+
+      case 'refresh_expired_link': {
+        const { id, new_url } = payload as { id: DownloadId; new_url: string };
+        const item = this.snapshot.downloads.find((d) => d.id === id);
+        if (item) {
+          item.url = new_url;
+          item.final_url = new_url;
+          item.error = null;
+          item.status = 'downloading';
+          item.revision = this.nextRevision(item.id, item.revision);
+          this.emit({ event: 'download_upserted', payload: item });
+        }
         return { ok: true } as CoreCommandMap[K]['result'];
       }
 

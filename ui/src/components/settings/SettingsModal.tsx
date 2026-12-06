@@ -25,14 +25,15 @@ export const SettingsModal: React.FC = () => {
   const queues = useFluxaStore((s) => s.queues);
   const settingsOpen = useFluxaStore((s) => s.settingsOpen);
   const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
-  const setTheme = useFluxaStore((s) => s.setTheme);
-  const setCompactDensity = useFluxaStore((s) => s.setCompactDensity);
+  const syncSavedSettings = useFluxaStore((s) => s.syncSavedSettings);
+  const showErrorToast = useFluxaStore((s) => s.showErrorToast);
 
   const [activeSection, setActiveSection] = useState<'general' | 'connection' | 'appearance' | 'browser' | 'media' | 'notifications' | 'advanced' | 'about'>('general');
   const [searchQuery, setSearchQuery] = useState('');
   const [localSettings, setLocalSettings] = useState<AppSettings>(settings);
+  const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [updateCheckResult, setUpdateCheckResult] = useState<string | null>(null);
+  const [updateCheckResult, setUpdateCheckResult] = useState<{ text: string; releaseUrl?: string } | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [nativeHostStatus, setNativeHostStatus] = useState<NativeHostStatus | null>(null);
   const [sidecarStatus, setSidecarStatus] = useState<SidecarsStatus | null>(null);
@@ -105,24 +106,47 @@ export const SettingsModal: React.FC = () => {
   };
 
   const handleSave = async () => {
+    if (saving) return;
     const rawRetries = Number(localSettings.max_network_retries);
-    const sanitizedRetries = isNaN(rawRetries) ? 0 : Math.max(0, Math.min(20, Math.floor(rawRetries)));
-    const settingsToSave = {
+    const sanitizedRetries = Number.isNaN(rawRetries) ? 0 : Math.max(0, Math.min(20, Math.floor(rawRetries)));
+    const rawSpeedLimit = Number(localSettings.global_speed_limit_bps);
+    const sanitizedSpeedLimit = localSettings.speed_limiter_enabled
+      ? Number.isFinite(rawSpeedLimit) && rawSpeedLimit >= 1024
+        ? Math.floor(rawSpeedLimit)
+        : 10_000_000
+      : Number.isFinite(rawSpeedLimit) && rawSpeedLimit >= 1024
+      ? Math.floor(rawSpeedLimit)
+      : localSettings.global_speed_limit_bps;
+
+    const settingsToSave: AppSettings = {
       ...localSettings,
       max_network_retries: sanitizedRetries,
+      global_speed_limit_bps: sanitizedSpeedLimit,
     };
-    await coreClient.dispatch('update_settings', settingsToSave);
-    setTheme(settingsToSave.theme);
-    setCompactDensity(settingsToSave.compact_density);
-    setSaved(true);
-    if (saveCloseTimerRef.current !== null) {
-      clearTimeout(saveCloseTimerRef.current);
+
+    setSaving(true);
+    try {
+      const savedRes = await coreClient.dispatch('update_settings', settingsToSave);
+      const resolved =
+        savedRes && typeof savedRes === 'object' && 'theme' in savedRes
+          ? (savedRes as AppSettings)
+          : settingsToSave;
+      syncSavedSettings(resolved);
+      setSaved(true);
+      if (saveCloseTimerRef.current !== null) {
+        clearTimeout(saveCloseTimerRef.current);
+      }
+      saveCloseTimerRef.current = setTimeout(() => {
+        saveCloseTimerRef.current = null;
+        setSaved(false);
+        setSettingsOpen(false);
+      }, 500);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showErrorToast(msg || 'Failed to save settings.', 'Settings Error');
+    } finally {
+      setSaving(false);
     }
-    saveCloseTimerRef.current = setTimeout(() => {
-      saveCloseTimerRef.current = null;
-      setSaved(false);
-      setSettingsOpen(false);
-    }, 500);
   };
 
   const handleCheckUpdate = async () => {
@@ -131,12 +155,15 @@ export const SettingsModal: React.FC = () => {
     try {
       const res = await coreClient.dispatch('check_weekly_release');
       if (res.update_available) {
-        setUpdateCheckResult(`Update available: v${res.latest_version}`);
+        setUpdateCheckResult({
+          text: `Update available: v${res.latest_version}`,
+          releaseUrl: res.release_url || undefined,
+        });
       } else {
-        setUpdateCheckResult('You are on the latest release (v1.0.0).');
+        setUpdateCheckResult({ text: `You are on the latest release (v${APP_VERSION}).` });
       }
     } catch {
-      setUpdateCheckResult('Check skipped (offline mode).');
+      setUpdateCheckResult({ text: 'Check skipped (offline mode).' });
     } finally {
       setCheckingUpdate(false);
     }
@@ -257,19 +284,27 @@ export const SettingsModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-base/60 backdrop-blur-sm select-none animate-in fade-in duration-150">
-      <div data-testid="settings-modal" className="glass-panel w-full max-w-2xl h-[580px] rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        data-testid="settings-modal"
+        className="glass-panel w-full max-w-2xl h-[580px] max-h-[90vh] rounded-card shadow-glass border border-border flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
+      >
         {/* Header */}
         <div className="h-12 border-b border-border bg-surface px-4 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <div className="p-1 rounded-control bg-accent-primary/10 text-accent-primary">
               <SettingsIcon className="w-4 h-4" />
             </div>
-            <h2 className="text-sm font-semibold text-content-primary">
+            <h2 id="settings-modal-title" className="text-sm font-semibold text-content-primary">
               Fluxa Settings
             </h2>
           </div>
 
           <button
+            type="button"
+            aria-label="Close Settings"
             onClick={() => setSettingsOpen(false)}
             className="text-content-muted hover:text-content-primary p-1 rounded-control transition-colors"
           >
@@ -280,17 +315,28 @@ export const SettingsModal: React.FC = () => {
         {/* Content split */}
         <div className="flex-1 flex overflow-hidden">
           {/* Navigation Sidebar */}
-          <div className="w-48 border-r border-border bg-surface/50 p-2 flex flex-col gap-1 shrink-0">
+          <div className="w-48 border-r border-border bg-surface/50 p-2 flex flex-col gap-1 shrink-0 overflow-y-auto">
             {/* Search inside settings */}
             <div className="relative mb-2">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-content-muted" />
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-content-muted pointer-events-none" />
               <input
                 type="text"
+                aria-label="Search settings"
                 value={searchQuery}
                 onChange={(e) => handleSearchChange(e.target.value)}
                 placeholder="Search settings..."
-                className="w-full glass-input text-xs pl-8 h-8 rounded-control"
+                className="w-full glass-input text-xs pl-8 pr-7 h-8 rounded-control"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="Clear settings search"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-2 text-content-muted hover:text-content-primary"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             {filteredNavItems.length === 0 ? (
@@ -371,8 +417,8 @@ export const SettingsModal: React.FC = () => {
                       <FolderOpen className="w-4 h-4" />
                     </button>
                   </div>
-                  <p className="text-[11px] text-content-tertiary mt-1">
-                    Incomplete (.fluxa.part) and segment files are stored here and moved to destination on completion.
+                  <p className="text-[11px] text-content-muted mt-1">
+                    Incomplete (.fluxa-part) and segment files are stored here and moved to destination on completion.
                   </p>
                 </div>
 
@@ -552,11 +598,22 @@ export const SettingsModal: React.FC = () => {
 
                   {localSettings.speed_limiter_enabled && (
                     <div className="pl-6">
-                      <label className="block text-content-muted text-[11px] mb-1">Speed Limit (bytes per second)</label>
+                      <label htmlFor="settings-speed-limit" className="block text-content-muted text-[11px] mb-1">
+                        Speed Limit (bytes per second, min 1024)
+                      </label>
                       <input
+                        id="settings-speed-limit"
                         type="number"
+                        min={1024}
+                        step={1024}
                         value={localSettings.global_speed_limit_bps || 10_000_000}
-                        onChange={(e) => setLocalSettings({ ...localSettings, global_speed_limit_bps: parseInt(e.target.value, 10) })}
+                        onChange={(e) => {
+                          const parsed = parseInt(e.target.value, 10);
+                          setLocalSettings({
+                            ...localSettings,
+                            global_speed_limit_bps: Number.isNaN(parsed) ? 1024 : Math.max(1024, parsed),
+                          });
+                        }}
                         className="glass-input text-xs w-48 font-mono"
                       />
                     </div>
@@ -691,7 +748,7 @@ export const SettingsModal: React.FC = () => {
                         try {
                           const res = await coreClient.dispatch('install_firefox_native_host');
                           setNativeHostStatus(res);
-                          setHostActionMessage('Native Messaging Host installed and registered successfully in HKCU.');
+                          setHostActionMessage('Native Messaging Host installed and registered for the current user.');
                         } catch (err: any) {
                           setHostActionMessage(`Installation error: ${err?.message || err}`);
                         } finally {
@@ -927,9 +984,19 @@ export const SettingsModal: React.FC = () => {
                     </button>
                   </div>
                   {updateCheckResult && (
-                    <span className="text-[11px] text-accent-secondary mt-2 font-mono">
-                      {updateCheckResult}
-                    </span>
+                    <div className="text-[11px] text-accent-secondary mt-2 font-mono flex items-center gap-2">
+                      <span>{updateCheckResult.text}</span>
+                      {updateCheckResult.releaseUrl && (
+                        <a
+                          href={updateCheckResult.releaseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-accent-primary underline font-sans font-medium"
+                        >
+                          Download
+                        </a>
+                      )}
+                    </div>
                   )}
                 </div>
 
@@ -952,10 +1019,13 @@ export const SettingsModal: React.FC = () => {
           </button>
           <button
             type="button"
+            disabled={saving}
             onClick={handleSave}
-            className="gradient-btn h-8 px-5 text-xs font-semibold rounded-control"
+            className="gradient-btn h-8 px-5 text-xs font-semibold rounded-control disabled:opacity-60"
           >
-            {saved ? (
+            {saving ? (
+              <span>Saving...</span>
+            ) : saved ? (
               <span className="flex items-center gap-1">
                 <Check className="w-3.5 h-3.5" />
                 <span>Saved</span>

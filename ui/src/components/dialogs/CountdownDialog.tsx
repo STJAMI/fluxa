@@ -33,6 +33,19 @@ export const CountdownDialog: React.FC = () => {
     }
   }, [countdownActive, countdownSecondsRemaining]);
 
+  useEffect(() => {
+    if (!countdownActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelCountdown();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [countdownActive, cancelCountdown]);
+
   if (!countdownActive) return null;
 
   const actionType = (countdownAction as any)?.type || 'power action';
@@ -41,6 +54,7 @@ export const CountdownDialog: React.FC = () => {
   else if (actionType === 'hibernate') actionName = 'Hibernate computer';
   else if (actionType === 'shutdown') actionName = 'Shut down computer';
   else if (actionType === 'exit_app') actionName = 'Exit Fluxa';
+  else if (actionType === 'run_command') actionName = 'Run custom command';
 
   const percent = Math.max(0, Math.min(100, (secondsLeft / totalSecondsRef.current) * 100));
 
@@ -51,13 +65,8 @@ export const CountdownDialog: React.FC = () => {
       aria-labelledby="countdown-dialog-title"
       aria-describedby="countdown-dialog-desc"
       className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-in fade-in duration-150"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') {
-          cancelCountdown();
-        }
-      }}
     >
-      <div className="w-full max-w-md glass-panel rounded-window shadow-glass border border-status-warning/40 p-6 text-xs text-content-primary">
+      <div className="w-full max-w-md glass-panel rounded-card shadow-glass border border-status-warning/40 p-6 text-xs text-content-primary">
         <div className="flex items-start gap-3.5 mb-4">
           <div className="w-10 h-10 rounded-full bg-status-warning/15 border border-status-warning/30 text-status-warning flex items-center justify-center shrink-0">
             <AlertTriangle className="w-5 h-5" />

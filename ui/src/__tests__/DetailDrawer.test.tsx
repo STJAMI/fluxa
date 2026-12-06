@@ -19,20 +19,24 @@ describe('DetailDrawer', () => {
   it('switches tabs to Segments, Headers, Verify, and Notes', () => {
     render(<DetailDrawer />);
 
-    const segmentsTab = screen.getByRole('button', { name: /Segments/i });
+    const segmentsTab = screen.getByRole('tab', { name: /Segments/i });
     fireEvent.click(segmentsTab);
+    expect(segmentsTab).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText(/Connection Segments/i)).toBeInTheDocument();
 
-    const headersTab = screen.getByRole('button', { name: /Headers/i });
+    const headersTab = screen.getByRole('tab', { name: /Headers/i });
     fireEvent.click(headersTab);
+    expect(headersTab).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText(/Server Response Headers/i)).toBeInTheDocument();
 
-    const verifyTab = screen.getByRole('button', { name: /Verify/i });
+    const verifyTab = screen.getByRole('tab', { name: /Verify/i });
     fireEvent.click(verifyTab);
+    expect(verifyTab).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText(/Cryptographic Integrity/i)).toBeInTheDocument();
 
-    const notesTab = screen.getByRole('button', { name: /Notes/i });
+    const notesTab = screen.getByRole('tab', { name: /Notes/i });
     fireEvent.click(notesTab);
+    expect(notesTab).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText(/Organization & Notes/i)).toBeInTheDocument();
   });
 

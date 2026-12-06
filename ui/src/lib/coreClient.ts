@@ -22,6 +22,9 @@ export interface CoreClient {
   pickDirectory(): Promise<string | null>;
   getSnapshot?(): InitialStateSnapshot | undefined;
   simulateTick?(): void;
+  stopProgressSimulation?(): void;
+  waitUntilReady?(): Promise<void>;
+  dispose?(): void;
 }
 
 export function isTauriEnvironment(): boolean {
@@ -35,16 +38,30 @@ export function isTauriEnvironment(): boolean {
 export class TauriCoreClient implements CoreClient {
   readonly isMock = false;
   private subscribers = new Set<(event: CoreEvent) => void>();
+  private unlistenFn: (() => void) | null = null;
+  public readonly readyPromise: Promise<void>;
   public static hasWarnedMismatch = false;
 
   constructor() {
-    this.initEventListener();
+    this.readyPromise = this.initEventListener();
+  }
+
+  async waitUntilReady(): Promise<void> {
+    await this.readyPromise;
+  }
+
+  dispose(): void {
+    if (this.unlistenFn) {
+      this.unlistenFn();
+      this.unlistenFn = null;
+    }
+    this.subscribers.clear();
   }
 
   private async initEventListener() {
     try {
       const { listen } = await import('@tauri-apps/api/event');
-      await listen<unknown>('fluxa://core-event', (event) => {
+      const unlisten = await listen<unknown>('fluxa://core-event', (event) => {
         const raw = event.payload;
         // Runtime shape guard: wire payload must be an object with string "event" field
         if (
@@ -64,6 +81,7 @@ export class TauriCoreClient implements CoreClient {
           }
         }
       });
+      this.unlistenFn = unlisten;
     } catch (err) {
       console.warn('[TauriCoreClient] Failed to bind core event listener:', err);
     }
@@ -203,6 +221,14 @@ class LazyMockCoreClientProxy implements CoreClient {
   simulateTick(): void {
     this.real?.simulateTick?.();
   }
+
+  stopProgressSimulation(): void {
+    this.real?.stopProgressSimulation?.();
+  }
+
+  async waitUntilReady(): Promise<void> {
+    await this.loadPromise;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -275,5 +301,11 @@ export const coreClient: CoreClient & {
   },
   simulateTick() {
     return getCoreClient().simulateTick?.();
+  },
+  stopProgressSimulation() {
+    return getCoreClient().stopProgressSimulation?.();
+  },
+  async waitUntilReady() {
+    return getCoreClient().waitUntilReady?.();
   },
 };

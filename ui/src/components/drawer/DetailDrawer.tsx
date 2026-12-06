@@ -16,7 +16,15 @@ import {
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
-import { formatBytes, formatSpeed, formatEta, formatPercent, formatDate, formatErrorMessage } from '../../lib/formatters';
+import {
+  formatBytes,
+  formatSpeed,
+  formatEta,
+  formatPercent,
+  formatDate,
+  formatErrorMessage,
+  joinDownloadPath,
+} from '../../lib/formatters';
 import { ChecksumAlgo, PostDownloadAction } from '../../lib/types.gen';
 import { RENAME_TEMPLATE_TOKENS, expandRenameTemplate } from '../../lib/renameTemplate';
 
@@ -58,35 +66,48 @@ export const DetailDrawer: React.FC = () => {
   const [metaSaved, setMetaSaved] = useState(false);
   const [postActionType, setPostActionType] = useState<'none' | 'open_file' | 'open_folder' | 'rename_by_template'>('none');
   const [renameTemplate, setRenameTemplate] = useState('{name}_{date}.{ext}');
+  const showErrorToast = useFluxaStore((s) => s.showErrorToast);
 
-  // Sync state when active item changes
+  const hydratedIdRef = useRef<string | null>(null);
+  const drawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Sync form & chart state ONLY when switching to a different download ID
+  // (never wipe unsaved notes/tags/post-action edits or speedHistory on download_upserted)
+  const itemId = item?.id ?? null;
   useEffect(() => {
-    if (item) {
-      setTags(item.tags || []);
-      setRating(item.rating || 0);
-      setNotes(item.notes || '');
-      setSpeedHistory([item.speed_bps]);
-      setChecksumAlgo(item.checksum_algo || 'sha256');
-      setExpectedHashInput(item.expected_checksum || '');
-      setComputedHash(item.computed_checksum || null);
-      setChecksumMatched(
-        item.computed_checksum && item.expected_checksum
-          ? item.computed_checksum.trim().toLowerCase() === item.expected_checksum.trim().toLowerCase()
-          : null
-      );
-      setChecksumError(null);
-      setComputingHash(false);
-      const pa = item.post_action || { type: 'none' };
-      if (pa.type === 'rename_by_template') {
-        setPostActionType('rename_by_template');
-        setRenameTemplate(pa.value || '{name}_{date}.{ext}');
-      } else if (pa.type === 'open_file' || pa.type === 'open_folder') {
-        setPostActionType(pa.type);
-      } else {
-        setPostActionType('none');
-      }
+    if (!itemId) {
+      hydratedIdRef.current = null;
+      return;
     }
-  }, [item?.id, item?.post_action]);
+    if (hydratedIdRef.current === itemId) return;
+    const latest = useFluxaStore.getState().downloads[itemId];
+    if (!latest) return;
+    hydratedIdRef.current = itemId;
+
+    setTags(latest.tags || []);
+    setRating(latest.rating || 0);
+    setNotes(latest.notes || '');
+    setSpeedHistory([latest.speed_bps]);
+    setChecksumAlgo(latest.checksum_algo || 'sha256');
+    setExpectedHashInput(latest.expected_checksum || '');
+    setComputedHash(latest.computed_checksum || null);
+    setChecksumMatched(
+      latest.computed_checksum && latest.expected_checksum
+        ? latest.computed_checksum.trim().toLowerCase() === latest.expected_checksum.trim().toLowerCase()
+        : null
+    );
+    setChecksumError(null);
+    setComputingHash(false);
+    const pa = latest.post_action || { type: 'none' };
+    if (pa.type === 'rename_by_template') {
+      setPostActionType('rename_by_template');
+      setRenameTemplate(pa.value || '{name}_{date}.{ext}');
+    } else if (pa.type === 'open_file' || pa.type === 'open_folder') {
+      setPostActionType(pa.type);
+    } else {
+      setPostActionType('none');
+    }
+  }, [itemId]);
 
   const handleSavePostAction = async (newType?: string, newTemplate?: string) => {
     if (!item) return;
@@ -101,13 +122,18 @@ export const DetailDrawer: React.FC = () => {
         ? { type: 'rename_by_template', value: templateToUse.trim() || '{name}.{ext}' }
         : { type: 'none' };
 
-    await coreClient.dispatch('update_download_meta', {
-      id: item.id,
-      tags: item.tags || [],
-      rating: item.rating || 0,
-      notes: item.notes || '',
-      post_action,
-    });
+    try {
+      await coreClient.dispatch('update_download_meta', {
+        id: item.id,
+        tags,
+        rating,
+        notes,
+        post_action,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showErrorToast(formatErrorMessage(msg) || msg, 'Save Failed');
+    }
   };
 
   // Update speed history buffer
@@ -117,85 +143,122 @@ export const DetailDrawer: React.FC = () => {
       const next = [...prev, item.speed_bps];
       return next.slice(-30);
     });
-  }, [item?.speed_bps]);
+  }, [item?.id, item?.speed_bps]);
 
-  // Draw real-time canvas speed graph — throttled to 2 Hz.
+  // Draw real-time canvas speed graph — throttled to 2 Hz with trailing paint.
   useEffect(() => {
     if (activeTab !== 'overview' || !canvasRef.current || speedHistory.length === 0) return;
 
-    const now = performance.now();
-    if (now - lastDrawRef.current < 500) return; // skip if < 500 ms since last draw
-    lastDrawRef.current = now;
+    const paint = () => {
+      lastDrawRef.current = performance.now();
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+      const width = canvas.width;
+      const height = canvas.height;
+      ctx.clearRect(0, 0, width, height);
 
-    const width = canvas.width;
-    const height = canvas.height;
-    ctx.clearRect(0, 0, width, height);
+      const maxSpeed = Math.max(...speedHistory, 1_000_000); // at least 1 MB/s scale
+      const isLight =
+        typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
 
-    const maxSpeed = Math.max(...speedHistory, 1_000_000); // at least 1 MB/s scale
+      // Theme-aware background grid lines
+      ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.06)';
+      ctx.lineWidth = 1;
+      for (let y = 0; y < height; y += height / 4) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+      }
 
-    // Background grid lines
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
-    ctx.lineWidth = 1;
-    for (let y = 0; y < height; y += height / 4) {
+      if (speedHistory.length < 2) {
+        // Draw single baseline point / horizontal reference without bogus triangle area fill
+        const y = height - (speedHistory[0] / maxSpeed) * (height - 10) - 5;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.strokeStyle = '#7C5CFF';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        return;
+      }
+
+      // Speed curve
       ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
+      const step = width / (speedHistory.length - 1);
+      speedHistory.forEach((speed, i) => {
+        const x = i * step;
+        const y = height - (speed / maxSpeed) * (height - 10) - 5;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+
+      // Stroke curve
+      ctx.strokeStyle = '#7C5CFF';
+      ctx.lineWidth = 2;
       ctx.stroke();
+
+      // Area fill
+      ctx.lineTo(width, height);
+      ctx.lineTo(0, height);
+      ctx.closePath();
+      const gradient = ctx.createLinearGradient(0, 0, 0, height);
+      gradient.addColorStop(0, isLight ? 'rgba(99, 102, 241, 0.25)' : 'rgba(124, 92, 255, 0.35)');
+      gradient.addColorStop(1, 'rgba(34, 211, 238, 0.0)');
+      ctx.fillStyle = gradient;
+      ctx.fill();
+    };
+
+    const elapsed = performance.now() - lastDrawRef.current;
+    if (elapsed >= 500 || lastDrawRef.current === 0) {
+      paint();
+    } else {
+      if (drawTimerRef.current !== null) clearTimeout(drawTimerRef.current);
+      drawTimerRef.current = setTimeout(() => {
+        drawTimerRef.current = null;
+        paint();
+      }, 500 - elapsed);
     }
 
-    // Speed curve
-    ctx.beginPath();
-    const step = width / (Math.max(2, speedHistory.length) - 1);
-    speedHistory.forEach((speed, i) => {
-      const x = i * step;
-      const y = height - (speed / maxSpeed) * (height - 10) - 5;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-
-    // Stroke curve
-    ctx.strokeStyle = '#7C5CFF';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // Area fill
-    ctx.lineTo(width, height);
-    ctx.lineTo(0, height);
-    ctx.closePath();
-    const gradient = ctx.createLinearGradient(0, 0, 0, height);
-    gradient.addColorStop(0, 'rgba(124, 92, 255, 0.35)');
-    gradient.addColorStop(1, 'rgba(34, 211, 238, 0.0)');
-    ctx.fillStyle = gradient;
-    ctx.fill();
+    return () => {
+      if (drawTimerRef.current !== null) {
+        clearTimeout(drawTimerRef.current);
+        drawTimerRef.current = null;
+      }
+    };
   }, [activeTab, speedHistory]);
 
   if (!item) return null;
 
-  const percent = formatPercent(item.downloaded, item.size);
+  const isSizeUnknown = item.size === undefined || item.size === null || item.size <= 0;
+  const percent = item.status === 'completed' ? 100 : formatPercent(item.downloaded, item.size);
 
   const handleCopyUrl = async () => {
-    await navigator.clipboard.writeText(item.url);
-    setCopiedUrl(true);
-    setTimeout(() => setCopiedUrl(false), 1500);
+    try {
+      await navigator.clipboard.writeText(item.url);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 1500);
+    } catch {
+      showErrorToast('Clipboard access was denied.', 'Copy Failed');
+    }
   };
 
   const handleCopyError = async () => {
     if (!item?.error) return;
-    await navigator.clipboard.writeText(item.error);
-    setCopiedError(true);
-    setTimeout(() => setCopiedError(false), 1500);
+    try {
+      await navigator.clipboard.writeText(item.error);
+      setCopiedError(true);
+      setTimeout(() => setCopiedError(false), 1500);
+    } catch {
+      showErrorToast('Clipboard access was denied.', 'Copy Failed');
+    }
   };
 
   const handleRevealFolder = async () => {
-    const fullPath = item.dir
-      ? item.dir.endsWith('\\') || item.dir.endsWith('/')
-        ? `${item.dir}${item.file_name}`
-        : `${item.dir}\\${item.file_name}`
-      : item.file_name;
+    const fullPath = joinDownloadPath(item.dir, item.file_name);
     await coreClient.revealInFolder(fullPath, item.id);
   };
 
@@ -276,7 +339,11 @@ export const DetailDrawer: React.FC = () => {
   }
 
   return (
-    <aside data-testid="detail-drawer" className="w-96 border-l border-border bg-surface backdrop-blur-glass flex flex-col h-full shrink-0 select-none z-20 animate-in slide-in-from-right-4 duration-200">
+    <aside
+      data-testid="detail-drawer"
+      aria-label="Download details"
+      className="w-96 max-w-full border-l border-border bg-surface backdrop-blur-glass flex flex-col h-full shrink-0 select-none z-20 max-xl:absolute max-xl:right-0 max-xl:top-0 max-xl:bottom-0 max-xl:z-30 max-xl:shadow-2xl animate-in slide-in-from-right-4 duration-200"
+    >
       {/* Drawer Header */}
       <div className="h-14 border-b border-border bg-surface px-4 flex items-center justify-between select-none shrink-0">
         <div className="flex flex-col truncate pr-2">
@@ -284,7 +351,7 @@ export const DetailDrawer: React.FC = () => {
             {item.file_name}
           </span>
           <span className="text-[10px] text-content-muted font-mono truncate">
-            {formatBytes(item.size)} |{' '}
+            {isSizeUnknown && item.status !== 'completed' ? 'Size unknown' : formatBytes(item.size)} |{' '}
             {item.error?.includes('missing') || item.error?.includes('not found') ? (
               <span data-testid="drawer-status-badge" className="text-status-error font-semibold">FILE MISSING</span>
             ) : (
@@ -294,7 +361,9 @@ export const DetailDrawer: React.FC = () => {
         </div>
 
         <button
+          type="button"
           data-testid="close-drawer-button"
+          aria-label="Close details"
           onClick={closeDrawer}
           className="glass-btn h-8 w-8 p-0 rounded-control text-content-muted hover:text-content-primary shrink-0"
           title="Close details"
@@ -305,10 +374,15 @@ export const DetailDrawer: React.FC = () => {
 
       {/* Drawer Tabs */}
       <div
+        role="tablist"
+        aria-label="Download detail sections"
         data-testid="detail-drawer-tabs"
         className="grid grid-cols-5 border-b border-border bg-surface/50 text-[11px] shrink-0 px-1 pt-1 gap-0.5"
       >
         <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'overview'}
           data-testid="tab-overview"
           onClick={() => setActiveTab('overview')}
           title="Overview"
@@ -325,6 +399,9 @@ export const DetailDrawer: React.FC = () => {
         </button>
 
         <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'segments'}
           data-testid="tab-segments"
           onClick={() => setActiveTab('segments')}
           title="Segments"
@@ -341,6 +418,9 @@ export const DetailDrawer: React.FC = () => {
         </button>
 
         <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'headers'}
           data-testid="tab-headers"
           onClick={() => setActiveTab('headers')}
           title="Headers"
@@ -357,6 +437,9 @@ export const DetailDrawer: React.FC = () => {
         </button>
 
         <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'checksum'}
           data-testid="tab-checksum"
           aria-label="Checksum Verify"
           onClick={() => setActiveTab('checksum')}
@@ -374,6 +457,9 @@ export const DetailDrawer: React.FC = () => {
         </button>
 
         <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'meta'}
           data-testid="tab-meta"
           aria-label="Info Notes"
           onClick={() => setActiveTab('meta')}
@@ -392,7 +478,7 @@ export const DetailDrawer: React.FC = () => {
       </div>
 
       {/* Tab Contents */}
-      <div className="flex-1 overflow-y-auto p-4 text-xs space-y-4">
+      <div role="tabpanel" className="flex-1 overflow-y-auto p-4 text-xs space-y-4">
         {/* Tab 1: Overview */}
         {activeTab === 'overview' && (
           <div className="space-y-4">
@@ -458,7 +544,9 @@ export const DetailDrawer: React.FC = () => {
             <div className="glass-card p-3 space-y-2">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-content-primary">Overall Progress</span>
-                <span className="font-mono font-bold text-accent-primary tabular-nums">{percent}%</span>
+                <span className="font-mono font-bold text-accent-primary tabular-nums">
+                  {isSizeUnknown && item.status !== 'completed' ? '—' : `${percent}%`}
+                </span>
               </div>
               <div className="relative w-full h-2 bg-surface rounded-full overflow-hidden border border-border">
                 <div
@@ -468,8 +556,20 @@ export const DetailDrawer: React.FC = () => {
               </div>
               <div className="grid grid-cols-2 gap-2 text-[11px] pt-1 text-content-muted">
                 <div>Downloaded: <span className="font-mono text-content-primary">{formatBytes(item.downloaded)}</span></div>
-                <div>Total Size: <span className="font-mono text-content-primary">{formatBytes(item.size)}</span></div>
-                <div>Remaining: <span className="font-mono text-content-primary">{formatBytes((item.size || 0) - item.downloaded)}</span></div>
+                <div>
+                  Total Size:{' '}
+                  <span className="font-mono text-content-primary">
+                    {isSizeUnknown && item.status !== 'completed' ? 'Unknown' : formatBytes(item.size)}
+                  </span>
+                </div>
+                <div>
+                  Remaining:{' '}
+                  <span className="font-mono text-content-primary">
+                    {isSizeUnknown && item.status !== 'completed'
+                      ? '—'
+                      : formatBytes(Math.max(0, (item.size || 0) - item.downloaded))}
+                  </span>
+                </div>
                 <div>ETA: <span className="font-mono text-content-primary">{formatEta(item.eta_secs)}</span></div>
               </div>
             </div>
@@ -511,8 +611,14 @@ export const DetailDrawer: React.FC = () => {
               <div>
                 <span className="text-content-muted block mb-0.5">Source URL</span>
                 <div className="flex items-center gap-1.5 font-mono text-[10px] text-content-secondary bg-surface p-1.5 rounded-control border border-border break-all">
-                  <span className="flex-1 truncate">{item.url}</span>
-                  <button onClick={handleCopyUrl} className="text-content-muted hover:text-content-primary">
+                  <span className="flex-1 truncate select-text">{item.url}</span>
+                  <button
+                    type="button"
+                    aria-label="Copy source URL"
+                    title="Copy source URL"
+                    onClick={handleCopyUrl}
+                    className="text-content-muted hover:text-content-primary shrink-0"
+                  >
                     {copiedUrl ? <Check className="w-3.5 h-3.5 text-status-success" /> : <Copy className="w-3.5 h-3.5" />}
                   </button>
                 </div>
@@ -521,11 +627,13 @@ export const DetailDrawer: React.FC = () => {
               <div>
                 <span className="text-content-muted block mb-0.5">Destination Directory</span>
                 <div className="flex items-center justify-between bg-surface p-1.5 rounded-control border border-border">
-                  <span className="truncate text-content-primary font-mono text-[10px]">{item.dir}</span>
+                  <span className="truncate text-content-primary font-mono text-[10px] select-text">{item.dir}</span>
                   <button
+                    type="button"
                     data-testid="drawer-open-folder-btn"
+                    aria-label="Open containing folder"
                     onClick={handleRevealFolder}
-                    className="text-content-muted hover:text-accent-primary ml-1"
+                    className="text-content-muted hover:text-accent-primary ml-1 shrink-0"
                     title="Open Folder"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
@@ -695,7 +803,12 @@ export const DetailDrawer: React.FC = () => {
               <span className="text-[11px] font-semibold text-content-muted uppercase tracking-wider block">
                 Server Response Headers
               </span>
-              <div className="space-y-1.5 font-mono text-[11px]">
+              <div className="space-y-1.5 font-mono text-[11px] select-text">
+                {!item.etag && !item.last_modified && Object.keys(item.headers).length === 0 && (
+                  <p className="font-sans text-[11px] text-content-muted">
+                    No server response headers recorded yet.
+                  </p>
+                )}
                 {item.etag && (
                   <div className="flex justify-between border-b border-border/50 pb-1">
                     <span className="text-content-muted">ETag</span>
@@ -725,7 +838,7 @@ export const DetailDrawer: React.FC = () => {
               {item.mirrors.length === 0 ? (
                 <p className="text-[11px] text-content-muted">No mirror URLs configured for this file.</p>
               ) : (
-                <div className="space-y-1 font-mono text-[10px] text-content-secondary">
+                <div className="space-y-1 font-mono text-[10px] text-content-secondary select-text">
                   {item.mirrors.map((m, i) => (
                     <div key={i} className="p-1.5 rounded-control bg-surface border border-border truncate">
                       {m}
@@ -819,7 +932,7 @@ export const DetailDrawer: React.FC = () => {
                 </div>
                 <div
                   data-testid="checksum-actual-value"
-                  className="p-2 rounded-control bg-surface border border-border font-mono text-[10px] break-all text-accent-secondary"
+                  className="p-2 rounded-control bg-surface border border-border font-mono text-[10px] break-all text-accent-secondary select-text"
                 >
                   {computedHash}
                 </div>
@@ -874,6 +987,7 @@ export const DetailDrawer: React.FC = () => {
                   <button
                     key={star}
                     type="button"
+                    aria-label={`Rate ${star} ${star === 1 ? 'star' : 'stars'}`}
                     onClick={() => setRating(star === rating ? 0 : star)}
                     className="p-1 text-content-muted hover:text-amber-400 transition-colors"
                   >
@@ -895,7 +1009,12 @@ export const DetailDrawer: React.FC = () => {
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-accent-primary/15 text-accent-primary text-[10px] font-medium border border-accent-primary/20"
                   >
                     <span>{t}</span>
-                    <button onClick={() => handleRemoveTag(t)} className="hover:text-status-error">
+                    <button
+                      type="button"
+                      aria-label={`Remove tag ${t}`}
+                      onClick={() => handleRemoveTag(t)}
+                      className="hover:text-status-error"
+                    >
                       <X className="w-3 h-3" />
                     </button>
                   </span>

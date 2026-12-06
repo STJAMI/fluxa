@@ -37,11 +37,15 @@ export const StatusBar: React.FC = React.memo(() => {
     return 'No proxy';
   };
 
+  const hideMockBadgeForScreenshot =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('screenshot') === '1';
+
   return (
     <footer className="h-7 border-t border-border bg-surface/90 backdrop-blur-glass flex items-center justify-between px-3 text-[11px] text-content-muted select-none shrink-0 z-10">
       {/* Left: Counts and Selection status */}
       <div className="flex items-center gap-3">
-        {coreClient.isMock && (
+        {coreClient.isMock && !hideMockBadgeForScreenshot && (
           <span
             data-testid="mock-core-badge"
             className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30 select-none"
@@ -72,6 +76,7 @@ export const StatusBar: React.FC = React.memo(() => {
         )}
 
         <button
+          type="button"
           onClick={handleOpenDefaultDir}
           className="flex items-center gap-1 text-content-muted hover:text-content-primary transition-colors truncate max-w-xs"
           title={`Default download directory: ${settings.default_download_dir || 'Downloads'}`}

@@ -9,6 +9,41 @@ interface ShellProps {
   children: React.ReactNode;
 }
 
+const MAX_TORRENT_DROP_BYTES = 10 * 1024 * 1024; // 10 MiB safety cap
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement
+  ) {
+    return true;
+  }
+  return Boolean(target.isContentEditable || target.closest('[contenteditable="true"]'));
+}
+
+function isAnyModalOpen(): boolean {
+  const state = useFluxaStore.getState();
+  if (
+    state.addDialogOpen ||
+    state.settingsOpen ||
+    state.schedulerOpen ||
+    state.siteGrabberOpen ||
+    state.statsOpen ||
+    state.countdownActive ||
+    state.partialMissingDialog.isOpen ||
+    state.confirmDialog.isOpen ||
+    state.refreshLinkDialog.isOpen
+  ) {
+    return true;
+  }
+  if (typeof document !== 'undefined') {
+    return Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'));
+  }
+  return false;
+}
+
 export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
   const init = useFluxaStore((s) => s.init);
   const initialized = useFluxaStore((s) => s.initialized);
@@ -18,8 +53,9 @@ export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
   const setAddDialogOpen = useFluxaStore((s) => s.setAddDialogOpen);
   const openAddDialogWithRequest = useFluxaStore((s) => s.openAddDialogWithRequest);
   const setSettingsOpen = useFluxaStore((s) => s.setSettingsOpen);
-  const selectedIds = useFluxaStore((s) => s.selectedIds);
+  const openConfirmDialog = useFluxaStore((s) => s.openConfirmDialog);
   const deleteDownload = useFluxaStore((s) => s.deleteDownload);
+  const showErrorToast = useFluxaStore((s) => s.showErrorToast);
 
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
@@ -32,45 +68,85 @@ export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
   // Global keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ctrl+N / Cmd+N -> Open Add Dialog
+      const modalOpen = isAnyModalOpen();
+      const editable = isEditableTarget(e.target);
+
+      // Ctrl+F / Cmd+F -> Focus TopBar search input
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        if (modalOpen) return;
+        const input = document.getElementById('fluxa-search-input') as HTMLInputElement | null;
+        if (input) {
+          e.preventDefault();
+          input.focus();
+          input.select();
+        }
+        return;
+      }
+
+      // Ctrl+N / Cmd+N -> Open Add Dialog (when no modal is blocking)
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        if (modalOpen) return;
         e.preventDefault();
         setAddDialogOpen(true);
+        return;
       }
+
       // Ctrl+, -> Open Settings
       if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        if (modalOpen) return;
         e.preventDefault();
         setSettingsOpen(true);
+        return;
       }
-      // Ctrl+A -> Select all
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+
+      // Ctrl+A -> Select all visible downloads in current view
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        if (modalOpen || editable) return;
         e.preventDefault();
         selectAll();
+        return;
       }
-      // Escape -> Close drawer or clear selection (priority order: modal dialogs handle themselves, then drawer, then selection)
+
+      // Escape -> Close drawer or clear selection (modals handle Escape themselves)
       if (e.key === 'Escape') {
+        if (modalOpen) return;
         const state = useFluxaStore.getState();
-        if (state.addDialogOpen || state.settingsOpen || state.schedulerOpen || state.siteGrabberOpen || state.statsOpen) {
-          return;
-        }
         if (state.activeDrawerId) {
           closeDrawer();
         } else if (state.selectedIds.length > 0) {
           clearSelection();
         }
+        return;
       }
-      // Delete -> Delete selected downloads
-      if (e.key === 'Delete' && selectedIds.length > 0 && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+
+      // Delete -> Confirm before deleting selected downloads from list
+      if (e.key === 'Delete') {
+        if (modalOpen || editable) return;
+        const idsToRemove = [...useFluxaStore.getState().selectedIds];
+        if (idsToRemove.length === 0) return;
         e.preventDefault();
-        for (const id of selectedIds) {
-          deleteDownload(id, false);
-        }
+        const count = idsToRemove.length;
+        openConfirmDialog({
+          title: count > 1 ? `Remove ${count} downloads?` : 'Remove download?',
+          message:
+            count > 1
+              ? `Remove ${count} selected downloads from the Fluxa list? Downloaded files on disk will be kept.`
+              : 'Remove the selected download from the Fluxa list? Any downloaded file on disk will be kept.',
+          confirmLabel: count > 1 ? `Remove ${count} items` : 'Remove',
+          danger: true,
+          onConfirm: async () => {
+            for (const id of idsToRemove) {
+              await deleteDownload(id, false);
+            }
+            clearSelection();
+          },
+        });
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectAll, clearSelection, closeDrawer, setAddDialogOpen, setSettingsOpen, selectedIds, deleteDownload]);
+  }, [selectAll, clearSelection, closeDrawer, setAddDialogOpen, setSettingsOpen, openConfirmDialog, deleteDownload]);
 
   // Drag and drop handlers (ignore internal DownloadRow drags so queue DnD never triggers overlay)
   const isInternalRowDrag = (e: React.DragEvent) =>
@@ -100,6 +176,10 @@ export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
     const files = Array.from(e.dataTransfer.files || []);
     const torrentFile = files.find((f) => f.name.toLowerCase().endsWith('.torrent'));
     if (torrentFile) {
+      if (torrentFile.size > MAX_TORRENT_DROP_BYTES) {
+        showErrorToast('Torrent file exceeds the 10 MiB limit.', 'Torrent Too Large');
+        return;
+      }
       try {
         const buffer = await torrentFile.arrayBuffer();
         const bytes = new Uint8Array(buffer);
@@ -117,6 +197,7 @@ export const Shell: React.FC<ShellProps> = React.memo(({ children }) => {
         });
       } catch (err) {
         console.error('[Shell] Failed to read dropped .torrent file:', err);
+        showErrorToast('Could not read the dropped .torrent file.', 'Torrent Error');
       }
       return;
     }

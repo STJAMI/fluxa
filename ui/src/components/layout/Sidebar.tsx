@@ -33,7 +33,9 @@ interface SidebarNavItemProps {
   sidebarCollapsed: boolean;
   shouldReduceMotion: boolean;
   testId?: string;
+  dropHighlighted?: boolean;
   onDragOver?: (e: React.DragEvent) => void;
+  onDragLeave?: (e: React.DragEvent) => void;
   onDrop?: (e: React.DragEvent) => void;
 }
 
@@ -47,19 +49,26 @@ const SidebarNavItem: React.FC<SidebarNavItemProps> = ({
   sidebarCollapsed,
   shouldReduceMotion,
   testId,
+  dropHighlighted = false,
   onDragOver,
+  onDragLeave,
   onDrop,
 }) => {
   return (
     <button
+      type="button"
       onClick={onClick}
       onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
       onDrop={onDrop}
       aria-current={active ? 'page' : undefined}
+      aria-label={sidebarCollapsed ? label : undefined}
       title={title}
       data-testid={testId}
       className={`relative w-full flex items-center justify-between px-2.5 py-1.5 rounded-control text-xs transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent-primary focus-visible:ring-offset-2 focus-visible:ring-offset-base ${
-        active
+        dropHighlighted
+          ? 'ring-2 ring-accent-primary bg-accent-primary/15 text-content-primary font-semibold'
+          : active
           ? 'font-semibold text-content-primary sidebar-item-active'
           : 'font-medium text-content-secondary hover:text-content-primary hover:bg-surface-hover/60'
       }`}
@@ -102,6 +111,10 @@ export const Sidebar: React.FC = React.memo(() => {
   const moveDownloadToQueue = useFluxaStore((s) => s.moveDownloadToQueue);
   const createQueue = useFluxaStore((s) => s.createQueue);
   const [createQueueOpen, setCreateQueueOpen] = useState(false);
+  const [dragOverQueueId, setDragOverQueueId] = useState<string | null>(null);
+
+  const isInternalDownloadDrag = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer.types || []).includes('application/fluxa-download-id');
 
   const getCategoryCount = useCallback(
     (catId: string) => counts.categoryCounts?.[catId] || 0,
@@ -174,7 +187,9 @@ export const Sidebar: React.FC = React.memo(() => {
           </div>
 
           <button
+            type="button"
             onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             className="glass-btn h-7 w-7 p-0 rounded-control text-content-muted hover:text-content-primary shrink-0"
             title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
@@ -182,6 +197,8 @@ export const Sidebar: React.FC = React.memo(() => {
           </button>
         </div>
 
+        {/* Navigation Sections */}
+        <nav aria-label="Downloads navigation">
         {/* Status Section */}
         <div className="p-2 space-y-0.5">
           <SidebarNavItem
@@ -309,15 +326,29 @@ export const Sidebar: React.FC = React.memo(() => {
         {/* Queues Section */}
         {queues.length > 0 && (
           <div className="p-2 pt-1 border-t border-border">
-            {!sidebarCollapsed && (
+            {!sidebarCollapsed ? (
               <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-semibold tracking-wider uppercase text-content-muted">
                 <span>Queues</span>
                 <button
+                  type="button"
                   onClick={() => setCreateQueueOpen(true)}
                   data-testid="create-queue-btn"
                   title="Create New Queue"
                   aria-label="Create New Queue"
                   className="p-0.5 rounded text-content-muted hover:text-content-primary hover:bg-surface-hover"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex justify-center py-1">
+                <button
+                  type="button"
+                  onClick={() => setCreateQueueOpen(true)}
+                  data-testid="create-queue-btn"
+                  title="Create New Queue"
+                  aria-label="Create New Queue"
+                  className="glass-btn-sm h-7 w-7 p-0 rounded-control text-content-muted hover:text-content-primary"
                 >
                   <Plus className="w-3.5 h-3.5" />
                 </button>
@@ -331,6 +362,7 @@ export const Sidebar: React.FC = React.memo(() => {
                   <SidebarNavItem
                     key={q.id}
                     active={active}
+                    dropHighlighted={dragOverQueueId === q.id}
                     onClick={() => setActiveFilter({ type: 'queue', queueId: q.id })}
                     title={q.name}
                     label={q.name}
@@ -343,14 +375,23 @@ export const Sidebar: React.FC = React.memo(() => {
                       ) : undefined
                     }
                     onDragOver={(e) => {
+                      if (!isInternalDownloadDrag(e)) return;
                       e.preventDefault();
+                      e.stopPropagation();
                       e.dataTransfer.dropEffect = 'move';
+                      if (dragOverQueueId !== q.id) setDragOverQueueId(q.id);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!isInternalDownloadDrag(e)) return;
+                      e.stopPropagation();
+                      if (dragOverQueueId === q.id) setDragOverQueueId(null);
                     }}
                     onDrop={(e) => {
+                      if (!isInternalDownloadDrag(e)) return;
                       e.preventDefault();
-                      const dlId =
-                        e.dataTransfer.getData('application/fluxa-download-id') ||
-                        e.dataTransfer.getData('text/plain');
+                      e.stopPropagation();
+                      setDragOverQueueId(null);
+                      const dlId = e.dataTransfer.getData('application/fluxa-download-id');
                       if (dlId) {
                         moveDownloadToQueue(dlId, q.id);
                       }
@@ -363,6 +404,7 @@ export const Sidebar: React.FC = React.memo(() => {
             </div>
           </div>
         )}
+        </nav>
       </div>
 
       <QueueDialog
@@ -373,19 +415,23 @@ export const Sidebar: React.FC = React.memo(() => {
         }}
       />
 
-      {/* Bottom scheduler trigger */}
-      {!sidebarCollapsed && (
-        <button
-          type="button"
-          onClick={() => setSchedulerOpen(true)}
-          data-testid="sidebar-scheduler-row"
-          className="p-3 border-t border-border text-[11px] text-content-secondary hover:text-content-primary hover:bg-surface-hover/60 flex items-center justify-between select-none transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
-        >
-          <div className="flex items-center gap-1.5">
-            <Calendar className="w-3.5 h-3.5 text-accent-primary" />
-            <span className="font-medium">Scheduler</span>
-          </div>
-          {schedules.some((s) => s.enabled) ? (
+      {/* Bottom scheduler trigger (accessible in both expanded and collapsed sidebar states) */}
+      <button
+        type="button"
+        onClick={() => setSchedulerOpen(true)}
+        data-testid="sidebar-scheduler-row"
+        aria-label={sidebarCollapsed ? 'Open Scheduler' : undefined}
+        title="Scheduler"
+        className={`border-t border-border text-[11px] text-content-secondary hover:text-content-primary hover:bg-surface-hover/60 flex items-center select-none transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent-primary ${
+          sidebarCollapsed ? 'p-3 justify-center' : 'p-3 justify-between'
+        }`}
+      >
+        <div className="flex items-center gap-1.5">
+          <Calendar className="w-3.5 h-3.5 text-accent-primary shrink-0" />
+          {!sidebarCollapsed && <span className="font-medium">Scheduler</span>}
+        </div>
+        {!sidebarCollapsed &&
+          (schedules.some((s) => s.enabled) ? (
             <span className="font-mono text-[10px] text-accent-primary px-1.5 py-0.5 rounded bg-accent-primary/10 font-semibold">
               Active
             </span>
@@ -393,9 +439,8 @@ export const Sidebar: React.FC = React.memo(() => {
             <span className="font-mono text-[10px] text-content-muted px-1.5 py-0.5 rounded bg-surface border border-border">
               Configure
             </span>
-          )}
-        </button>
-      )}
+          ))}
+      </button>
     </aside>
   );
 });

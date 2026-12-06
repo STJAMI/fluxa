@@ -37,16 +37,22 @@ export const SchedulerModal: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [successNotice, setSuccessNotice] = useState(false);
+  const prevOpenRef = React.useRef(false);
 
-  // When modal opens or activeQueueId changes, select that queue
+  // When modal opens (transition) or activeQueueId changes, select that queue — do not reset on background queue updates
   useEffect(() => {
-    if (open) {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open) return;
+    if (!wasOpen || activeQueueId) {
       const qId = activeQueueId || (queues.length > 0 ? queues[0].id : 'main');
       setSelectedQueueId(qId);
       setError(null);
       setSuccessNotice(false);
+    } else if (queues.length > 0 && !queues.some((q) => q.id === selectedQueueId)) {
+      setSelectedQueueId(queues[0].id);
     }
-  }, [open, activeQueueId, queues]);
+  }, [open, activeQueueId, queues, selectedQueueId]);
 
   useEffect(() => {
     if (!open) return;
@@ -97,7 +103,7 @@ export const SchedulerModal: React.FC = () => {
 
   if (!open) return null;
 
-  const currentQueue = queues.find((q) => q.id === selectedQueueId) || queues[0];
+  const currentQueue = queues.find((q) => q.id === selectedQueueId) || queues[0] || null;
   const effectiveStopTime = hasStopTime ? stopTime : null;
   const isOvernight = isOvernightWindow(startTime, effectiveStopTime);
   const preview = computeNextRunPreview(startTime, effectiveStopTime, daysOfWeek, enabled);
@@ -113,6 +119,10 @@ export const SchedulerModal: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!currentQueue) {
+      setError('No download queue available to schedule.');
+      return;
+    }
     if (enabled) {
       const validationError = validateScheduleForm(startTime, effectiveStopTime, daysOfWeek);
       if (validationError) {
@@ -156,7 +166,7 @@ export const SchedulerModal: React.FC = () => {
         if (e.key === 'Escape') setSchedulerOpen(false);
       }}
     >
-      <div className="w-full max-w-lg glass-panel rounded-window shadow-glass border border-border p-6 text-xs text-content-primary max-h-[90vh] overflow-y-auto">
+      <div className="w-full max-w-lg glass-panel rounded-card shadow-glass border border-border p-6 text-xs text-content-primary max-h-[90vh] overflow-y-auto">
         {/* Header */}
         <div className="flex items-center justify-between pb-3.5 border-b border-border mb-4">
           <div className="flex items-center gap-2.5">
@@ -207,7 +217,7 @@ export const SchedulerModal: React.FC = () => {
           <div className="flex items-center justify-between p-3 rounded-control bg-surface border border-border">
             <div>
               <div className="font-semibold text-content-primary">
-                Enable Schedule for {currentQueue.name}
+                Enable Schedule for {currentQueue?.name || 'Main Queue'}
               </div>
               <div className="text-[11px] text-content-muted">
                 Automatically start and pause queued downloads during scheduled hours
@@ -306,6 +316,7 @@ export const SchedulerModal: React.FC = () => {
                   <button
                     key={day}
                     type="button"
+                    aria-pressed={selected}
                     onClick={() => toggleDay(day)}
                     className={`flex-1 py-1.5 rounded-control text-xs font-semibold border transition-all ${
                       selected
@@ -368,7 +379,7 @@ export const SchedulerModal: React.FC = () => {
               data-testid="post-queue-action-select"
               value={actionOnFinish}
               onChange={(e) => setActionOnFinish(e.target.value as any)}
-              className="w-full h-8 px-2.5 rounded-control bg-surface-base border border-border text-content-primary focus:outline-none focus:border-accent-primary text-xs"
+              className="w-full h-8 px-2.5 rounded-control bg-surface border border-border text-content-primary focus:outline-none focus:border-accent-primary text-xs"
             >
               <option value="none">None (keep Fluxa running)</option>
               <option value="exit_app">Exit Fluxa</option>

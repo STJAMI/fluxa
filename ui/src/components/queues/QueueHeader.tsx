@@ -25,11 +25,21 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
   const deleteQueue = useFluxaStore((s) => s.deleteQueue);
   const setSchedulerOpen = useFluxaStore((s) => s.setSchedulerOpen);
   const startedQueueIds = useFluxaStore((s) => s.startedQueueIds);
+  const showErrorToast = useFluxaStore((s) => s.showErrorToast);
 
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
 
   if (!queue) return null;
+
+  const handleQueueAction = async (fn: () => Promise<void>, title: string) => {
+    try {
+      await fn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showErrorToast(msg || 'Queue action failed.', title);
+    }
+  };
 
   // Compute queue statistics
   let total = 0;
@@ -118,7 +128,8 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
         <div className="flex items-center gap-2">
           {/* Start Queue button */}
           <button
-            onClick={() => startQueue(queue.id)}
+            type="button"
+            onClick={() => handleQueueAction(() => startQueue(queue.id), 'Start Queue Failed')}
             disabled={queueState === 'running'}
             data-testid="start-queue-btn"
             title={
@@ -138,7 +149,8 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
 
           {/* Stop Queue button */}
           <button
-            onClick={() => stopQueue(queue.id)}
+            type="button"
+            onClick={() => handleQueueAction(() => stopQueue(queue.id), 'Stop Queue Failed')}
             disabled={queueState !== 'running'}
             data-testid="stop-queue-btn"
             title={
@@ -162,7 +174,12 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
             <select
               data-testid="queue-parallel-select"
               value={queue.max_parallel}
-              onChange={(e) => updateQueueMaxParallel(queue.id, Number(e.target.value))}
+              onChange={(e) =>
+                handleQueueAction(
+                  () => updateQueueMaxParallel(queue.id, Number(e.target.value)),
+                  'Update Queue Failed'
+                )
+              }
               aria-label="Max parallel downloads"
               className="h-7 px-2 rounded-control bg-surface border border-border text-[11px] font-medium text-content-primary focus:border-accent-primary focus:ring-1 focus:ring-accent-primary outline-none"
             >
@@ -176,6 +193,7 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
 
           {/* Schedule button */}
           <button
+            type="button"
             onClick={() => setSchedulerOpen(true, queue.id)}
             data-testid="queue-schedule-btn"
             title="Configure schedule for this queue"
@@ -187,6 +205,7 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
 
           {/* Rename button */}
           <button
+            type="button"
             onClick={() => setRenameOpen(true)}
             data-testid="rename-queue-btn"
             title="Rename queue"
@@ -198,6 +217,7 @@ export const QueueHeader: React.FC<QueueHeaderProps> = ({ queueId }) => {
 
           {/* Delete button (disabled for 'main') */}
           <button
+            type="button"
             disabled={queue.id === 'main'}
             onClick={() => setDeleteOpen(true)}
             data-testid="delete-queue-btn"

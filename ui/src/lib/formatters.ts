@@ -1,9 +1,9 @@
 export function formatBytes(bytes?: number | null, decimals = 1): string {
-  if (bytes === undefined || bytes === null || isNaN(bytes) || bytes <= 0) {
+  if (bytes === undefined || bytes === null || !Number.isFinite(bytes) || bytes <= 0) {
     return '0 B';
   }
   const dm = decimals < 0 ? 0 : decimals;
-  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1048576) return `${parseFloat((bytes / 1024).toFixed(dm))} KB`;
   if (bytes < 1073741824) return `${parseFloat((bytes / 1048576).toFixed(dm))} MB`;
   if (bytes < 1099511627776) return `${parseFloat((bytes / 1073741824).toFixed(dm))} GB`;
@@ -12,41 +12,48 @@ export function formatBytes(bytes?: number | null, decimals = 1): string {
 }
 
 export function formatSpeed(bps?: number | null): string {
-  if (!bps || bps <= 0) return '0 B/s';
+  if (!bps || !Number.isFinite(bps) || bps <= 0) return '0 B/s';
   return `${formatBytes(bps)}/s`;
 }
 
 export function formatEta(seconds?: number | null): string {
-  if (seconds === undefined || seconds === null || seconds <= 0 || !isFinite(seconds)) {
+  if (seconds === undefined || seconds === null || !Number.isFinite(seconds) || seconds <= 0) {
     return '--';
   }
-  if (seconds < 60) {
-    return `${Math.round(seconds)}s`;
+  const totalSecs = Math.ceil(seconds);
+  if (totalSecs < 60) {
+    return `${totalSecs}s`;
   }
-  const minutes = Math.floor(seconds / 60);
-  const remainingSecs = Math.round(seconds % 60);
-  if (minutes < 60) {
-    return `${minutes}m ${remainingSecs}s`;
+  const totalMins = Math.floor(totalSecs / 60);
+  const remainingSecs = totalSecs % 60;
+  if (totalMins < 60) {
+    return `${totalMins}m ${remainingSecs}s`;
   }
-  const hours = Math.floor(minutes / 60);
-  const remainingMins = minutes % 60;
-  if (hours < 24) {
-    return `${hours}h ${remainingMins}m`;
+  const totalHours = Math.floor(totalMins / 60);
+  const remainingMins = totalMins % 60;
+  if (totalHours < 24) {
+    return `${totalHours}h ${remainingMins}m`;
   }
-  const days = Math.floor(hours / 24);
-  const remainingHours = hours % 24;
+  const days = Math.floor(totalHours / 24);
+  const remainingHours = totalHours % 24;
   return `${days}d ${remainingHours}h`;
 }
 
 export function formatPercent(downloaded: number, total?: number | null): number {
-  if (!total || total <= 0) return 0;
+  if (!Number.isFinite(downloaded) || !total || !Number.isFinite(total) || total <= 0 || downloaded <= 0) {
+    return 0;
+  }
+  if (downloaded >= total) return 100;
   const pct = (downloaded / total) * 100;
-  return Math.min(100, Math.max(0, Math.round(pct * 10) / 10));
+  // Never round up to 100% while bytes are still remaining
+  return Math.min(99.9, Math.max(0, Math.round(pct * 10) / 10));
 }
 
 export function formatDate(timestampMs: number): string {
-  if (!timestampMs) return '--';
-  const date = new Date(timestampMs);
+  if (!timestampMs || !Number.isFinite(timestampMs)) return '--';
+  // Handle both Unix seconds (Rust backend) and milliseconds (mock/JS)
+  const ms = timestampMs < 1e12 ? timestampMs * 1000 : timestampMs;
+  const date = new Date(ms);
   return date.toLocaleDateString(undefined, {
     month: 'short',
     day: 'numeric',
@@ -55,25 +62,42 @@ export function formatDate(timestampMs: number): string {
   });
 }
 
+export function joinDownloadPath(dir: string, fileName: string): string {
+  const cleanDir = (dir || '').replace(/[\\/]+$/, '');
+  const cleanName = (fileName || '').replace(/^[\\/]+/, '');
+  if (!cleanDir) return cleanName;
+  if (!cleanName) return cleanDir;
+  const sep = cleanDir.includes('\\') || /^[A-Za-z]:/.test(cleanDir) ? '\\' : '/';
+  return `${cleanDir}${sep}${cleanName}`;
+}
+
 export function formatErrorMessage(rawError?: string | null): string {
   if (!rawError || !rawError.trim()) return '';
   const lower = rawError.toLowerCase();
 
-  // TLS / Certificate errors
+  // Structured Fluxa decision/state prefixes
+  if (lower.includes('partial_file_missing')) {
+    return 'Partial file missing — restart download';
+  }
+  if (lower.includes('file_conflict')) {
+    return 'File already exists — choose Rename, Overwrite, or Skip';
+  }
+
+  // TLS / Certificate errors (word boundaries prevent false positives on filenames like "concert.mp4")
   if (
     lower.includes('certificate') ||
-    lower.includes('cert') ||
+    /\bcert\b/.test(lower) ||
     lower.includes('unknownissuer') ||
     lower.includes('ssl routines') ||
-    lower.includes('tls') ||
-    lower.includes('pkix')
+    /\btls\b/.test(lower) ||
+    /\bpkix\b/.test(lower)
   ) {
     return 'Certificate not valid for this host';
   }
 
   // DNS / Name resolution errors
   if (
-    lower.includes('dns') ||
+    /\bdns\b/.test(lower) ||
     lower.includes('lookup address') ||
     lower.includes('getaddrinfo') ||
     lower.includes('name not resolved') ||
@@ -84,11 +108,44 @@ export function formatErrorMessage(rawError?: string | null): string {
     return 'Server address could not be found';
   }
 
+  // Specific HTTP status codes checked BEFORE generic "timeout" so HTTP 504 maps accurately
+  if (/\b504\b/.test(lower) || lower.includes('gateway timeout')) {
+    return 'Gateway timeout (504)';
+  }
+  if (/\b502\b/.test(lower) || lower.includes('bad gateway')) {
+    return 'Bad gateway (502)';
+  }
+  if (/\b503\b/.test(lower) || lower.includes('service unavailable')) {
+    return 'Service unavailable (503)';
+  }
+  if (/\b500\b/.test(lower) || lower.includes('internal server error')) {
+    return 'Server error (500)';
+  }
+  if (/\b403\b/.test(lower) || lower.includes('forbidden')) {
+    return 'Access forbidden (403)';
+  }
+  if (/\b410\b/.test(lower) || /\bgone\b/.test(lower) || lower.includes('link expired')) {
+    return 'Download link expired (410)';
+  }
+  if (/\b404\b/.test(lower) || lower.includes('not found')) {
+    return 'File not found on server (404)';
+  }
+  if (/\b401\b/.test(lower) || lower.includes('unauthorized')) {
+    return 'Authentication required (401)';
+  }
+  if (
+    /\b429\b/.test(lower) ||
+    lower.includes('too many requests') ||
+    lower.includes('rate limit')
+  ) {
+    return 'Too many requests (429)';
+  }
+
   // TCP connect error / ConnectionRefused (Windows 10061)
   if (
     lower.includes('tcp connect error') ||
     lower.includes('connectionrefused') ||
-    lower.includes('10061')
+    /\b10061\b/.test(lower)
   ) {
     return 'Could not connect to server';
   }
@@ -113,39 +170,6 @@ export function formatErrorMessage(rawError?: string | null): string {
     lower.includes('reset by peer')
   ) {
     return 'Connection reset by server';
-  }
-
-  // Specific HTTP status codes
-  if (lower.includes('403') || lower.includes('forbidden')) {
-    return 'Access forbidden (403)';
-  }
-  if (lower.includes('410') || lower.includes('gone') || lower.includes('expired')) {
-    return 'Download link expired (410)';
-  }
-  if (lower.includes('404') || lower.includes('not found')) {
-    return 'File not found on server (404)';
-  }
-  if (lower.includes('401') || lower.includes('unauthorized')) {
-    return 'Authentication required (401)';
-  }
-  if (
-    lower.includes('429') ||
-    lower.includes('too many requests') ||
-    lower.includes('rate limit')
-  ) {
-    return 'Too many requests (429)';
-  }
-  if (lower.includes('502') || lower.includes('bad gateway')) {
-    return 'Bad gateway (502)';
-  }
-  if (lower.includes('503') || lower.includes('service unavailable')) {
-    return 'Service unavailable (503)';
-  }
-  if (lower.includes('504') || lower.includes('gateway timeout')) {
-    return 'Gateway timeout (504)';
-  }
-  if (lower.includes('500') || lower.includes('internal server error')) {
-    return 'Server error (500)';
   }
 
   // Disk / Storage

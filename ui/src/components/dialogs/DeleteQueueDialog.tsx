@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { QueueConfig } from '../../lib/types.gen';
+import { useFluxaStore } from '../../store/useFluxaStore';
 
 interface DeleteQueueDialogProps {
   open: boolean;
@@ -16,6 +17,20 @@ export const DeleteQueueDialog: React.FC<DeleteQueueDialogProps> = ({
   onConfirm,
 }) => {
   const [deleting, setDeleting] = React.useState(false);
+  const showErrorToast = useFluxaStore((s) => s.showErrorToast);
+
+  useEffect(() => {
+    if (!open || !queue) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deleting) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, queue, deleting, onClose]);
 
   if (!open || !queue) return null;
 
@@ -24,6 +39,9 @@ export const DeleteQueueDialog: React.FC<DeleteQueueDialogProps> = ({
     try {
       await onConfirm();
       onClose();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showErrorToast(msg || 'Failed to delete queue.', 'Delete Queue Failed');
     } finally {
       setDeleting(false);
     }
@@ -35,11 +53,8 @@ export const DeleteQueueDialog: React.FC<DeleteQueueDialogProps> = ({
       aria-modal="true"
       aria-labelledby="delete-queue-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') onClose();
-      }}
     >
-      <div className="w-full max-w-sm glass-panel rounded-window shadow-glass border border-border p-5 text-xs text-content-primary">
+      <div className="w-full max-w-sm glass-panel rounded-card shadow-glass border border-border p-5 text-xs text-content-primary">
         <div className="flex items-center justify-between pb-3 border-b border-border mb-3">
           <div className="flex items-center gap-2 text-status-warning">
             <AlertTriangle className="w-4 h-4" />

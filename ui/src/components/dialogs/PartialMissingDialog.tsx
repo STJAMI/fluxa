@@ -28,6 +28,8 @@ export const PartialMissingDialog: React.FC = () => {
     try {
       await restartDownload(dialog.downloadId!);
       closeDialog();
+    } catch {
+      // Error toast is emitted by restartDownload
     } finally {
       setRestarting(false);
     }
@@ -39,11 +41,8 @@ export const PartialMissingDialog: React.FC = () => {
       aria-modal="true"
       aria-labelledby="partial-missing-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') closeDialog();
-      }}
     >
-      <div className="w-full max-w-md glass-panel rounded-window shadow-glass border border-border p-5 text-xs text-content-primary">
+      <div className="w-full max-w-md glass-panel rounded-card shadow-glass border border-border p-5 text-xs text-content-primary">
         <div className="flex items-center justify-between pb-3 border-b border-border mb-3">
           <div className="flex items-center gap-2 text-status-warning">
             <AlertTriangle className="w-4 h-4" />

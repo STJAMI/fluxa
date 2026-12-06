@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "test": "vitest run",
     "test:run": "vitest run",
@@ -18,12 +19,10 @@
     "@fontsource/jetbrains-mono": "^5.1.0",
     "@tanstack/react-virtual": "^3.11.3",
     "@tauri-apps/api": "^2.1.1",
-    "clsx": "^2.1.1",
     "framer-motion": "^11.11.17",
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "tailwind-merge": "^2.5.4",
     "zustand": "^5.0.1"
   },
   "devDependencies": {

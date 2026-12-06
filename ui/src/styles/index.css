@@ -73,6 +73,21 @@
   100% { transform: translateX(200%); }
 }
 
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes scaleIn {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes slideInRight {
+  from { opacity: 0; transform: translateX(18px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
 .animate-blob-drift {
   animation: none;
 }
@@ -86,10 +101,25 @@
   will-change: transform;
 }
 
+.animate-in.fade-in {
+  animation: fadeIn 150ms ease-out both;
+}
+
+.animate-in.zoom-in-95 {
+  animation: scaleIn 160ms ease-out both;
+}
+
+.animate-in.slide-in-from-right {
+  animation: slideInRight 180ms ease-out both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-blob-drift,
   .animate-blob-drift-reverse,
-  .animate-shimmer {
+  .animate-shimmer,
+  .animate-in.fade-in,
+  .animate-in.zoom-in-95,
+  .animate-in.slide-in-from-right {
     animation: none !important;
   }
 }
@@ -157,18 +187,25 @@
     color: var(--text-primary);
   }
 
-  .glass-btn-sm:hover {
+  .glass-btn-sm:hover:not(:disabled) {
     background: var(--glass-surface-hover);
     border-color: var(--glass-border-hover);
   }
 
-  .glass-btn:hover {
+  .glass-btn:hover:not(:disabled) {
     background: var(--glass-surface-hover);
     border-color: var(--glass-border-hover);
   }
 
-  .glass-btn:active {
+  .glass-btn:active:not(:disabled) {
     background: var(--glass-surface-active);
+  }
+
+  .glass-btn:focus-visible,
+  .glass-btn-sm:focus-visible,
+  .gradient-btn:focus-visible {
+    outline: 2px solid var(--accent-secondary);
+    outline-offset: 2px;
   }
 
   .gradient-btn {
@@ -181,19 +218,27 @@
     font-size: 0.875rem;
     font-weight: 600;
     color: #FFFFFF;
-    background: var(--gradient-accent);
-    box-shadow: 0 4px 14px 0 rgba(124, 92, 255, 0.35);
+    background: var(--gradient-btn-bg);
+    box-shadow: 0 4px 14px 0 rgba(91, 60, 232, 0.35);
     transition: all 150ms ease-out;
   }
 
-  .gradient-btn:hover {
-    background: var(--gradient-accent-hover);
-    box-shadow: 0 6px 20px rgba(124, 92, 255, 0.45);
+  .gradient-btn:hover:not(:disabled) {
+    background: var(--gradient-btn-hover);
+    box-shadow: 0 6px 20px rgba(91, 60, 232, 0.45);
     transform: translateY(-1px);
   }
 
-  .gradient-btn:active {
+  .gradient-btn:active:not(:disabled) {
     transform: translateY(0);
+  }
+
+  .gradient-btn:disabled,
+  .glass-btn:disabled,
+  .glass-btn-sm:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    transform: none;
   }
 
   .text-gradient {

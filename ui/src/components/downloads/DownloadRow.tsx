@@ -14,9 +14,17 @@ import {
   Trash2,
   AlertCircle,
   CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 import { DownloadItem } from '../../lib/types.gen';
-import { formatBytes, formatSpeed, formatEta, formatPercent, formatErrorMessage } from '../../lib/formatters';
+import {
+  formatBytes,
+  formatSpeed,
+  formatEta,
+  formatPercent,
+  formatErrorMessage,
+  joinDownloadPath,
+} from '../../lib/formatters';
 import { SegmentMapMini } from './SegmentMapMini';
 import { ContextMenu } from './ContextMenu';
 import { coreClient } from '../../lib/coreClient';
@@ -72,6 +80,7 @@ const ICON_FOLDER = <FolderOpen className="w-3.5 h-3.5" />;
 const ICON_PLAY = <Play className="w-3.5 h-3.5" />;
 const ICON_INFO = <Info className="w-3.5 h-3.5" />;
 const ICON_TRASH = <Trash2 className="w-3.5 h-3.5" />;
+const ICON_REFRESH = <RefreshCw className="w-3.5 h-3.5" />;
 
 const SPARKLINE_ICON = (
   <svg className="w-5 h-3 text-accent-secondary shrink-0 stroke-current opacity-80" viewBox="0 0 24 12" fill="none">
@@ -90,6 +99,10 @@ const STATUS_FAILED = <span className="text-status-error font-medium">Failed</sp
 const STATUS_QUEUED = <span className="text-content-muted">Queued</span>;
 const STATUS_RETRYING = <span className="text-status-warning font-medium animate-pulse">Retrying</span>;
 const STATUS_LINK_EXPIRED = <span className="text-status-warning font-medium">Link Expired</span>;
+const STATUS_PROBING = <span className="text-accent-primary font-medium animate-pulse">Probing...</span>;
+const STATUS_MERGING = <span className="text-accent-secondary font-medium animate-pulse">Merging...</span>;
+const STATUS_VERIFYING = <span className="text-accent-primary font-medium animate-pulse">Verifying...</span>;
+const STATUS_NEEDS_DECISION = <span className="text-status-warning font-medium">Action Needed</span>;
 
 export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
   ({
@@ -108,9 +121,28 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
 
     const isSizeUnknown = item.size === undefined || item.size === null || item.size <= 0;
+    const isIndeterminate =
+      item.status === 'probing' ||
+      item.status === 'merging' ||
+      item.status === 'verifying' ||
+      (item.status === 'downloading' && isSizeUnknown);
     const percent = item.status === 'completed' ? 100 : formatPercent(item.downloaded, item.size);
     const sizeStr = formatBytes(item.size);
     const downloadedStr = item.status === 'completed' ? sizeStr : formatBytes(item.downloaded);
+    const sizeLabel =
+      isSizeUnknown && item.status !== 'completed'
+        ? item.downloaded > 0
+          ? formatBytes(item.downloaded)
+          : 'Size unknown'
+        : `${downloadedStr} of ${sizeStr}`;
+    const percentLabel =
+      isSizeUnknown && item.status !== 'completed'
+        ? item.status === 'probing' || item.status === 'merging' || item.status === 'verifying'
+          ? '…'
+          : '—'
+        : `${percent}%`;
+    const isFileConflict =
+      item.status === 'needs_decision' && Boolean(item.error?.startsWith('FILE_CONFLICT:'));
 
     const handleContextMenu = (e: React.MouseEvent) => {
       e.preventDefault();
@@ -126,7 +158,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
       e.stopPropagation();
       e.preventDefault();
       if (item.status === 'completed') {
-        const fullPath = `${item.dir}\\${item.file_name}`;
+        const fullPath = joinDownloadPath(item.dir, item.file_name);
         await coreClient.openFile(fullPath, item.id);
       } else if (item.status === 'downloading' || item.status === 'retrying') {
         onPause(item.id);
@@ -134,17 +166,15 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
         onResume(item.id);
       } else if (item.status === 'failed') {
         onRetry(item.id);
+      } else if (item.status === 'link_expired') {
+        useFluxaStore.getState().openRefreshLinkDialog(item.id, item.file_name, item.url);
       }
     };
 
     const handleOpenFolder = async (e: React.MouseEvent) => {
       e.stopPropagation();
       e.preventDefault();
-      const fullPath = item.dir
-        ? item.dir.endsWith('\\') || item.dir.endsWith('/')
-          ? `${item.dir}${item.file_name}`
-          : `${item.dir}\\${item.file_name}`
-        : item.file_name;
+      const fullPath = joinDownloadPath(item.dir, item.file_name);
       await coreClient.revealInFolder(fullPath, item.id);
     };
 
@@ -155,6 +185,19 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     };
 
     const handleKeyDown = (e: React.KeyboardEvent) => {
+      if (e.target !== e.currentTarget) return;
+
+      if (e.key === ' ') {
+        e.preventDefault();
+        useFluxaStore.getState().selectDownload(item.id, true, false);
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        onOpenDrawer(item.id);
+        return;
+      }
+
       if (e.altKey && item.queue_id) {
         const state = useFluxaStore.getState();
         const queueId = item.queue_id;
@@ -197,6 +240,8 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     return (
       <>
         <div
+          role="row"
+          aria-selected={selected}
           data-testid={`download-row-${item.id}`}
           onClick={onSelect}
           onDoubleClick={handleDoubleClick}
@@ -206,7 +251,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           onKeyDown={handleKeyDown}
           tabIndex={0}
           style={rowStyle}
-          className={`group relative flex items-center border-b border-border/60 cursor-pointer select-none ${
+          className={`group relative flex items-center border-b border-border/60 cursor-pointer select-none outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent-primary ${
             compact ? 'h-10 px-3 text-xs' : 'h-16 px-4 text-xs'
           } ${
             selected
@@ -220,7 +265,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           )}
 
           {/* Icon & File Info */}
-          <div className="flex items-center gap-3 w-1/3 min-w-[200px] max-w-sm truncate pr-2">
+          <div role="gridcell" className="flex items-center gap-3 w-1/3 min-w-[180px] max-w-sm truncate pr-2">
             <div className="p-1 rounded-control bg-surface border border-border shrink-0">
               {getFileIcon(item.category_id, compact)}
             </div>
@@ -251,27 +296,30 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           </div>
 
           {/* Progress & Segment Map Column */}
-          <div data-testid="download-progress-segments" className="flex-1 min-w-[180px] max-w-md flex flex-col justify-center px-4">
+          <div
+            role="gridcell"
+            data-testid="download-progress-segments"
+            className="flex-1 min-w-[160px] max-w-md flex flex-col justify-center px-4"
+          >
             <div className="flex items-center justify-between gap-2 text-[11px] mb-1 leading-none">
               <span className="font-mono font-medium tabular-nums text-content-primary shrink-0 whitespace-nowrap">
-                {percent}%
+                {percentLabel}
               </span>
               <span
                 className="font-mono tabular-nums text-content-muted text-[10px] truncate min-w-0 whitespace-nowrap text-right"
-                title={
-                  item.status === 'failed' && isSizeUnknown
-                    ? 'Size unknown'
-                    : `${downloadedStr} of ${sizeStr}`
-                }
+                title={sizeLabel}
               >
-                {item.status === 'failed' && isSizeUnknown
-                  ? 'Size unknown'
-                  : `${downloadedStr} of ${sizeStr}`}
+                {sizeLabel}
               </span>
             </div>
 
             {/* Gradient Progress Bar */}
             <div
+              role="progressbar"
+              aria-label={`${item.file_name} download progress`}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={isIndeterminate ? undefined : percent}
               data-testid="download-progressbar"
               className="relative w-full h-2 bg-surface rounded-full overflow-hidden border border-border/40"
             >
@@ -284,13 +332,24 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
                     ? 'bg-status-success'
                     : item.status === 'failed'
                     ? 'bg-status-error'
-                    : item.status === 'paused' || item.status === 'retrying' || item.status === 'link_expired'
+                    : item.status === 'paused' ||
+                      item.status === 'retrying' ||
+                      item.status === 'link_expired' ||
+                      item.status === 'needs_decision'
                     ? 'bg-status-warning'
                     : 'bg-gradient-progress'
                 }`}
-                style={{ width: `${percent}%`, minWidth: percent > 0 ? '4px' : '0%' }}
+                style={{
+                  width: isIndeterminate ? '100%' : `${percent}%`,
+                  minWidth: !isIndeterminate && percent > 0 ? '4px' : '0%',
+                  opacity: isIndeterminate ? 0.65 : 1,
+                }}
               >
-                {(item.status === 'downloading' || item.status === 'retrying') && (
+                {(item.status === 'downloading' ||
+                  item.status === 'retrying' ||
+                  item.status === 'probing' ||
+                  item.status === 'merging' ||
+                  item.status === 'verifying') && (
                   <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent animate-shimmer" />
                 )}
               </div>
@@ -306,8 +365,9 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
           {/* Speed & ETA Column */}
           <div
+            role="gridcell"
             data-testid="status-badge"
-            className="flex items-center gap-3 justify-end w-40 shrink-0 pr-3 font-mono text-[11px] tabular-nums"
+            className="flex items-center gap-2 justify-end w-40 shrink-0 pr-3 font-mono text-[11px] tabular-nums"
           >
             {item.status === 'downloading' ? (
               <div className="flex items-center gap-2">
@@ -341,16 +401,81 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               STATUS_RETRYING
             ) : item.status === 'link_expired' ? (
               STATUS_LINK_EXPIRED
+            ) : item.status === 'probing' ? (
+              STATUS_PROBING
+            ) : item.status === 'merging' ? (
+              STATUS_MERGING
+            ) : item.status === 'verifying' ? (
+              STATUS_VERIFYING
+            ) : item.status === 'needs_decision' ? (
+              <div
+                className="flex items-center gap-1"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {isFileConflict ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => useFluxaStore.getState().resolveConflict(item.id, 'rename')}
+                      className="px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-accent-primary/15 text-accent-primary hover:bg-accent-primary/25"
+                      title="Save with a unique filename"
+                    >
+                      Rename
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => useFluxaStore.getState().resolveConflict(item.id, 'overwrite')}
+                      className="px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-status-warning/15 text-status-warning hover:bg-status-warning/25"
+                      title="Overwrite existing file"
+                    >
+                      Replace
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => useFluxaStore.getState().resolveConflict(item.id, 'skip')}
+                      className="px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-surface border border-border text-content-muted hover:text-content-primary"
+                      title="Skip download"
+                    >
+                      Skip
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => useFluxaStore.getState().resolveRemoteChanged(item.id, true)}
+                      className="px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-status-warning/15 text-status-warning hover:bg-status-warning/25"
+                      title="Restart download from scratch because the remote file changed"
+                    >
+                      Restart
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => useFluxaStore.getState().resolveRemoteChanged(item.id, false)}
+                      className="px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-surface border border-border text-content-muted hover:text-content-primary"
+                      title="Keep current partial file and pause"
+                    >
+                      Keep
+                    </button>
+                  </>
+                )}
+                <span className="sr-only">{STATUS_NEEDS_DECISION}</span>
+              </div>
             ) : (
               STATUS_QUEUED
             )}
           </div>
 
-          {/* Hover Actions */}
-          <div className="flex items-center gap-1 invisible group-hover:visible shrink-0 pointer-events-none group-hover:pointer-events-auto">
+          {/* Hover & Focus Actions (keyboard-accessible via focus-within) */}
+          <div
+            role="gridcell"
+            className="flex items-center justify-end gap-1 w-24 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity"
+          >
             {item.status === 'downloading' || item.status === 'retrying' ? (
               <button
+                type="button"
                 data-testid="pause-button"
+                aria-label={`Pause ${item.file_name}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   e.preventDefault();
@@ -363,16 +488,35 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
               </button>
             ) : item.status === 'completed' ? (
               <button
+                type="button"
                 data-testid="folder-button"
+                aria-label={`Open containing folder for ${item.file_name}`}
                 onClick={handleOpenFolder}
                 className="glass-btn-sm h-7 w-7 p-0 rounded-control text-content-secondary hover:text-accent-primary hover:bg-surface-hover"
                 title="Open Folder"
               >
                 {ICON_FOLDER}
               </button>
+            ) : item.status === 'link_expired' ? (
+              <button
+                type="button"
+                data-testid="refresh-link-button"
+                aria-label={`Refresh expired link for ${item.file_name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  useFluxaStore.getState().openRefreshLinkDialog(item.id, item.file_name, item.url);
+                }}
+                className="glass-btn-sm h-7 w-7 p-0 rounded-control text-status-warning hover:bg-status-warning/15"
+                title="Refresh Expired Link"
+              >
+                {ICON_REFRESH}
+              </button>
             ) : (
               <button
+                type="button"
                 data-testid="resume-button"
+                aria-label={`${item.status === 'failed' ? 'Retry' : 'Resume'} ${item.file_name}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   e.preventDefault();
@@ -386,7 +530,9 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             )}
 
             <button
+              type="button"
               data-testid="details-button"
+              aria-label={`Details for ${item.file_name}`}
               onClick={(e) => {
                 e.stopPropagation();
                 e.preventDefault();
@@ -399,7 +545,9 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             </button>
 
             <button
+              type="button"
               data-testid="delete-button"
+              aria-label={`Delete ${item.file_name} from list`}
               onClick={(e) => {
                 e.stopPropagation();
                 e.preventDefault();
@@ -413,7 +561,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           </div>
         </div>
 
-        {/* Context Menu */}
+        {/* Portaled Context Menu */}
         {contextMenuPos && (
           <ContextMenu
             x={contextMenuPos.x}

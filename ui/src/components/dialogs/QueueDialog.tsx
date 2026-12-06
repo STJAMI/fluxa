@@ -31,6 +31,19 @@ export const QueueDialog: React.FC<QueueDialogProps> = ({
     }
   }, [open, queueToEdit]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, saving, onClose]);
+
   if (!open) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -61,7 +74,7 @@ export const QueueDialog: React.FC<QueueDialogProps> = ({
         if (e.key === 'Escape') onClose();
       }}
     >
-      <div data-testid="queue-dialog" className="w-full max-w-md glass-panel rounded-window shadow-glass border border-border p-5 text-xs text-content-primary">
+      <div data-testid="queue-dialog" className="w-full max-w-md glass-panel rounded-card shadow-glass border border-border p-5 text-xs text-content-primary">
         <div className="flex items-center justify-between pb-3 border-b border-border mb-4">
           <div className="flex items-center gap-2">
             <div className="w-6 h-6 rounded bg-accent-primary/15 text-accent-primary flex items-center justify-center">

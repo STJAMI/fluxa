@@ -61,6 +61,7 @@ export const SiteGrabberModal: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   const urlInputRef = useRef<HTMLInputElement>(null);
+  const scanSeqRef = useRef(0);
 
   useEffect(() => {
     if (open) {
@@ -68,6 +69,9 @@ export const SiteGrabberModal: React.FC = () => {
       setQueueId(settings.default_queue_id || queues[0]?.id || 'main');
       setError(null);
       setTimeout(() => urlInputRef.current?.focus(), 30);
+    } else {
+      scanSeqRef.current += 1;
+      setIsScanning(false);
     }
   }, [open, settings.default_download_dir, settings.default_queue_id, queues]);
 
@@ -76,11 +80,12 @@ export const SiteGrabberModal: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [open, setOpen]);
 
   const resolvedExtensions = useMemo(() => {
@@ -118,6 +123,7 @@ export const SiteGrabberModal: React.FC = () => {
       return;
     }
 
+    const seq = ++scanSeqRef.current;
     setIsScanning(true);
     setError(null);
     setHasScanned(false);
@@ -137,15 +143,19 @@ export const SiteGrabberModal: React.FC = () => {
         concurrency: 4,
         politeness_delay_ms: 150,
       });
+      if (scanSeqRef.current !== seq) return;
       const list = Array.isArray(candidates) ? candidates : [];
       setResults(list);
       setSelectedUrls(new Set(list.filter((c) => c.selected !== false).map((c) => c.url)));
       setHasScanned(true);
     } catch (err) {
+      if (scanSeqRef.current !== seq) return;
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg || 'Site crawl failed.');
     } finally {
-      setIsScanning(false);
+      if (scanSeqRef.current === seq) {
+        setIsScanning(false);
+      }
     }
   };
 
@@ -226,7 +236,7 @@ export const SiteGrabberModal: React.FC = () => {
         aria-modal="true"
         aria-labelledby="site-grabber-title"
         data-testid="site-grabber-modal"
-        className="w-full max-w-3xl max-h-[86vh] flex flex-col glass-card bg-surface border border-border rounded-panel shadow-2xl overflow-hidden"
+        className="w-full max-w-3xl max-h-[86vh] flex flex-col glass-card bg-surface border border-border rounded-card shadow-2xl overflow-hidden"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-border shrink-0">
@@ -255,7 +265,7 @@ export const SiteGrabberModal: React.FC = () => {
         </div>
 
         {/* Crawl Configuration Form */}
-        <form onSubmit={handleScan} className="p-4 border-b border-border space-y-3 shrink-0 bg-base/30">
+        <form onSubmit={handleScan} noValidate className="p-4 border-b border-border space-y-3 shrink-0 bg-base/30">
           <div className="flex flex-col sm:flex-row gap-2">
             <div className="flex-1">
               <label htmlFor="grabber-start-url" className="sr-only">
@@ -429,7 +439,7 @@ export const SiteGrabberModal: React.FC = () => {
                 return (
                   <label
                     key={item.url}
-                    className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer transition-colors ${
+                    className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer transition-colors focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent-primary ${
                       checked ? 'bg-accent-primary/5' : 'hover:bg-surface-hover/50'
                     }`}
                   >

@@ -14,8 +14,10 @@ import {
   ProgressBatchPayload,
   ProgressDiff,
   AddDownloadRequest,
+  ConflictPolicy,
 } from '../lib/types.gen';
 import { coreClient } from '../lib/coreClient';
+import { formatErrorMessage } from '../lib/formatters';
 
 export type FilterKind =
   | { type: 'all' }
@@ -25,7 +27,7 @@ export type FilterKind =
 
 export interface ToastItem {
   id: string;
-  type?: 'complete' | 'error';
+  type?: 'complete' | 'error' | 'clipboard';
   title?: string;
   message?: string;
   downloadId?: DownloadId;
@@ -33,7 +35,146 @@ export interface ToastItem {
   dir?: string;
   size?: number;
   isImage?: boolean;
+  clipboardUrl?: string;
   createdAt: number;
+}
+
+export interface ConfirmDialogState {
+  isOpen: boolean;
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: (() => Promise<void> | void) | null;
+}
+
+export interface RefreshLinkDialogState {
+  isOpen: boolean;
+  downloadId: DownloadId | null;
+  fileName: string;
+  currentUrl: string;
+}
+
+export function resolveEffectiveTheme(theme: ThemeMode): 'dark' | 'light' {
+  if (theme === 'dark' || theme === 'light') return theme;
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return 'dark';
+}
+
+let systemThemeCleanup: (() => void) | null = null;
+
+export function applyEffectiveTheme(theme: ThemeMode): 'dark' | 'light' {
+  const effective = resolveEffectiveTheme(theme);
+  if (typeof document !== 'undefined') {
+    document.documentElement.dataset.theme = effective;
+  }
+  if (systemThemeCleanup) {
+    systemThemeCleanup();
+    systemThemeCleanup = null;
+  }
+  if (theme === 'system' && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => {
+      if (typeof document !== 'undefined') {
+        document.documentElement.dataset.theme = e.matches ? 'dark' : 'light';
+      }
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      systemThemeCleanup = () => mq.removeEventListener('change', onChange);
+    }
+  }
+  return effective;
+}
+
+/** Shared filtered download IDs selector used by DownloadList, selectAll, and Shift+Click range selection. */
+export function getFilteredDownloadIds(state: {
+  downloadIds: DownloadId[];
+  downloads: Record<DownloadId, DownloadItem>;
+  activeFilter: FilterKind;
+  searchQuery: string;
+}): DownloadId[] {
+  const { downloadIds, downloads, activeFilter, searchQuery } = state;
+  const query = searchQuery.trim().toLowerCase();
+  const result: DownloadId[] = [];
+  for (let i = 0; i < downloadIds.length; i++) {
+    const id = downloadIds[i];
+    const item = downloads[id];
+    if (!item) continue;
+
+    if (activeFilter.type === 'status') {
+      if (activeFilter.status === 'failed') {
+        if (
+          item.status !== 'failed' &&
+          item.status !== 'needs_decision' &&
+          item.status !== 'link_expired'
+        ) {
+          continue;
+        }
+      } else if (activeFilter.status === 'downloading') {
+        if (
+          item.status !== 'downloading' &&
+          item.status !== 'probing' &&
+          item.status !== 'merging' &&
+          item.status !== 'verifying' &&
+          item.status !== 'retrying'
+        ) {
+          continue;
+        }
+      } else if (item.status !== activeFilter.status) {
+        continue;
+      }
+    } else if (activeFilter.type === 'category') {
+      const target = activeFilter.categoryId.replace(/^cat-/, '');
+      const itemCat = (item.category_id || '').replace(/^cat-/, '');
+      if (itemCat !== target) continue;
+    } else if (activeFilter.type === 'queue') {
+      if (item.queue_id !== activeFilter.queueId) continue;
+    }
+
+    if (query) {
+      const hay = `${item.file_name} ${item.url} ${item.notes || ''} ${(item.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(query)) continue;
+    }
+
+    result.push(id);
+  }
+  return result;
+}
+
+function pruneDrainedStartedQueues(
+  startedQueueIds: Record<string, boolean>,
+  downloads: Record<DownloadId, DownloadItem>
+): Record<string, boolean> {
+  let changed = false;
+  const next = { ...startedQueueIds };
+  for (const qid of Object.keys(next)) {
+    if (!next[qid]) continue;
+    let hasRunningOrQueued = false;
+    for (const id in downloads) {
+      const d = downloads[id];
+      if (
+        d &&
+        d.queue_id === qid &&
+        (d.status === 'downloading' ||
+          d.status === 'queued' ||
+          d.status === 'retrying' ||
+          d.status === 'probing' ||
+          d.status === 'merging' ||
+          d.status === 'verifying')
+      ) {
+        hasRunningOrQueued = true;
+        break;
+      }
+    }
+    if (!hasRunningOrQueued) {
+      next[qid] = false;
+      changed = true;
+    }
+  }
+  return changed ? next : startedQueueIds;
 }
 
 export interface SidebarCounts {
@@ -67,10 +208,25 @@ export function computeSidebarCounts(downloads: Record<DownloadId, DownloadItem>
 
   for (let i = 0; i < all.length; i++) {
     const item = all[i];
-    if (item.status === 'downloading') downloading++;
-    else if (item.status === 'queued') queued++;
-    else if (item.status === 'completed') completed++;
-    else if (item.status === 'failed' || item.status === 'needs_decision' || item.status === 'link_expired') failed++;
+    if (
+      item.status === 'downloading' ||
+      item.status === 'probing' ||
+      item.status === 'merging' ||
+      item.status === 'verifying' ||
+      item.status === 'retrying'
+    ) {
+      downloading++;
+    } else if (item.status === 'queued') {
+      queued++;
+    } else if (item.status === 'completed') {
+      completed++;
+    } else if (
+      item.status === 'failed' ||
+      item.status === 'needs_decision' ||
+      item.status === 'link_expired'
+    ) {
+      failed++;
+    }
 
     if (item.category_id) {
       categoryCounts[item.category_id] = (categoryCounts[item.category_id] || 0) + 1;
@@ -169,8 +325,16 @@ interface FluxaState {
   };
   openPartialMissingDialog: (id: DownloadId, fileName: string) => void;
   closePartialMissingDialog: () => void;
+  confirmDialog: ConfirmDialogState;
+  openConfirmDialog: (opts: Omit<ConfirmDialogState, 'isOpen'>) => void;
+  closeConfirmDialog: () => void;
+  refreshLinkDialog: RefreshLinkDialogState;
+  openRefreshLinkDialog: (id: DownloadId, fileName: string, currentUrl: string) => void;
+  closeRefreshLinkDialog: () => void;
   setTheme: (theme: ThemeMode) => void;
   setCompactDensity: (compact: boolean) => void;
+  syncSavedSettings: (settings: AppSettings) => void;
+  dismissUpdateNotice: () => void;
   dismissToast: (id: string) => void;
   showErrorToast: (message: string, title?: string) => void;
   handleCoreEvent: (event: CoreEvent) => void;
@@ -188,6 +352,9 @@ interface FluxaState {
   cancelDownload: (id: DownloadId, deleteFile?: boolean) => Promise<void>;
   deleteDownload: (id: DownloadId, deleteDisk?: boolean) => Promise<void>;
   retryDownload: (id: DownloadId) => Promise<void>;
+  resolveConflict: (id: DownloadId, policy: ConflictPolicy) => Promise<void>;
+  resolveRemoteChanged: (id: DownloadId, restartFromScratch: boolean) => Promise<void>;
+  refreshExpiredLink: (id: DownloadId, newUrl: string) => Promise<void>;
   pauseAll: () => Promise<void>;
   resumeAll: () => Promise<void>;
   toggleSpeedLimiter: () => Promise<void>;
@@ -284,6 +451,45 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   closePartialMissingDialog: () => {
     set({ partialMissingDialog: { isOpen: false, downloadId: null, fileName: '' } });
   },
+  confirmDialog: {
+    isOpen: false,
+    title: '',
+    message: '',
+    confirmLabel: 'Confirm',
+    danger: false,
+    onConfirm: null,
+  },
+  openConfirmDialog: (opts) => {
+    set({ confirmDialog: { isOpen: true, ...opts } });
+  },
+  closeConfirmDialog: () => {
+    set({
+      confirmDialog: {
+        isOpen: false,
+        title: '',
+        message: '',
+        confirmLabel: 'Confirm',
+        danger: false,
+        onConfirm: null,
+      },
+    });
+  },
+  refreshLinkDialog: {
+    isOpen: false,
+    downloadId: null,
+    fileName: '',
+    currentUrl: '',
+  },
+  openRefreshLinkDialog: (id: DownloadId, fileName: string, currentUrl: string) => {
+    set({
+      refreshLinkDialog: { isOpen: true, downloadId: id, fileName, currentUrl },
+    });
+  },
+  closeRefreshLinkDialog: () => {
+    set({
+      refreshLinkDialog: { isOpen: false, downloadId: null, fileName: '', currentUrl: '' },
+    });
+  },
   theme: 'dark',
   compactDensity: false,
   initialized: false,
@@ -295,6 +501,9 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     isStoreInitializing = true;
 
     try {
+      // Wait for Tauri event listener (or lazy mock) to be bound BEFORE requesting initial state
+      await coreClient.waitUntilReady?.();
+
       const snapshot = await coreClient.dispatch('get_initial_state');
       const downloadsMap: Record<DownloadId, DownloadItem> = {};
       const ids: DownloadId[] = [];
@@ -304,12 +513,13 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         ids.push(item.id);
       }
 
-      const initialTheme = snapshot.settings.theme === 'system' ? 'dark' : snapshot.settings.theme;
-      if (typeof document !== 'undefined') {
-        document.documentElement.dataset.theme = initialTheme;
-      }
+      applyEffectiveTheme(snapshot.settings.theme);
 
       const initialMetrics = computeActiveMetrics(downloadsMap);
+      const firstPendingCapture =
+        Array.isArray(snapshot.pending_captures) && snapshot.pending_captures.length > 0
+          ? snapshot.pending_captures[0]
+          : null;
 
       set({
         downloads: downloadsMap,
@@ -325,6 +535,9 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
         theme: snapshot.settings.theme,
         compactDensity: snapshot.settings.compact_density,
         initialized: true,
+        ...(firstPendingCapture
+          ? { pendingCaptureRequest: firstPendingCapture, addDialogOpen: true }
+          : {}),
       });
 
       // rAF-batch accumulator: coalesce all progress_batch events that arrive
@@ -417,7 +630,12 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
             downloads: updatedDownloads,
             globalSpeedBps: finalSpeed,
             activeCount: finalActive,
-            ...(statusChanged ? { sidebarCounts: computeSidebarCounts(updatedDownloads) } : {}),
+            ...(statusChanged
+              ? {
+                  sidebarCounts: computeSidebarCounts(updatedDownloads),
+                  startedQueueIds: pruneDrainedStartedQueues(state.startedQueueIds, updatedDownloads),
+                }
+              : {}),
           });
         } else if (state.globalSpeedBps !== finalSpeed || state.activeCount !== finalActive) {
           useFluxaStore.setState({
@@ -513,6 +731,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
               globalSpeedBps: metrics.globalSpeedBps,
               activeCount: metrics.activeCount,
               sidebarCounts: computeSidebarCounts(updatedDownloads),
+              startedQueueIds: pruneDrainedStartedQueues(state.startedQueueIds, updatedDownloads),
             });
             break;
           }
@@ -576,11 +795,29 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
           case 'settings_updated': {
             const newSettings = event.payload as AppSettings;
+            applyEffectiveTheme(newSettings.theme);
             set({
               settings: newSettings,
               theme: newSettings.theme,
               compactDensity: newSettings.compact_density,
             });
+            break;
+          }
+
+          case 'clipboard_url_detected': {
+            const { url } = event.payload as { url: string };
+            if (!url || state.toasts.some((t) => t.type === 'clipboard' && t.clipboardUrl === url)) {
+              break;
+            }
+            const clipToast: ToastItem = {
+              id: `toast-clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              type: 'clipboard',
+              title: 'Downloadable link detected',
+              message: url,
+              clipboardUrl: url,
+              createdAt: Date.now(),
+            };
+            set({ toasts: [clipToast, ...state.toasts.slice(0, 3)] });
             break;
           }
 
@@ -647,17 +884,34 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
 
   setActiveFilter: (filter: FilterKind) => set({ activeFilter: filter, selectedIds: [] }),
-  setSearchQuery: (query: string) => set({ searchQuery: query }),
+  setSearchQuery: (query: string) =>
+    set((state) => {
+      const visibleSet = new Set(
+        getFilteredDownloadIds({
+          downloadIds: state.downloadIds,
+          downloads: state.downloads,
+          activeFilter: state.activeFilter,
+          searchQuery: query,
+        })
+      );
+      const pruned = state.selectedIds.filter((id) => visibleSet.has(id));
+      return {
+        searchQuery: query,
+        selectedIds: pruned.length === state.selectedIds.length ? state.selectedIds : pruned,
+      };
+    }),
 
   selectDownload: (id: DownloadId, multi = false, range = false) => {
-    const { selectedIds, downloadIds } = get();
+    const state = get();
+    const { selectedIds } = state;
     if (range && selectedIds.length > 0) {
+      const visibleIds = getFilteredDownloadIds(state);
       const lastSelected = selectedIds[selectedIds.length - 1];
-      const startIdx = downloadIds.indexOf(lastSelected);
-      const endIdx = downloadIds.indexOf(id);
+      const startIdx = visibleIds.indexOf(lastSelected);
+      const endIdx = visibleIds.indexOf(id);
       if (startIdx !== -1 && endIdx !== -1) {
         const [low, high] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
-        const rangeSlice = downloadIds.slice(low, high + 1);
+        const rangeSlice = visibleIds.slice(low, high + 1);
         set({ selectedIds: Array.from(new Set([...selectedIds, ...rangeSlice])) });
         return;
       }
@@ -674,7 +928,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     }
   },
 
-  selectAll: () => set((state) => ({ selectedIds: [...state.downloadIds] })),
+  selectAll: () => set((state) => ({ selectedIds: getFilteredDownloadIds(state) })),
   clearSelection: () => set({ selectedIds: [] }),
 
   openDrawer: (id: DownloadId) => set({ activeDrawerId: id }),
@@ -727,23 +981,28 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
 
   setTheme: (theme: ThemeMode) => {
-    const effectiveTheme =
-      theme === 'system'
-        ? window.matchMedia('(prefers-color-scheme: dark)').matches
-          ? 'dark'
-          : 'light'
-        : theme;
-    if (typeof document !== 'undefined') {
-      document.documentElement.dataset.theme = effectiveTheme;
-    }
-    set({ theme });
-    coreClient.dispatch('update_settings', { ...get().settings, theme });
+    applyEffectiveTheme(theme);
+    const nextSettings = { ...get().settings, theme };
+    set({ theme, settings: nextSettings });
+    coreClient.dispatch('update_settings', nextSettings);
   },
 
   setCompactDensity: (compactDensity: boolean) => {
-    set({ compactDensity });
-    coreClient.dispatch('update_settings', { ...get().settings, compact_density: compactDensity });
+    const nextSettings = { ...get().settings, compact_density: compactDensity };
+    set({ compactDensity, settings: nextSettings });
+    coreClient.dispatch('update_settings', nextSettings);
   },
+
+  syncSavedSettings: (saved: AppSettings) => {
+    applyEffectiveTheme(saved.theme);
+    set({
+      settings: saved,
+      theme: saved.theme,
+      compactDensity: saved.compact_density,
+    });
+  },
+
+  dismissUpdateNotice: () => set({ updateNotice: null }),
 
   dismissToast: (id: string) =>
     set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) })),
@@ -752,7 +1011,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     const newToast: ToastItem = {
       id: `toast-err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       type: 'error',
-      title: title || 'File Not Found',
+      title: title || 'Error',
       message,
       createdAt: Date.now(),
     };
@@ -782,6 +1041,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
 
   restartDownload: async (id: DownloadId) => {
+    const prevItem = get().downloads[id];
     if (pendingDiffs) {
       pendingDiffs = {
         ...pendingDiffs,
@@ -810,6 +1070,13 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
       await coreClient.dispatch('restart_download', { id });
     } catch (err) {
       console.error('Failed to restart download:', err);
+      if (prevItem) {
+        set((state) => ({
+          downloads: { ...state.downloads, [id]: prevItem },
+        }));
+      }
+      const raw = err instanceof Error ? err.message : String(err);
+      get().showErrorToast(formatErrorMessage(raw) || raw, 'Restart Failed');
     }
   },
 
@@ -819,8 +1086,13 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
 
   deleteDownload: async (id: DownloadId, deleteDisk = false) => {
     const state = get();
+    const prevItem = state.downloads[id];
+    const prevIndex = state.downloadIds.indexOf(id);
+    const prevSelected = state.selectedIds;
+    const prevDrawer = state.activeDrawerId;
+
     removedTombstones.add(id);
-    setTimeout(() => {
+    const tombstoneTimer = setTimeout(() => {
       removedTombstones.delete(id);
     }, 60000);
     if (pendingDiffs) {
@@ -849,12 +1121,75 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
     try {
       await coreClient.dispatch('delete_download', { id, delete_file_on_disk: deleteDisk });
     } catch (err) {
+      clearTimeout(tombstoneTimer);
+      removedTombstones.delete(id);
       console.error('[useFluxaStore] deleteDownload error:', err);
+      if (prevItem) {
+        set((cur) => {
+          const restoredDownloads = { ...cur.downloads, [id]: prevItem };
+          const restoredIds = [...cur.downloadIds];
+          if (!restoredIds.includes(id)) {
+            restoredIds.splice(prevIndex >= 0 ? Math.min(prevIndex, restoredIds.length) : 0, 0, id);
+          }
+          const restoredMetrics = computeActiveMetrics(restoredDownloads);
+          return {
+            downloads: restoredDownloads,
+            downloadIds: restoredIds,
+            selectedIds: prevSelected,
+            activeDrawerId: prevDrawer,
+            globalSpeedBps: restoredMetrics.globalSpeedBps,
+            activeCount: restoredMetrics.activeCount,
+            sidebarCounts: computeSidebarCounts(restoredDownloads),
+          };
+        });
+      }
+      const raw = err instanceof Error ? err.message : String(err);
+      get().showErrorToast(formatErrorMessage(raw) || raw, 'Delete Failed');
     }
   },
 
   retryDownload: async (id: DownloadId) => {
-    await coreClient.dispatch('retry_download', { id });
+    try {
+      await coreClient.dispatch('retry_download', { id });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      get().showErrorToast(formatErrorMessage(raw) || raw, 'Retry Failed');
+    }
+  },
+
+  resolveConflict: async (id: DownloadId, policy: ConflictPolicy) => {
+    try {
+      await coreClient.dispatch('resolve_conflict', { id, policy });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      get().showErrorToast(formatErrorMessage(raw) || raw, 'Conflict Resolution Failed');
+    }
+  },
+
+  resolveRemoteChanged: async (id: DownloadId, restartFromScratch: boolean) => {
+    try {
+      await coreClient.dispatch('resolve_remote_changed_decision', {
+        id,
+        restart_from_scratch: restartFromScratch,
+      });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      get().showErrorToast(formatErrorMessage(raw) || raw, 'Resume Decision Failed');
+    }
+  },
+
+  refreshExpiredLink: async (id: DownloadId, newUrl: string) => {
+    try {
+      await coreClient.dispatch('refresh_expired_link', {
+        id,
+        new_url: newUrl.trim(),
+        headers: {},
+      });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      get().showErrorToast(formatErrorMessage(raw) || raw, 'Refresh Link Failed');
+      throw err;
+    }
   },
 
   pauseAll: async () => {
@@ -868,10 +1203,11 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   toggleSpeedLimiter: async () => {
     const { settings } = get();
     const newEnabled = !settings.speed_limiter_enabled;
-    const limit = settings.global_speed_limit_bps || 10_000_000;
+    // Preserve configured global_speed_limit_bps when toggling limiter off/on
+    const configuredLimit = settings.global_speed_limit_bps || (newEnabled ? 10_000_000 : null);
     await coreClient.dispatch('set_global_speed_limit', {
       enabled: newEnabled,
-      limit_bps: newEnabled ? limit : null,
+      limit_bps: configuredLimit,
     });
   },
 
@@ -974,9 +1310,7 @@ export const useFluxaStore = create<FluxaState>((set, get) => ({
   },
 }));
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && (import.meta.env.MODE === 'test' || import.meta.env.VITE_PREVIEW === 'true')) {
   (window as any).__fluxaStore = useFluxaStore;
-  if (import.meta.env.MODE === 'test' || import.meta.env.VITE_PREVIEW === 'true') {
-    (window as any).__fluxaCoreClient = coreClient;
-  }
+  (window as any).__fluxaCoreClient = coreClient;
 }
