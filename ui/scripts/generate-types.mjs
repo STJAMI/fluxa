@@ -433,6 +433,7 @@ export interface InitialStateSnapshot {
   sniffed_media: SniffedMediaItem[];
   portable_mode: boolean;
   data_dir: string;
+  pending_captures?: AddDownloadRequest[];
 }
 
 export interface SiteGrabberRequest {
