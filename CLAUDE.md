@@ -7,27 +7,25 @@
 3. **Every engine change needs a test using the local flaky-server harness (`fluxa-testserver`).**
 4. **Keep progress events batched; never emit per-chunk.** Progress updates are coalesced at 4–10 Hz (`EventBatcher`) and sent as compact diffs.
 5. **Use the design tokens in Blueprint §7; no hard-coded colors.** All surfaces, text, borders, and status colors reference CSS custom properties defined in `ui/src/styles/tokens.css`.
-6. **Keep the app name in one constants file.** `crates/fluxa-common/src/brand.rs` is the single source of truth (`APP_NAME`, `APP_SLUG`, `URL_SCHEME`, `NAMED_PIPE`, `NATIVE_HOST_NAME`, `EXTENSION_ID`) and generates `ui/src/lib/brand.gen.ts`.
+6. **Keep the app name in one constants file.** `crates/fluxa-common/src/brand.rs` is the single source of truth (`APP_NAME`, `APP_SLUG`, `URL_SCHEME`, `NAMED_PIPE_PATH`, `NATIVE_HOST_NAME`, `EXTENSION_ID`) and generates `ui/src/lib/brand.gen.ts`.
 7. **Work phase by phase; do not start a phase before the previous acceptance criteria pass.**
 8. **Commit small, write a short ADR (`docs/adr/`) for any architecture change.**
-9. **No local network server.** Remote phone control was explicitly removed from scope; the browser bridge uses Native Messaging + a local Windows Named Pipe only.
+9. **No local network server.** Remote phone control was explicitly removed from scope; the browser bridge uses Native Messaging + an owner-only local Windows Named Pipe (`\\.\pipe\fluxa-core-ipc`) only.
 
 ## Workspace Commands
 
 ```powershell
-# Rust checks & tests
+# Frontend (ui/) — build production ui/dist before running Rust workspace tests
+Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
+npm --prefix ui run typecheck
+npm --prefix ui test
+npm --prefix ui run build
+
+# Rust checks & full workspace tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Frontend (ui/)
-cd ui
-npm run typecheck
-npm run test
-npm run build
-
-# Browser extension (extension/)
-cd extension
-npm run build
-npm run test
+# Browser extension (extension/firefox/) packaging & static validation
+powershell -ExecutionPolicy Bypass -File scripts\package-firefox-ext.ps1
 ```

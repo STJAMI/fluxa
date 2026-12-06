@@ -9,29 +9,28 @@ This document describes the reproducible end-to-end release build, verification,
 Run every check from the repository root (`C:\dev\fluxa`) with a clean working tree:
 
 ```powershell
-# 1. Rust static analysis (zero warnings)
-cargo clippy --workspace --all-targets -- -D warnings
+# 1. Frontend typecheck, unit tests & production bundle (required before Rust workspace tests)
+Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
+npm --prefix ui run typecheck
+npm --prefix ui test
+npm --prefix ui run build
 
-# 2. Rust workspace tests (offline, deterministic)
-cargo test --workspace --exclude fluxa-desktop
+# 2. Rust static analysis (zero warnings) & full workspace tests (offline, deterministic)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 
 # 3. TypeScript contract generation parity check
 npm --prefix ui run generate-types
 git diff --ignore-cr-at-eol -- ui/src/lib/types.gen.ts
 
-# 4. Frontend unit & regression tests
-npm --prefix ui test
-
-# 5. Frontend production bundle (verify index-*.js < 500 kB, 0 chunk warnings)
+# 4. Playwright E2E, axe-core accessibility, visual snapshots & 60 FPS scroll benchmark
+$env:VITE_PREVIEW = "true"
+npm --prefix ui run build
+npm --prefix ui run test:e2e
 Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
 npm --prefix ui run build
 
-# 6. Playwright E2E, axe-core accessibility, visual snapshots & 60 FPS scroll benchmark
-$env:VITE_PREVIEW = "true"
-npm --prefix ui run test:e2e
-Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
-
-# 7. Multi-segment throughput benchmark (16 MiB @ 2 MiB/s per connection)
+# 5. Multi-segment throughput benchmark (16 MiB @ 2 MiB/s per connection)
 powershell -ExecutionPolicy Bypass -File scripts/benchmark-throughput.ps1
 ```
 
@@ -59,7 +58,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-firefox-ext.ps1
 ```
-- Validates zero UTF-8 BOM in `extension/firefox/manifest.json` and zero `export`/`import` statements across `extension/firefox/**/*.js`.
+- Validates zero UTF-8 BOM in `extension/firefox/manifest.json`, zero `export`/`import` statements, and zero unsafe DOM HTML sinks across `extension/firefox/**/*.js`.
 - Builds a forward-slash (`/`) ZIP archive with `manifest.json` at the root.
 - Output: `dist/fluxa-firefox-ext-1.0.0.xpi` (printed with entry list and SHA-256).
 
@@ -76,15 +75,19 @@ if ($p.HasExited) { throw "fluxa.exe exited prematurely with code $($p.ExitCode)
 Stop-Process -Id $p.Id -Force
 ```
 
-Generate a `SHA256SUMS.txt` manifest for GitHub Releases:
+Generate an LF-only UTF-8 (without BOM) `SHA256SUMS.txt` manifest for GitHub Releases:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 `
+$lines = Get-FileHash -Algorithm SHA256 `
   "target\release\bundle\nsis\Fluxa_1.0.0_x64-setup.exe", `
   "dist\Fluxa-1.0.0-win64-portable.zip", `
   "dist\fluxa-firefox-ext-1.0.0.xpi" |
-  ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
-  Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+  ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" }
+[System.IO.File]::WriteAllText(
+  (Join-Path (Get-Location) "dist\SHA256SUMS.txt"),
+  ($lines -join "`n") + "`n",
+  (New-Object System.Text.UTF8Encoding($false))
+)
 ```
 
 ---

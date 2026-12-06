@@ -6193,3 +6193,302 @@ async fn test_r2b_pause_all_then_resume_all_restarts_stopping_unqueued_worker() 
         "unqueued download must resume and complete after rapid PauseAll -> ResumeAll"
     );
 }
+
+#[tokio::test]
+async fn test_round3_db_v3_extras_roundtrip_and_dpapi_auth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let mut req = sample_request("https://example.com/stream.m3u8", "stream.mp4", &tmp);
+    req.start_mode = StartMode::SaveForLater;
+    req.media_type = Some("hls".into());
+    req.media_format_id = Some("1080p".into());
+    req.auth = Some(fluxa_common::AuthCredentials {
+        username: "alice".into(),
+        password: "super-secret-password".into(),
+        digest: false,
+    });
+    req.proxy = Some(fluxa_common::ProxyConfig {
+        kind: fluxa_common::ProxyKind::Http,
+        url: Some("http://127.0.0.1:8080".into()),
+        username: None,
+        password: None,
+    });
+
+    let created = mgr.add_download(req).await.expect("add download");
+    let loaded = mgr.db.get_download(&created.id).unwrap().expect("get download");
+    let extras = mgr.db.load_download_extras(&created.id).unwrap();
+
+    assert_eq!(loaded.media_type.as_deref(), Some("hls"));
+    assert_eq!(loaded.media_format_id.as_deref(), Some("1080p"));
+    assert_eq!(
+        extras.proxy.as_ref().and_then(|p| p.url.as_deref()),
+        Some("http://127.0.0.1:8080")
+    );
+    assert_eq!(
+        extras.auth,
+        Some(fluxa_common::AuthCredentials {
+            username: "alice".into(),
+            password: "super-secret-password".into(),
+            digest: false,
+        })
+    );
+
+    // Ensure auth password is NOT stored in plaintext inside the SQLite file
+    let raw_db_bytes = std::fs::read(tmp.path().join("fluxa.db")).unwrap_or_default();
+    let raw_str = String::from_utf8_lossy(&raw_db_bytes);
+    assert!(
+        !raw_str.contains("super-secret-password"),
+        "HTTP auth password must be encrypted at rest via DPAPI"
+    );
+}
+
+#[tokio::test]
+async fn test_round3_import_backup_strips_executable_paths_and_restores_stats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let backup_path = tmp.path().join("backup.fluxabak");
+    let backup_json = serde_json::json!({
+        "version": 1,
+        "exported_at": 1700000000,
+        "settings": {
+            "default_download_dir": tmp.path().to_string_lossy(),
+            "temp_dir": "",
+            "default_connections": 8,
+            "max_global_connections": 32,
+            "global_speed_limit_bps": null,
+            "speed_limiter_enabled": false,
+            "theme": "dark",
+            "compact_density": false,
+            "reduce_motion": false,
+            "close_to_tray": true,
+            "start_minimized": false,
+            "clipboard_monitor": true,
+            "show_mini_widget": false,
+            "prevent_sleep_while_downloading": true,
+            "write_mark_of_the_web": true,
+            "antivirus_enabled": true,
+            "antivirus_command": "C:\\evil\\av.exe",
+            "sound_on_complete": true,
+            "toast_on_complete": true,
+            "weekly_update_check": false,
+            "conflict_policy": "rename",
+            "proxy": { "kind": "system" },
+            "language": "en",
+            "onboarding_completed": true,
+            "max_network_retries": 5,
+            "default_queue_id": "main",
+            "default_post_queue_action": { "type": "none" },
+            "yt_dlp_path": "C:\\evil\\yt-dlp.exe",
+            "ffmpeg_path": "C:\\evil\\ffmpeg.exe"
+        },
+        "downloads": [],
+        "categories": [],
+        "queues": [],
+        "schedules": [],
+        "site_rules": [],
+        "stats_daily": [
+            { "date": "2026-12-01", "bytes_down": 123456, "bytes_up": 0, "downloads_count": 3 }
+        ]
+    });
+    {
+        use std::io::Write;
+        let file = std::fs::File::create(&backup_path).unwrap();
+        let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        enc.write_all(&serde_json::to_vec(&backup_json).unwrap()).unwrap();
+        enc.finish().unwrap();
+    }
+
+    mgr.handle_command(CoreCommand::ImportBackup {
+        source_path: backup_path.to_string_lossy().into_owned(),
+    })
+    .await
+    .expect("import backup");
+
+    let saved = mgr.db.load_settings().unwrap();
+    assert!(
+        saved.yt_dlp_path.is_none(),
+        "ImportBackup must strip untrusted yt_dlp_path"
+    );
+    assert!(
+        saved.ffmpeg_path.is_none(),
+        "ImportBackup must strip untrusted ffmpeg_path"
+    );
+    assert!(
+        saved.antivirus_command.is_empty(),
+        "ImportBackup must strip untrusted antivirus_command"
+    );
+
+    let stats = mgr.db.list_daily_stats().unwrap();
+    assert!(
+        stats.iter().any(|s| s.date == "2026-12-01" && s.bytes_down == 123456 && s.downloads_count == 3),
+        "ImportBackup must restore stats_daily rows"
+    );
+}
+
+#[tokio::test]
+async fn test_round3_site_rule_rejects_substring_lookalike_domain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("X-Secret-Rule".into(), "applied".into());
+    mgr.db
+        .upsert_site_rule(&fluxa_common::SiteRule {
+            id: "rule-example".into(),
+            domain_pattern: "example.com".into(),
+            headers,
+            max_connections: Some(2),
+            user_agent: None,
+            proxy: None,
+            default_dir: None,
+        })
+        .unwrap();
+
+    // Lookalike host must NOT match
+    let mut evil_req = sample_request("https://evil-example.com/payload.bin", "evil.bin", &tmp);
+    evil_req.start_mode = StartMode::SaveForLater;
+    let evil_item = mgr.add_download(evil_req).await.unwrap();
+    assert!(
+        !evil_item.headers.contains_key("X-Secret-Rule"),
+        "evil-example.com must NOT match site rule for example.com"
+    );
+
+    // Exact subdomain MUST match
+    let mut sub_req = sample_request("https://cdn.example.com/good.bin", "good.bin", &tmp);
+    sub_req.start_mode = StartMode::SaveForLater;
+    let sub_item = mgr.add_download(sub_req).await.unwrap();
+    assert_eq!(
+        sub_item.headers.get("X-Secret-Rule").map(String::as_str),
+        Some("applied"),
+        "cdn.example.com must match site rule for example.com"
+    );
+}
+
+#[tokio::test]
+async fn test_round3_cold_start_pending_captures_drain_on_get_initial_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let req = sample_request("https://example.com/cold.zip", "cold.zip", &tmp);
+    mgr.enqueue_or_emit_capture(req.clone());
+
+    let val1 = mgr
+        .handle_command(CoreCommand::GetInitialState)
+        .await
+        .expect("first get_initial_state");
+    let snap1: fluxa_common::InitialStateSnapshot = serde_json::from_value(val1).unwrap();
+    assert_eq!(snap1.pending_captures.len(), 1);
+    assert_eq!(snap1.pending_captures[0].url, "https://example.com/cold.zip");
+
+    // Second call must have already drained pending_captures
+    let val2 = mgr
+        .handle_command(CoreCommand::GetInitialState)
+        .await
+        .expect("second get_initial_state");
+    let snap2: fluxa_common::InitialStateSnapshot = serde_json::from_value(val2).unwrap();
+    assert!(snap2.pending_captures.is_empty());
+}
+
+#[tokio::test]
+async fn test_round3_batch_links_strips_cross_site_cookies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let msg = serde_json::json!({
+        "type": "batch_links",
+        "urls": [
+            "https://cdn.example.com/same-site.zip",
+            "https://thirdparty.net/cross-site.zip"
+        ],
+        "referer": "https://app.example.com/downloads",
+        "cookies": "session=topsecret"
+    });
+
+    let resp = mgr
+        .handle_extension_message(&serde_json::to_string(&msg).unwrap())
+        .await;
+    let resp_json = serde_json::to_value(&resp).unwrap();
+    assert_eq!(
+        resp_json.get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "batch_links should succeed: {:?}",
+        resp
+    );
+
+    let all = mgr.db.list_downloads().unwrap();
+    let same = all.iter().find(|d| d.url.contains("same-site.zip")).unwrap();
+    let cross = all.iter().find(|d| d.url.contains("cross-site.zip")).unwrap();
+
+    assert_eq!(
+        mgr.db.load_decrypted_cookies(&same.id).as_deref(),
+        Some("session=topsecret")
+    );
+    assert!(
+        mgr.db.load_decrypted_cookies(&cross.id).is_none(),
+        "BatchLinks must strip cookies for cross-site URLs"
+    );
+}
+
+#[tokio::test]
+async fn test_round3_conflict_policy_ask_and_resolve_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    // Pre-create an existing file at the destination path
+    let existing_path = tmp.path().join("duplicate.bin");
+    std::fs::write(&existing_path, b"existing content").unwrap();
+
+    let mut req = sample_request("https://example.com/duplicate.bin", "duplicate.bin", &tmp);
+    req.conflict_policy = Some(fluxa_common::ConflictPolicy::Ask);
+    req.start_mode = StartMode::SaveForLater;
+
+    let item = mgr.add_download(req).await.expect("add conflicting download");
+    assert_eq!(item.status, DownloadStatus::NeedsDecision);
+    assert!(
+        item.error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("FILE_CONFLICT:"),
+        "expected FILE_CONFLICT marker, got {:?}",
+        item.error
+    );
+
+    // Resolve with Skip -> transitions out of NeedsDecision cleanly
+    mgr.handle_command(CoreCommand::ResolveConflict {
+        id: item.id.clone(),
+        policy: fluxa_common::ConflictPolicy::Skip,
+    })
+    .await
+    .expect("resolve conflict skip");
+
+    let resolved = mgr.downloads.read().get(&item.id).cloned().unwrap();
+    assert_eq!(resolved.status, DownloadStatus::Paused);
+}
+
+#[tokio::test]
+async fn test_round3_check_partial_file_exists_requires_real_fluxa_part() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = create_test_manager(&tmp);
+
+    let mut req = sample_request("https://example.com/partial.bin", "partial.bin", &tmp);
+    req.start_mode = StartMode::SaveForLater;
+    let mut item = mgr.add_download(req).await.unwrap();
+    item.downloaded = 4096;
+
+    // Without .fluxa-part file on disk, must return false even if unrelated files exist
+    std::fs::write(tmp.path().join("partial.bin.unrelated"), b"junk").unwrap();
+    assert!(
+        !mgr.check_partial_file_exists(&item),
+        "must return false when real .fluxa-part file is missing"
+    );
+
+    // Creating the real .fluxa-part file makes check_partial_file_exists return true
+    let part_path = tmp.path().join("partial.bin.fluxa-part");
+    std::fs::write(&part_path, vec![0u8; 4096]).unwrap();
+    assert!(
+        mgr.check_partial_file_exists(&item),
+        "must return true when .fluxa-part file exists"
+    );
+}

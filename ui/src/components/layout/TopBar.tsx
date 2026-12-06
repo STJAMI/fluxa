@@ -180,8 +180,8 @@ export const TopBar: React.FC = React.memo(() => {
           aria-pressed={settings.speed_limiter_enabled}
           aria-label={
             settings.speed_limiter_enabled
-              ? 'Disable global speed limiter'
-              : 'Enable global speed limiter'
+              ? 'Limited — Disable global speed limiter'
+              : 'Unlimited — Enable global speed limiter'
           }
           className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-control border transition-all ${
             settings.speed_limiter_enabled

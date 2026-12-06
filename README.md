@@ -17,10 +17,10 @@
     <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%202%20%2B%20React-EA580C?style=for-the-badge&logo=rust&logoColor=white" alt="Stack Rust + Tauri 2 + React" />
   </a>
   <a href="https://github.com/STJAMI/fluxa/blob/master/LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0%20%E2%80%94%20GPL--Free-16A34A?style=for-the-badge" alt="License MIT / Apache-2.0 — GPL-Free" />
+    <img src="https://img.shields.io/badge/License-MIT%20%E2%80%94%20GPL--Free-16A34A?style=for-the-badge" alt="License MIT — GPL-Free" />
   </a>
   <a href="https://github.com/STJAMI/fluxa">
-    <img src="https://img.shields.io/badge/Verified%20Tests-345%20Passing-10B981?style=for-the-badge&logo=checkmarx&logoColor=white" alt="Verified Tests 345 Passing" />
+    <img src="https://img.shields.io/badge/Verified%20Tests-363%20Passing-10B981?style=for-the-badge&logo=checkmarx&logoColor=white" alt="Verified Tests 363 Passing" />
   </a>
   <a href="https://github.com/STJAMI/fluxa/releases/latest">
     <img src="https://img.shields.io/badge/Browser%20Extension-Firefox%20MV2-FF7139?style=for-the-badge&logo=firefox&logoColor=white" alt="Browser Extension Firefox MV2" />
@@ -28,6 +28,7 @@
 </p>
 
 <p>
+  <a href="https://stjami.github.io/fluxa/">Website</a> &middot;
   <a href="#download">Download</a> &middot;
   <a href="#why-fluxa">Features</a> &middot;
   <a href="#verified-benchmarks--footprint">Benchmarks</a> &middot;
@@ -54,9 +55,9 @@ Grab the latest verified release binaries and `SHA256SUMS.txt` from **[GitHub Re
 
 | Package | File | Size | Notes |
 |---|---|---|---|
-| **Windows 11 x64 Installer** *(recommended)* | [`Fluxa_1.0.0_x64-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest) | **9.29 MiB** | Per-user NSIS installer (no admin required); auto-registers `fluxa-host.exe` for Firefox native messaging |
-| **Portable ZIP** | [`Fluxa-1.0.0-win64-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest) | **13.06 MiB** | Ships with `portable.flag` — keeps SQLite DB, temp files, WebView2 data &amp; native-host config isolated next to `fluxa.exe` |
-| **Firefox Extension** | [`fluxa-firefox-ext-1.0.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest) | **42 KiB** | Manifest V2 WebExtension with auto-capture, Alt-key bypass &amp; media sniffer |
+| **Windows 11 x64 Installer** *(recommended)* | [`Fluxa_1.0.0_x64-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x64-setup.exe) | **9.29 MiB** | Per-user NSIS installer (no admin required); auto-registers `fluxa-host.exe` for Firefox native messaging |
+| **Portable ZIP** | [`Fluxa-1.0.0-win64-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win64-portable.zip) | **13.06 MiB** | Ships with `portable.flag` — keeps SQLite DB, temp files, WebView2 data &amp; native-host config isolated next to `fluxa.exe` |
+| **Firefox Extension** | [`fluxa-firefox-ext-1.0.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi) | **42 KiB** | Manifest V2 WebExtension with auto-capture, Alt-key bypass &amp; media sniffer |
 
 ---
 
@@ -70,7 +71,7 @@ Grab the latest verified release binaries and `SHA256SUMS.txt` from **[GitHub Re
     </td>
     <td width="50%" valign="top">
       <h3>Media, Streams &amp; Torrents</h3>
-      <p>Native <strong>HLS (<code>.m3u8</code>)</strong> and <strong>DASH (<code>.mpd</code>)</strong> stream downloaders, <code>yt-dlp</code> + <code>ffmpeg</code> sidecar integration with interactive format/quality selection, native RFC 959 FTP/FTPS downloads, and Apache-2.0 <code>librqbit</code> BitTorrent &amp; magnet support.</p>
+      <p>Native <strong>HLS (<code>.m3u8</code>)</strong> and <strong>DASH (<code>.mpd</code>)</strong> stream downloaders, <code>yt-dlp</code> + <code>ffmpeg</code> sidecar integration with interactive format/quality selection, native RFC 959 FTP downloads, and Apache-2.0 <code>librqbit</code> BitTorrent &amp; magnet support.</p>
     </td>
   </tr>
   <tr>
@@ -97,7 +98,11 @@ Grab the latest verified release binaries and `SHA256SUMS.txt` from **[GitHub Re
       <sub><strong>Adaptive Light &amp; Dark Themes</strong> — Virtualized 60 FPS download list, live segment progress bars, queues, and category sidebar</sub>
     </td>
     <td width="42%" valign="top" align="center">
-      <img src="docs/assets/detail-drawer-dark.png" alt="Fluxa 5-Tab Detail Drawer in Dark Theme" width="100%" />
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/detail-drawer-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/detail-drawer-light.png">
+        <img src="docs/assets/detail-drawer-dark.png" alt="Fluxa 5-Tab Detail Drawer" width="100%" />
+      </picture>
       <br />
       <sub><strong>5-Tab Detail Drawer</strong> — Overview, live per-segment map, HTTP headers, cryptographic checksum verifier, and notes/tags</sub>
     </td>
@@ -125,8 +130,8 @@ Measured via `scripts/benchmark-throughput.ps1` against the local deterministic 
 | Virtualized Scroll Frame Time (median-of-p95) | **`16.8 ms`** | Budget `<= 20 ms` (5-pass Playwright benchmark, 20 active downloads, 4-segment canvases + 5 Hz live diffs) |
 | Worst-Pass p95 / Dropped Frames | **`16.8 ms` / `0` dropped** | Zero dropped frames across all 5 passes |
 | NSIS Installer Size | **`9.29 MiB`** | `Fluxa_1.0.0_x64-setup.exe` (native Tauri 2 + WebView2, no bundled Chromium) |
-| Production UI Main Bundle | **`181.12 kB`** (`46.64 kB` gzip) | Split vendor chunks (`vendor-react`, `vendor-motion`, `vendor-icons`), zero `>500 kB` warnings |
-| Automated Test Suite | **`345` passing** | `177` Rust + `154` Vitest + `14` Playwright, `0` Clippy warnings (`-D warnings`) |
+| Production UI Main Bundle | **`213.81 kB`** (`53.60 kB` gzip) | Split vendor chunks (`vendor-react`, `vendor-motion`, `vendor-icons`), zero `>500 kB` warnings |
+| Automated Test Suite | **`363` passing** | `186` Rust + `162` Vitest + `15` Playwright, `0` Clippy warnings (`-D warnings`) |
 
 ---
 
@@ -137,7 +142,7 @@ Measured via `scripts/benchmark-throughput.ps1` against the local deterministic 
 | **Engine & UI Stack** | Rust + Tauri 2 + React (native WebView2) | Node.js / Electron + bundled Chromium | Closed-source Win32 or Java/Qt |
 | **Installer Footprint** | **`9.29 MiB`** | 70–150+ MiB | 10–60 MiB |
 | **Offline & Zero Telemetry** | 100% offline-first, zero telemetry, zero ads | Often ships analytics or auto-updaters | Varies; many require paid licenses or show nag screens |
-| **License / GPL-Free** | MIT / Apache-2.0 — strictly GPL/LGPL/AGPL-free | Often GPLv3 / AGPLv3 | Often proprietary or GPLv2/v3 |
+| **License / GPL-Free** | MIT License — strictly GPL/LGPL/AGPL-free (permissive MIT/Apache-2.0 deps) | Often GPLv3 / AGPLv3 | Often proprietary or GPLv2/v3 |
 | **HLS/DASH + `yt-dlp` + Torrents** | Native HLS/DASH, `yt-dlp`/`ffmpeg` sidecars &amp; Apache-2.0 `librqbit` | Usually relies on `aria2` (GPLv2) or partial support | Often HTTP-only or missing BitTorrent / adaptive streams |
 | **True Portable Mode** | `portable.flag` isolates SQLite, temp, WebView2 &amp; native host in `.\data\` | Often leaks AppData/Electron cache | Often writes to Registry / `%APPDATA%` |
 | **Firefox Native Messaging** | Built-in `fluxa-host.exe` over owner-only Named Pipe DACL + PSL SameSite cookies | Often uses localhost HTTP ports exposed to all local processes | Varies; often requires separate paid/proprietary extensions |
@@ -200,18 +205,22 @@ powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1
 # Run desktop app in development mode
 cargo tauri dev
 
+# Frontend typecheck, unit tests & production build (required before Rust workspace tests)
+Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
+npm --prefix ui run typecheck
+npm --prefix ui test
+npm --prefix ui run build
+
 # Rust lint & full workspace test suite
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Frontend unit tests & production build
-npm --prefix ui test
-npm --prefix ui run build
-
 # Playwright E2E, axe-core accessibility & 60 FPS scroll benchmark
 $env:VITE_PREVIEW = "true"
+npm --prefix ui run build
 npm --prefix ui run test:e2e
 Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
+npm --prefix ui run build
 
 # Local 16 MiB multi-segment throughput benchmark
 powershell -ExecutionPolicy Bypass -File scripts/benchmark-throughput.ps1

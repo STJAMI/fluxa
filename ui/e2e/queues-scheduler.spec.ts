@@ -13,8 +13,7 @@ test.describe('Queues, Scheduler and Post-Actions (Phase C)', () => {
     await schedulerBtn.click();
     const modal = page.getByRole('dialog', { name: /Download Scheduler/i });
     await expect(modal).toBeVisible();
-    // Allow modal fade-in (150ms) to settle computed styles
-    await page.waitForTimeout(200);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
     // 1. Dark theme modal audit
     const darkModalAudit = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
@@ -24,8 +23,8 @@ test.describe('Queues, Scheduler and Post-Actions (Phase C)', () => {
     await page.evaluate(() => {
       document.documentElement.dataset.theme = 'light';
     });
-    // Allow theme transition (150ms) to settle computed styles
-    await page.waitForTimeout(200);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const lightModalAudit = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
     expect(lightModalAudit.violations).toEqual([]);
 
@@ -63,11 +62,13 @@ test.describe('Queues, Scheduler and Post-Actions (Phase C)', () => {
     const stateBadge = page.locator('[data-testid="queue-state-badge"]');
     await expect(stateBadge).toContainText('Idle');
 
-    // Click Start Queue
+    // Click Start Queue and verify state flips to Running
     await page.locator('[data-testid="start-queue-btn"]').click();
+    await expect(stateBadge).toContainText('Running');
 
-    // Click Stop Queue
+    // Click Stop Queue and verify state returns to Idle
     await page.locator('[data-testid="stop-queue-btn"]').click();
+    await expect(stateBadge).toContainText('Idle');
   });
 
   test('validates schedule form with start == stop error', async ({ page }) => {
@@ -86,10 +87,10 @@ test.describe('Queues, Scheduler and Post-Actions (Phase C)', () => {
     }
     await expect(toggle).toBeChecked();
 
-    // Enable stop time window
+    // Ensure stop time window checkbox is checked via normal user interaction
     const limitWindow = page.getByLabel('Limit schedule window');
     if (!(await limitWindow.isChecked())) {
-      await limitWindow.check({ force: true });
+      await limitWindow.check();
     }
     await expect(limitWindow).toBeChecked();
 
@@ -117,14 +118,14 @@ test.describe('Queues, Scheduler and Post-Actions (Phase C)', () => {
     await page.evaluate(async () => {
       const store = (window as any).__fluxaStore;
       if (store) {
-        store.getState().triggerFinishAction({ type: 'sleep' }, 60);
+        await store.getState().triggerFinishAction({ type: 'sleep' }, 60);
       }
     });
 
-    // Alertdialog must appear with 60s countdown
+    // Alertdialog must appear with 60s (or 59s if 1s tick just fired) countdown
     const countdownDialog = page.getByRole('alertdialog');
     await expect(countdownDialog).toBeVisible();
-    await expect(page.locator('[data-testid="countdown-seconds-display"]')).toContainText('60s');
+    await expect(page.locator('[data-testid="countdown-seconds-display"]')).toHaveText(/^(60|59)s$/);
     await expect(countdownDialog).toContainText('Sleep computer');
 
     // Click Cancel Action button

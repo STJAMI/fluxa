@@ -6,11 +6,18 @@
   <title>Fluxa — Fast, Offline-First Windows 11 Download Manager</title>
   <meta name="description" content="Fast, offline-first Windows 11 download manager built with Rust, Tauri 2 &amp; React — strictly GPL-free. Multi-segment HTTP/HTTPS, HLS/DASH, yt-dlp, Apache-2.0 BitTorrent, and Firefox MV2 integration." />
   <meta name="theme-color" content="#0B0D14" id="meta-theme-color" />
+  <link rel="canonical" href="https://stjami.github.io/fluxa/" />
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="apple-touch-icon" href="assets/logo.png" />
   <meta property="og:title" content="Fluxa — Fast, Offline-First Windows 11 Download Manager" />
   <meta property="og:description" content="Built with Rust, Tauri 2 &amp; React — strictly GPL-free. 7.36x segmented speedup, 9.29 MiB installer, zero telemetry." />
   <meta property="og:type" content="website" />
-  <meta property="og:image" content="assets/hero-dark.png" />
-  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <meta property="og:url" content="https://stjami.github.io/fluxa/" />
+  <meta property="og:image" content="https://stjami.github.io/fluxa/assets/hero-dark.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Fluxa — Fast, Offline-First Windows 11 Download Manager" />
+  <meta name="twitter:description" content="Built with Rust, Tauri 2 &amp; React — strictly GPL-free. 7.36x segmented speedup, 9.29 MiB installer, zero telemetry." />
+  <meta name="twitter:image" content="https://stjami.github.io/fluxa/assets/hero-dark.png" />
   <script>
     (function () {
       try {
@@ -29,15 +36,17 @@
       --surface: #141928;
       --surface-elevated: #1A2033;
       --border: rgba(255, 255, 255, 0.11);
-      --border-strong: rgba(255, 255, 255, 0.2);
+      --border-strong: rgba(255, 255, 255, 0.22);
       --text: #F8FAFC;
       --text-secondary: #CBD5E1;
       --text-muted: #94A3B8;
       --accent: #9D80FF;
       --accent-hover: #8C6DFF;
       --accent-2: #22D3EE;
+      --pill-text: #C4B5FD;
+      --cta-bg: linear-gradient(135deg, #9D80FF 0%, #22D3EE 100%);
+      --cta-text: #0B0D14;
       --success: #34D399;
-      --btn-text: #0B0D14;
       --glow: radial-gradient(60% 50% at 50% 0%, rgba(157, 128, 255, 0.16) 0%, rgba(34, 211, 238, 0.06) 45%, transparent 100%);
       --frame-shadow: 0 28px 80px -20px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.1);
       color-scheme: dark;
@@ -48,17 +57,19 @@
       --bg-subtle: #EAEFF8;
       --surface: #FFFFFF;
       --surface-elevated: #F8FAFC;
-      --border: rgba(15, 23, 42, 0.1);
-      --border-strong: rgba(15, 23, 42, 0.2);
+      --border: rgba(15, 23, 42, 0.11);
+      --border-strong: rgba(15, 23, 42, 0.22);
       --text: #0F172A;
       --text-secondary: #334155;
       --text-muted: #475569;
-      --accent: #6A4BFF;
-      --accent-hover: #5835EB;
-      --accent-2: #0EA5C6;
-      --success: #059669;
-      --btn-text: #FFFFFF;
-      --glow: radial-gradient(60% 50% at 50% 0%, rgba(106, 75, 255, 0.12) 0%, rgba(14, 165, 198, 0.05) 45%, transparent 100%);
+      --accent: #5535E8;
+      --accent-hover: #4626D6;
+      --accent-2: #0E7490;
+      --pill-text: #4626D6;
+      --cta-bg: linear-gradient(135deg, #4F32E6 0%, #0E7490 100%);
+      --cta-text: #FFFFFF;
+      --success: #047857;
+      --glow: radial-gradient(60% 50% at 50% 0%, rgba(79, 50, 230, 0.1) 0%, rgba(14, 116, 144, 0.05) 45%, transparent 100%);
       --frame-shadow: 0 24px 64px -20px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
       color-scheme: light;
     }
@@ -96,11 +107,49 @@
       border-radius: 6px;
     }
 
+    code {
+      font-family: "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+      font-size: 0.84em;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    section[id] {
+      scroll-margin-top: 80px;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: 16px;
+      top: -64px;
+      z-index: 100;
+      padding: 8px 14px;
+      border-radius: 8px;
+      background: var(--cta-bg);
+      color: var(--cta-text);
+      font-weight: 700;
+      font-size: 0.88rem;
+      transition: top 0.15s ease;
+    }
+
+    .skip-link:focus {
+      top: 12px;
+    }
+
     .container {
       width: 100%;
       max-width: 1120px;
       margin: 0 auto;
       padding: 0 24px;
+    }
+
+    /* Theme-aware images: prevent double-fetching non-matching theme asset */
+    :root[data-theme="dark"] .theme-light-only,
+    :root[data-theme="light"] .theme-dark-only {
+      display: none !important;
     }
 
     /* Header */
@@ -110,7 +159,7 @@
       z-index: 40;
       backdrop-filter: blur(14px);
       -webkit-backdrop-filter: blur(14px);
-      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      background: color-mix(in srgb, var(--bg) 86%, transparent);
       border-bottom: 1px solid var(--border);
     }
 
@@ -118,8 +167,9 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 64px;
-      gap: 16px;
+      min-height: 64px;
+      padding: 8px 0;
+      gap: 12px;
     }
 
     .brand {
@@ -129,6 +179,7 @@
       font-weight: 700;
       font-size: 1.05rem;
       letter-spacing: -0.02em;
+      flex-shrink: 0;
     }
 
     .brand img {
@@ -141,9 +192,9 @@
     .version-pill {
       font-size: 0.78rem;
       font-weight: 600;
-      color: var(--accent);
+      color: var(--pill-text);
       background: color-mix(in srgb, var(--accent) 12%, transparent);
-      border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+      border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
       padding: 2px 8px;
       border-radius: 999px;
       font-variant-numeric: tabular-nums;
@@ -152,14 +203,15 @@
     .header-nav {
       display: flex;
       align-items: center;
-      gap: 20px;
+      gap: 18px;
     }
 
     .nav-link {
-      font-size: 0.92rem;
+      font-size: 0.9rem;
       font-weight: 500;
       color: var(--text-secondary);
       transition: color 0.15s ease;
+      white-space: nowrap;
     }
 
     .nav-link:hover {
@@ -180,6 +232,7 @@
       font-size: 0.85rem;
       font-weight: 500;
       cursor: pointer;
+      flex-shrink: 0;
       transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
     }
 
@@ -200,7 +253,7 @@
     }
 
     .hero-copy {
-      max-width: 740px;
+      max-width: 760px;
     }
 
     .hero-brand-row {
@@ -247,16 +300,12 @@
       gap: 10px;
       padding: 12px 22px;
       border-radius: 10px;
-      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
-      color: #0B0D14;
+      background: var(--cta-bg);
+      color: var(--cta-text);
       font-weight: 700;
       font-size: 0.96rem;
       border: 1px solid transparent;
       transition: transform 0.15s ease, filter 0.15s ease;
-    }
-
-    :root[data-theme="light"] .btn-primary {
-      color: #FFFFFF;
     }
 
     .btn-primary:hover {
@@ -267,7 +316,7 @@
     .btn-primary .btn-size {
       font-weight: 600;
       font-size: 0.82rem;
-      opacity: 0.85;
+      opacity: 0.9;
       font-variant-numeric: tabular-nums;
     }
 
@@ -358,7 +407,7 @@
     .view-tab[aria-selected="true"] {
       background: var(--surface-elevated);
       color: var(--text);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
     }
 
     .showcase-caption {
@@ -380,35 +429,32 @@
       height: auto;
     }
 
-    .drawer-stage {
-      display: none;
+    .drawer-stage:not([hidden]) {
+      display: grid;
+      grid-template-columns: minmax(0, 390px) minmax(0, 1fr);
       padding: 28px;
-      background: #0B0D14;
+      background: var(--bg-subtle);
       align-items: center;
       justify-content: center;
       gap: 32px;
     }
 
-    .drawer-stage.active {
-      display: grid;
-      grid-template-columns: minmax(0, 380px) minmax(0, 1fr);
-    }
-
     .drawer-stage img {
       width: 100%;
-      max-width: 380px;
+      max-width: 390px;
       border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.12);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.35);
     }
 
     .drawer-notes {
-      color: #CBD5E1;
+      color: var(--text-secondary);
       max-width: 46ch;
     }
 
     .drawer-notes h3 {
       margin: 0 0 10px;
-      color: #F8FAFC;
+      color: var(--text);
       font-size: 1.25rem;
       letter-spacing: -0.02em;
     }
@@ -499,7 +545,7 @@
 
     .bar-row {
       display: grid;
-      grid-template-columns: 185px 1fr 125px;
+      grid-template-columns: 185px 1fr 158px;
       align-items: center;
       gap: 14px;
       font-size: 0.88rem;
@@ -523,7 +569,7 @@
       height: 100%;
       width: 100%;
       border-radius: 999px;
-      background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
+      background: var(--cta-bg);
     }
 
     .bar-stat {
@@ -531,6 +577,7 @@
       font-variant-numeric: tabular-nums;
       color: var(--text-secondary);
       font-weight: 600;
+      white-space: nowrap;
     }
 
     /* Features */
@@ -657,22 +704,19 @@
       border: 1px solid var(--border);
       background: var(--surface-elevated);
       color: var(--text);
-      transition: border-color 0.15s ease;
+      transition: border-color 0.15s ease, filter 0.15s ease;
     }
 
     .dl-card.recommended .dl-action {
-      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
-      color: #0B0D14;
+      background: var(--cta-bg);
+      color: var(--cta-text);
       border-color: transparent;
       font-weight: 700;
     }
 
-    :root[data-theme="light"] .dl-card.recommended .dl-action {
-      color: #FFFFFF;
-    }
-
     .dl-action:hover {
       border-color: var(--border-strong);
+      filter: brightness(1.04);
     }
 
     /* Footer */
@@ -721,7 +765,7 @@
       .download-grid {
         grid-template-columns: 1fr;
       }
-      .drawer-stage.active {
+      .drawer-stage:not([hidden]) {
         grid-template-columns: 1fr;
       }
       .drawer-stage img {
@@ -730,11 +774,21 @@
     }
 
     @media (max-width: 640px) {
-      .hero {
-        padding: 44px 0 32px;
+      .container {
+        padding: 0 16px;
       }
-      .header-nav .nav-link {
+      .header-inner {
+        flex-wrap: wrap;
+      }
+      .header-nav {
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .nav-link.nav-hide-mobile {
         display: none;
+      }
+      .hero {
+        padding: 40px 0 32px;
       }
       .metrics-grid {
         grid-template-columns: 1fr;
@@ -762,16 +816,18 @@
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="Fluxa home">
+      <a class="brand" href="#main-content" aria-label="Fluxa home">
         <img src="assets/logo.png" alt="Fluxa logo" width="30" height="30" />
         <span>Fluxa</span>
         <span class="version-pill">v1.0.0</span>
       </a>
       <nav class="header-nav" aria-label="Primary">
-        <a class="nav-link" href="#features">Features</a>
-        <a class="nav-link" href="#benchmarks">Benchmarks</a>
+        <a class="nav-link nav-hide-mobile" href="#benchmarks">Benchmarks</a>
+        <a class="nav-link nav-hide-mobile" href="#features">Features</a>
         <a class="nav-link" href="#download">Download</a>
         <a class="nav-link" href="https://github.com/STJAMI/fluxa" rel="noopener">GitHub</a>
         <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch color theme">
@@ -788,7 +844,7 @@
     </div>
   </header>
 
-  <main id="top">
+  <main id="main-content">
     <section class="hero">
       <div class="container">
         <div class="hero-copy">
@@ -801,15 +857,15 @@
           </p>
 
           <div class="cta-row">
-            <a class="btn-primary" href="https://github.com/STJAMI/fluxa/releases/latest">
+            <a class="btn-primary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x64-setup.exe">
               <span>Download Windows Installer</span>
               <span class="btn-size">9.29 MiB</span>
             </a>
-            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest">
+            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win64-portable.zip">
               <span>Portable ZIP</span>
               <span class="btn-size">13.06 MiB</span>
             </a>
-            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest">
+            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi">
               <span>Firefox MV2 .xpi</span>
               <span class="btn-size">42 KiB</span>
             </a>
@@ -820,15 +876,16 @@
 
           <div class="secondary-downloads">
             <span>Windows 11 x64 (per-user install, no admin required)</span>
-            <a href="https://github.com/STJAMI/fluxa/releases/latest">Verify with SHA256SUMS.txt</a>
+            <a href="https://github.com/STJAMI/fluxa/releases/latest/download/SHA256SUMS.txt">Verify with SHA256SUMS.txt</a>
+            <a href="https://github.com/STJAMI/fluxa/releases/latest" rel="noopener">Release notes</a>
           </div>
         </div>
 
-        <div class="showcase" aria-label="Application preview">
+        <div class="showcase" role="region" aria-label="Application preview">
           <div class="showcase-toolbar">
             <div class="view-tabs" role="tablist" aria-label="Screenshot view">
-              <button type="button" class="view-tab" role="tab" id="tab-main" aria-selected="true" aria-controls="panel-main">Main Window</button>
-              <button type="button" class="view-tab" role="tab" id="tab-drawer" aria-selected="false" aria-controls="panel-drawer">5-Tab Detail Drawer</button>
+              <button type="button" class="view-tab" role="tab" id="tab-main" tabindex="0" aria-selected="true" aria-controls="panel-main">Main Window</button>
+              <button type="button" class="view-tab" role="tab" id="tab-drawer" tabindex="-1" aria-selected="false" aria-controls="panel-drawer">5-Tab Detail Drawer</button>
             </div>
             <p class="showcase-caption" id="showcase-caption">
               Automatically adapts to your dark or light theme.
@@ -838,20 +895,38 @@
           <div class="window-frame">
             <div id="panel-main" role="tabpanel" aria-labelledby="tab-main">
               <img
-                id="hero-screenshot"
+                class="theme-dark-only"
                 src="assets/hero-dark.png"
-                data-dark="assets/hero-dark.png"
-                data-light="assets/hero-light.png"
-                alt="Fluxa main window showing active segmented downloads, queue filters, and live progress bars"
+                alt="Fluxa main window in dark theme showing active segmented downloads, queue filters, and live progress bars"
                 width="1280"
-                height="800"
+                height="720"
+                loading="lazy"
+              />
+              <img
+                class="theme-light-only"
+                src="assets/hero-light.png"
+                alt="Fluxa main window in light theme showing active segmented downloads, queue filters, and live progress bars"
+                width="1280"
+                height="720"
+                loading="lazy"
               />
             </div>
 
-            <div id="panel-drawer" class="drawer-stage" role="tabpanel" aria-labelledby="tab-drawer">
+            <div id="panel-drawer" class="drawer-stage" role="tabpanel" aria-labelledby="tab-drawer" hidden>
               <img
+                class="theme-dark-only"
                 src="assets/detail-drawer-dark.png"
-                alt="Fluxa 5-tab Detail Drawer showing Overview, Segments, Headers, Checksum Verify, and Info Notes"
+                alt="Fluxa 5-tab Detail Drawer in dark theme showing Overview, Segments, Headers, Checksum, and Info"
+                width="384"
+                height="634"
+                loading="lazy"
+              />
+              <img
+                class="theme-light-only"
+                src="assets/detail-drawer-light.png"
+                alt="Fluxa 5-tab Detail Drawer in light theme showing Overview, Segments, Headers, Checksum, and Info"
+                width="384"
+                height="634"
                 loading="lazy"
               />
               <div class="drawer-notes">
@@ -860,8 +935,8 @@
                   The slide-out Detail Drawer gives instant visibility into active and completed transfers without blocking the 60 FPS virtualized list.
                 </p>
                 <ul>
-                  <li>Live per-segment progress map and throughput readout</li>
-                  <li>HTTP response headers, ETag, and redirect inspection</li>
+                  <li>Live per-segment progress map and throughput graph</li>
+                  <li>HTTP response headers, ETag, and mirror inspection</li>
                   <li>Non-blocking MD5, SHA-1, SHA-256, and SHA-512 checksum verification</li>
                   <li>Per-download post-actions, tags, ratings, and notes</li>
                 </ul>
@@ -893,16 +968,16 @@
           <div class="metric-cell">
             <div class="metric-value">9.29 MiB</div>
             <div class="metric-label">Native NSIS installer</div>
-            <div class="metric-detail">Built on Tauri 2 and system WebView2 with no bundled Chromium. Main UI bundle is 181.12 kB (46.64 kB gzip).</div>
+            <div class="metric-detail">Built on Tauri 2 and system WebView2 with no bundled Chromium. Split vendor chunks with zero large-bundle warnings.</div>
           </div>
           <div class="metric-cell">
-            <div class="metric-value">345</div>
+            <div class="metric-value" id="metric-tests">363</div>
             <div class="metric-label">Automated tests passing</div>
-            <div class="metric-detail">177 Rust workspace tests, 154 Vitest UI/extension tests, 14 Playwright E2E checks, and 0 Clippy warnings.</div>
+            <div class="metric-detail">186 Rust workspace tests, 162 Vitest UI &amp; extension tests, 15 Playwright E2E + axe-core checks, and 0 Clippy warnings.</div>
           </div>
         </div>
 
-        <div class="speed-compare" aria-label="16 MiB throughput comparison">
+        <div class="speed-compare" role="region" aria-label="16 MiB throughput comparison">
           <div class="bar-row">
             <span>Single-stream HTTP</span>
             <div class="bar-track"><div class="bar-fill-single"></div></div>
@@ -953,13 +1028,13 @@
             </div>
             <h3>HLS/DASH, yt-dlp &amp; Apache-2.0 BitTorrent</h3>
             <p>
-              Download native HLS (<code>.m3u8</code>) and DASH (<code>.mpd</code>) streams directly, pair with optional <code>yt-dlp</code> and <code>ffmpeg</code> sidecars for format selection, fetch FTP/FTPS files, and handle magnets or <code>.torrent</code> files via Apache-2.0 <code>librqbit</code>.
+              Download native HLS (<code>.m3u8</code>) and DASH (<code>.mpd</code>) streams directly, pair with optional <code>yt-dlp</code> and <code>ffmpeg</code> sidecars for format selection, fetch RFC 959 FTP files, and handle magnets or <code>.torrent</code> files via Apache-2.0 <code>librqbit</code>.
             </p>
             <ul class="feature-list">
               <li>Native HLS &amp; DASH</li>
               <li>yt-dlp &amp; ffmpeg sidecars</li>
               <li>librqbit (Apache-2.0)</li>
-              <li>RFC 959 FTP / FTPS</li>
+              <li>RFC 959 FTP</li>
             </ul>
           </article>
 
@@ -1002,7 +1077,7 @@
               <li>Owner-only Named Pipe</li>
               <li>PSL SameSite isolation</li>
               <li>Zero telemetry</li>
-              <li>MIT / Apache-2.0</li>
+              <li>MIT License (GPL-free)</li>
             </ul>
           </article>
         </div>
@@ -1023,7 +1098,7 @@
               <p class="dl-file">Fluxa_1.0.0_x64-setup.exe (9.29 MiB)</p>
               <p>Per-user NSIS installer with no UAC prompt. Installs <code>fluxa.exe</code> and auto-registers <code>fluxa-host.exe</code> for Firefox.</p>
             </div>
-            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest">Download Installer</a>
+            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x64-setup.exe">Download Installer</a>
           </div>
 
           <div class="dl-card">
@@ -1032,7 +1107,7 @@
               <p class="dl-file">Fluxa-1.0.0-win64-portable.zip (13.06 MiB)</p>
               <p>Ships with <code>portable.flag</code> so SQLite, temp files, WebView2 data, and native-host config stay inside <code>.\data\</code>.</p>
             </div>
-            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest">Download Portable ZIP</a>
+            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win64-portable.zip">Download Portable ZIP</a>
           </div>
 
           <div class="dl-card">
@@ -1041,7 +1116,7 @@
               <p class="dl-file">fluxa-firefox-ext-1.0.0.xpi (42 KiB)</p>
               <p>Auto-capture downloadable files, hold Alt to bypass, and sniff HLS/DASH media streams straight into Fluxa.</p>
             </div>
-            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest">Download .xpi</a>
+            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi">Download .xpi</a>
           </div>
         </div>
       </div>
@@ -1054,7 +1129,7 @@
       <nav class="footer-links" aria-label="Footer">
         <a href="https://github.com/STJAMI/fluxa" rel="noopener">GitHub</a>
         <a href="https://github.com/STJAMI/fluxa/releases/latest" rel="noopener">Releases</a>
-        <a href="https://github.com/STJAMI/fluxa/releases/latest" rel="noopener">SHA256SUMS.txt</a>
+        <a href="https://github.com/STJAMI/fluxa/releases/latest/download/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt</a>
         <a href="https://github.com/STJAMI/fluxa/blob/master/LICENSE" rel="noopener">MIT License</a>
       </nav>
     </div>
@@ -1068,15 +1143,11 @@
       var themeLabel = document.getElementById('theme-label');
       var iconSun = document.getElementById('theme-icon-sun');
       var iconMoon = document.getElementById('theme-icon-moon');
-      var heroImg = document.getElementById('hero-screenshot');
 
       function applyTheme(theme, persist) {
         root.setAttribute('data-theme', theme);
         if (metaTheme) {
           metaTheme.setAttribute('content', theme === 'light' ? '#F4F6FB' : '#0B0D14');
-        }
-        if (heroImg) {
-          heroImg.src = theme === 'light' ? heroImg.getAttribute('data-light') : heroImg.getAttribute('data-dark');
         }
         if (themeLabel) {
           themeLabel.textContent = theme === 'light' ? 'Dark' : 'Light';
@@ -1100,27 +1171,56 @@
         });
       }
 
-      var tabMain = document.getElementById('tab-main');
-      var tabDrawer = document.getElementById('tab-drawer');
+      var tabs = [
+        document.getElementById('tab-main'),
+        document.getElementById('tab-drawer')
+      ];
       var panelMain = document.getElementById('panel-main');
       var panelDrawer = document.getElementById('panel-drawer');
       var caption = document.getElementById('showcase-caption');
 
-      function selectView(view) {
+      function selectView(view, moveFocus) {
         var isMain = view === 'main';
-        if (tabMain) tabMain.setAttribute('aria-selected', String(isMain));
-        if (tabDrawer) tabDrawer.setAttribute('aria-selected', String(!isMain));
-        if (panelMain) panelMain.style.display = isMain ? 'block' : 'none';
-        if (panelDrawer) panelDrawer.classList.toggle('active', !isMain);
+        if (tabs[0]) {
+          tabs[0].setAttribute('aria-selected', String(isMain));
+          tabs[0].setAttribute('tabindex', isMain ? '0' : '-1');
+        }
+        if (tabs[1]) {
+          tabs[1].setAttribute('aria-selected', String(!isMain));
+          tabs[1].setAttribute('tabindex', !isMain ? '0' : '-1');
+        }
+        if (panelMain) panelMain.hidden = !isMain;
+        if (panelDrawer) panelDrawer.hidden = isMain;
         if (caption) {
           caption.textContent = isMain
             ? 'Automatically adapts to your dark or light theme.'
-            : '5-tab Detail Drawer: Overview, Segments, Headers, Checksum Verify, and Info & Notes.';
+            : '5-tab Detail Drawer: Overview, Segments, Headers, Checksum, and Info.';
+        }
+        if (moveFocus) {
+          var targetTab = isMain ? tabs[0] : tabs[1];
+          if (targetTab) targetTab.focus();
         }
       }
 
-      if (tabMain) tabMain.addEventListener('click', function () { selectView('main'); });
-      if (tabDrawer) tabDrawer.addEventListener('click', function () { selectView('drawer'); });
+      tabs.forEach(function (tab, idx) {
+        if (!tab) return;
+        tab.addEventListener('click', function () {
+          selectView(idx === 0 ? 'main' : 'drawer', false);
+        });
+        tab.addEventListener('keydown', function (e) {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            var nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+            selectView(nextIdx === 0 ? 'main' : 'drawer', true);
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            selectView('main', true);
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            selectView('drawer', true);
+          }
+        });
+      });
     })();
   </script>
 </body>

@@ -79,8 +79,11 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
         },
       });
 
-      // Synchronize mock core client snapshot for simulateTick
+      // Stop mock background simulation so the benchmark exclusively controls 5 Hz diff emission
       const client = (window as any).__fluxaCoreClient;
+      if (client && typeof client.stopProgressSimulation === 'function') {
+        client.stopProgressSimulation();
+      }
       if (client && client.getSnapshot) {
         const snap = client.getSnapshot();
         if (snap) {
@@ -190,8 +193,8 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
 
       // (d) Store flush instrumentation
       const store = (window as any).__fluxaStore;
-      if (store) {
-        const origSetState = store.setState;
+      const origSetState = store ? store.setState : null;
+      if (store && origSetState) {
         store.setState = (...args: any[]) => {
           const t0 = performance.now();
           const res = origSetState.apply(store, args);
@@ -295,7 +298,9 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
         }
       };
 
-      const diffInterval = setInterval(emitDiffTick, 200);
+      // Controlled 8 Hz diffs (every 125 ms — inside Fluxa's 4-10 Hz EventBatcher rate)
+      // yields ~120 deterministic flushes across the 5 x 3s passes with zero duplicate mock ticks.
+      const diffInterval = setInterval(emitDiffTick, 125);
 
       const TOTAL_PASSES = 5;
       const DURATION_PER_PASS_MS = 3000;
@@ -401,6 +406,11 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
             requestAnimationFrame(runFrame);
           } else {
             clearInterval(diffInterval);
+            rowObserver.disconnect();
+            if (store && origSetState) {
+              store.setState = origSetState;
+            }
+            HTMLCanvasElement.prototype.getContext = origGetContext;
 
             const flushEntries = performance.getEntriesByName('fluxa:store-flush');
             const totalFlushCalls = Math.max(perfMetrics.storeFlushCalls, flushEntries.length);
@@ -463,6 +473,11 @@ test.describe('Fluxa Virtualized Scroll Benchmark', () => {
     });
     console.log(`Final downloading items in store: ${finalDownloadingCount}`);
     expect(finalDownloadingCount).toBeGreaterThanOrEqual(20);
+
+    // Guard: every 3-second pass must collect >= 100 real frame samples
+    for (const p of results.passes) {
+      expect(p.samples).toBeGreaterThanOrEqual(100);
+    }
 
     // Assertion uses median-of-p95 <= 20 ms (threshold stays 20)
     expect(results.medianP95).toBeLessThanOrEqual(20);

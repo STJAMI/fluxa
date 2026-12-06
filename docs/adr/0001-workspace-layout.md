@@ -12,7 +12,7 @@
 ## Decision
 
 1. Place Cargo workspace crates under `fluxa/crates/` (`fluxa-common`, `fluxa-engine`, `fluxa-media`, `fluxa-torrent`, `fluxa-core`, `fluxa-host`, `fluxa-testserver`) with `src-tauri` as a workspace member at the root `Cargo.toml`.
-2. Omit the LAN remote server completely. Fluxa opens zero listening TCP ports; browser communication uses Firefox Native Messaging (`stdio`) and a user-scoped Windows Named Pipe (`\\.\pipe\fluxa-core`).
+2. Omit the LAN remote server completely. Fluxa opens zero listening TCP ports; browser communication uses Firefox Native Messaging (`stdio`) and an owner-only local Windows Named Pipe (`\\.\pipe\fluxa-core-ipc`).
 3. Configure `.cargo/config.toml` to place `target-dir` in `%LOCALAPPDATA%\Temp\fluxa-target` outside OneDrive.
 
 ## Consequences

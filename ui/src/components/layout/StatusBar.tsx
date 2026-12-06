@@ -48,7 +48,7 @@ export const StatusBar: React.FC = React.memo(() => {
         {coreClient.isMock && !hideMockBadgeForScreenshot && (
           <span
             data-testid="mock-core-badge"
-            className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30 select-none"
+            className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-status-warning/15 text-status-warning border border-status-warning/30 select-none"
             title="Running against offline mock core"
           >
             Mock core

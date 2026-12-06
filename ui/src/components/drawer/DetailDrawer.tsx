@@ -160,7 +160,7 @@ export const DetailDrawer: React.FC = () => {
       const height = canvas.height;
       ctx.clearRect(0, 0, width, height);
 
-      const maxSpeed = Math.max(...speedHistory, 1_000_000); // at least 1 MB/s scale
+      const maxSpeed = Math.max(...speedHistory, 1_000_000) * 1.15; // 15% visual headroom above peak
       const isLight =
         typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
 
@@ -377,7 +377,7 @@ export const DetailDrawer: React.FC = () => {
         role="tablist"
         aria-label="Download detail sections"
         data-testid="detail-drawer-tabs"
-        className="grid grid-cols-5 border-b border-border bg-surface/50 text-[11px] shrink-0 px-1 pt-1 gap-0.5"
+        className="grid grid-cols-5 border-b border-border bg-surface/50 text-[10.5px] shrink-0 px-1 pt-1 gap-0.5"
       >
         <button
           type="button"
@@ -386,15 +386,15 @@ export const DetailDrawer: React.FC = () => {
           data-testid="tab-overview"
           onClick={() => setActiveTab('overview')}
           title="Overview"
-          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
+          className={`px-0.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'overview'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center justify-center gap-1 min-w-0">
-            <Activity className="w-3 h-3 shrink-0" />
-            <span className="truncate">Overview</span>
+          <div className="flex flex-col items-center justify-center gap-0.5 min-w-0">
+            <Activity className="w-3.5 h-3.5 shrink-0" />
+            <span className="leading-none">Overview</span>
           </div>
         </button>
 
@@ -405,15 +405,15 @@ export const DetailDrawer: React.FC = () => {
           data-testid="tab-segments"
           onClick={() => setActiveTab('segments')}
           title="Segments"
-          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
+          className={`px-0.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'segments'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center justify-center gap-1 min-w-0">
-            <Layers className="w-3 h-3 shrink-0" />
-            <span className="truncate">Segments</span>
+          <div className="flex flex-col items-center justify-center gap-0.5 min-w-0">
+            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <span className="leading-none">Segments</span>
           </div>
         </button>
 
@@ -424,15 +424,15 @@ export const DetailDrawer: React.FC = () => {
           data-testid="tab-headers"
           onClick={() => setActiveTab('headers')}
           title="Headers"
-          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
+          className={`px-0.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'headers'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center justify-center gap-1 min-w-0">
-            <FileCode className="w-3 h-3 shrink-0" />
-            <span className="truncate">Headers</span>
+          <div className="flex flex-col items-center justify-center gap-0.5 min-w-0">
+            <FileCode className="w-3.5 h-3.5 shrink-0" />
+            <span className="leading-none">Headers</span>
           </div>
         </button>
 
@@ -444,15 +444,15 @@ export const DetailDrawer: React.FC = () => {
           aria-label="Checksum Verify"
           onClick={() => setActiveTab('checksum')}
           title="Checksum Verify"
-          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
+          className={`px-0.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'checksum'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center justify-center gap-1 min-w-0">
-            <ShieldCheck className="w-3 h-3 shrink-0" />
-            <span className="truncate">Checksum</span>
+          <div className="flex flex-col items-center justify-center gap-0.5 min-w-0">
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span className="leading-none">Checksum</span>
           </div>
         </button>
 
@@ -464,15 +464,15 @@ export const DetailDrawer: React.FC = () => {
           aria-label="Info Notes"
           onClick={() => setActiveTab('meta')}
           title="Info & Notes"
-          className={`px-1 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
+          className={`px-0.5 py-1.5 rounded-t-control border-b-2 font-medium transition-colors min-w-0 ${
             activeTab === 'meta'
               ? 'border-accent-primary text-accent-primary bg-surface'
               : 'border-transparent text-content-muted hover:text-content-primary'
           }`}
         >
-          <div className="flex items-center justify-center gap-1 min-w-0">
-            <Tag className="w-3 h-3 shrink-0" />
-            <span className="truncate">Info</span>
+          <div className="flex flex-col items-center justify-center gap-0.5 min-w-0">
+            <Tag className="w-3.5 h-3.5 shrink-0" />
+            <span className="leading-none">Info</span>
           </div>
         </button>
       </div>

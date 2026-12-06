@@ -375,11 +375,12 @@ export const SettingsModal: React.FC = () => {
                 </h3>
 
                 <div>
-                  <label className="block text-content-secondary font-medium mb-1">
+                  <label htmlFor="settings-default-dir" className="block text-content-secondary font-medium mb-1">
                     Default Download Folder
                   </label>
                   <div className="flex gap-2">
                     <input
+                      id="settings-default-dir"
                       type="text"
                       value={localSettings.default_download_dir}
                       onChange={(e) => setLocalSettings({ ...localSettings, default_download_dir: e.target.value })}
@@ -388,6 +389,8 @@ export const SettingsModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={handlePickDirectory}
+                      aria-label="Browse default download folder"
+                      title="Browse default download folder"
                       className="glass-btn h-9 w-9 p-0 shrink-0 text-content-secondary hover:text-content-primary"
                     >
                       <FolderOpen className="w-4 h-4" />
@@ -396,11 +399,12 @@ export const SettingsModal: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-content-secondary font-medium mb-1">
+                  <label htmlFor="settings-temp-dir" className="block text-content-secondary font-medium mb-1">
                     Temporary / Incomplete Downloads Folder
                   </label>
                   <div className="flex gap-2">
                     <input
+                      id="settings-temp-dir"
                       type="text"
                       placeholder="Default (%APPDATA%\Fluxa\temp)"
                       value={localSettings.temp_dir || ''}
@@ -411,6 +415,7 @@ export const SettingsModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={handlePickTempDirectory}
+                      aria-label="Browse temporary folder"
                       className="glass-btn h-9 w-9 p-0 shrink-0 text-content-secondary hover:text-content-primary"
                       title="Browse temporary folder"
                     >
@@ -523,10 +528,13 @@ export const SettingsModal: React.FC = () => {
 
                 <div>
                   <div className="flex justify-between mb-1">
-                    <label className="text-content-secondary font-medium">Default connections per download</label>
+                    <label htmlFor="settings-default-conns" className="text-content-secondary font-medium">
+                      Default connections per download
+                    </label>
                     <span className="font-mono text-accent-primary font-bold">{localSettings.default_connections}</span>
                   </div>
                   <input
+                    id="settings-default-conns"
                     type="range"
                     min="1"
                     max="32"
@@ -539,10 +547,13 @@ export const SettingsModal: React.FC = () => {
 
                 <div>
                   <div className="flex justify-between mb-1">
-                    <label className="text-content-secondary font-medium">Global max simultaneous connections</label>
+                    <label htmlFor="settings-max-global-conns" className="text-content-secondary font-medium">
+                      Global max simultaneous connections
+                    </label>
                     <span className="font-mono text-accent-primary font-bold">{localSettings.max_global_connections}</span>
                   </div>
                   <input
+                    id="settings-max-global-conns"
                     type="range"
                     min="4"
                     max="128"
@@ -936,10 +947,11 @@ export const SettingsModal: React.FC = () => {
                 </h3>
 
                 <div>
-                  <label className="block text-content-secondary font-medium mb-1">
+                  <label htmlFor="settings-conflict-policy" className="block text-content-secondary font-medium mb-1">
                     Duplicate Filename Conflict Policy
                   </label>
                   <select
+                    id="settings-conflict-policy"
                     value={localSettings.conflict_policy}
                     onChange={(e) => setLocalSettings({ ...localSettings, conflict_policy: e.target.value as ConflictPolicy })}
                     className="w-full glass-input text-xs bg-surface text-content-primary"

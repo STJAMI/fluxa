@@ -57,18 +57,18 @@
   --text-secondary: #334155;
   --text-muted: #475569;
 
-  --accent-primary: #6A4BFF;
-  --accent-hover: #5835EB;
-  --accent-secondary: #0EA5C6;
+  --accent-primary: #5535E8;
+  --accent-hover: #4626D6;
+  --accent-secondary: #0E7490;
 
-  --success: #10B981;
-  --warning: #D97706;
-  --error: #DC2626;
+  --success: #047857;
+  --warning: #92400E;
+  --error: #B91C1C;
 
-  --status-downloading: #6A4BFF;
-  --status-completed: #10B981;
-  --status-paused: #D97706;
-  --status-failed: #DC2626;
+  --status-downloading: #5535E8;
+  --status-completed: #047857;
+  --status-paused: #92400E;
+  --status-failed: #B91C1C;
   --status-queued: #475569;
 
   --gradient-accent: linear-gradient(135deg, #6A4BFF 0%, #0EA5C6 100%);

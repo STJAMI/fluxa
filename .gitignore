@@ -3,12 +3,14 @@ target/
 node_modules/
 dist/
 web-ext-artifacts/
+.vite/
 
 # Runtime & user data
 *.db
 *.db-wal
 *.db-shm
 *.fluxa-part
+*.fluxa.part
 *.fluxabak
 portable.flag
 

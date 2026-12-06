@@ -240,8 +240,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
     return (
       <>
         <div
-          role="row"
-          aria-selected={selected}
+          data-selected={selected ? 'true' : 'false'}
           data-testid={`download-row-${item.id}`}
           onClick={onSelect}
           onDoubleClick={handleDoubleClick}
@@ -265,7 +264,7 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
           )}
 
           {/* Icon & File Info */}
-          <div role="gridcell" className="flex items-center gap-3 w-1/3 min-w-[180px] max-w-sm truncate pr-2">
+          <div className="flex items-center gap-3 w-1/3 min-w-[180px] max-w-sm truncate pr-2">
             <div className="p-1 rounded-control bg-surface border border-border shrink-0">
               {getFileIcon(item.category_id, compact)}
             </div>
@@ -297,7 +296,6 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
           {/* Progress & Segment Map Column */}
           <div
-            role="gridcell"
             data-testid="download-progress-segments"
             className="flex-1 min-w-[160px] max-w-md flex flex-col justify-center px-4"
           >
@@ -365,7 +363,6 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
 
           {/* Speed & ETA Column */}
           <div
-            role="gridcell"
             data-testid="status-badge"
             className="flex items-center gap-2 justify-end w-40 shrink-0 pr-3 font-mono text-[11px] tabular-nums"
           >
@@ -466,11 +463,8 @@ export const DownloadRow: React.FC<DownloadRowProps> = React.memo(
             )}
           </div>
 
-          {/* Hover & Focus Actions (keyboard-accessible via focus-within) */}
-          <div
-            role="gridcell"
-            className="flex items-center justify-end gap-1 w-24 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity"
-          >
+          {/* Hover & Focus Actions (keyboard-accessible via focus-within, zero transition layer cost) */}
+          <div className="flex items-center justify-end gap-1 w-24 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
             {item.status === 'downloading' || item.status === 'retrying' ? (
               <button
                 type="button"

@@ -56,16 +56,11 @@ const RowWrapper: React.FC<RowWrapperProps> = React.memo(({ id, compact, start, 
 
 // Static table column headers (memoized so virtual scrolling never re-renders header nodes)
 const TableHeaders = React.memo(() => (
-  <div
-    role="row"
-    className="h-8 border-b border-border bg-surface/50 flex items-center px-4 text-[10px] font-semibold text-content-muted uppercase tracking-wider select-none shrink-0"
-  >
-    <div role="columnheader" className="w-1/3 min-w-[180px] max-w-sm">File Name</div>
-    <div role="columnheader" className="flex-1 min-w-[160px] max-w-md px-4">Progress &amp; Segments</div>
-    <div role="columnheader" className="w-40 text-right pr-3">Speed / ETA</div>
-    <div role="columnheader" className="w-24 shrink-0 text-right">
-      <span className="sr-only">Actions</span>
-    </div>
+  <div className="h-8 border-b border-border bg-surface/50 flex items-center px-4 text-[10px] font-semibold text-content-muted uppercase tracking-wider select-none shrink-0">
+    <div className="w-1/3 min-w-[180px] max-w-sm">File Name</div>
+    <div className="flex-1 min-w-[160px] max-w-md px-4">Progress &amp; Segments</div>
+    <div className="w-40 text-right pr-3">Speed / ETA</div>
+    <div className="w-24 shrink-0" />
   </div>
 ));
 
@@ -116,9 +111,13 @@ export const DownloadList: React.FC = () => {
     useFlushSync: false,
   });
 
-  // Re-measure cached row sizes immediately when density mode toggles
+  // Re-measure cached row sizes ONLY when density mode actually toggles
+  const prevCompactRef = useRef(compactDensity);
   useEffect(() => {
-    rowVirtualizer.measure();
+    if (prevCompactRef.current !== compactDensity) {
+      prevCompactRef.current = compactDensity;
+      rowVirtualizer.measure();
+    }
   }, [compactDensity, rowVirtualizer]);
 
   const handleListKeyDown = useCallback(
@@ -251,23 +250,15 @@ export const DownloadList: React.FC = () => {
   }
 
   return (
-    <div
-      role="grid"
-      aria-label="Downloads list"
-      aria-multiselectable="true"
-      className="flex-1 flex flex-col h-full overflow-hidden relative min-w-0"
-    >
+    <div className="flex-1 flex flex-col h-full overflow-hidden relative min-w-0">
       {activeFilter.type === 'queue' && <QueueHeader queueId={activeFilter.queueId} />}
 
       {/* Table Column Headers */}
-      <div role="rowgroup">
-        <TableHeaders />
-      </div>
+      <TableHeaders />
 
       {/* Virtualized Container */}
       <div
         ref={parentRef}
-        role="rowgroup"
         onKeyDown={handleListKeyDown}
         data-testid="virtual-download-list"
         className="flex-1 overflow-y-auto overflow-x-hidden relative"

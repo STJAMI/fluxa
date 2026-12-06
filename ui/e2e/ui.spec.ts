@@ -146,27 +146,123 @@ test.describe('Fluxa Desktop UI', () => {
     await expect(drawer).not.toBeVisible();
   });
 
-  test('passes automated accessibility audit with axe-core including color-contrast', async ({ page }) => {
-    const results = await new AxeBuilder({ page }).analyze();
-    expect(results.violations).toEqual([]);
+  test('passes automated accessibility audit with axe-core across dark/light themes and modals', async ({ page }) => {
+    // 1. Dark theme main window
+    const darkResults = await new AxeBuilder({ page }).analyze();
+    expect(darkResults.violations).toEqual([]);
+
+    // 2. Light theme main window
+    await page.locator('button[title*="theme"]').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    const lightResults = await new AxeBuilder({ page }).analyze();
+    expect(lightResults.violations).toEqual([]);
+
+    const waitAnimations = async (selector: string) => {
+      await page.locator(selector).evaluate(async (el) => {
+        const anims = el.getAnimations({ subtree: true });
+        await Promise.all(anims.map((a) => a.finished.catch(() => {})));
+      });
+    };
+
+    // 3. Settings modal (light)
+    await page.locator('[data-testid="settings-button"]').click();
+    await expect(page.locator('[data-testid="settings-modal"]')).toBeVisible();
+    await waitAnimations('[data-testid="settings-modal"]');
+    const settingsAudit = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
+    expect(settingsAudit.violations).toEqual([]);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-testid="settings-modal"]')).not.toBeVisible();
+
+    // 4. Site Grabber modal
+    await page.locator('[data-testid="site-grabber-button"]').click();
+    await expect(page.locator('[data-testid="site-grabber-modal"]')).toBeVisible();
+    await waitAnimations('[data-testid="site-grabber-modal"]');
+    const grabberAudit = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
+    expect(grabberAudit.violations).toEqual([]);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-testid="site-grabber-modal"]')).not.toBeVisible();
+
+    // 5. Stats modal
+    await page.locator('[data-testid="stats-button"]').click();
+    await expect(page.locator('[data-testid="stats-modal"]')).toBeVisible();
+    await waitAnimations('[data-testid="stats-modal"]');
+    const statsAudit = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
+    expect(statsAudit.violations).toEqual([]);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-testid="stats-modal"]')).not.toBeVisible();
+  });
+
+  test('supports Ctrl+F search, Clear Search empty state, Stats, Site Grabber, Settings save & Context Menu disk-delete confirm', async ({ page }) => {
+    // 1. Ctrl+F focuses search input & contextual Clear Search button appears on no match
+    await page.keyboard.press('Control+f');
+    const searchInput = page.locator('#fluxa-search-input');
+    await expect(searchInput).toBeFocused();
+    await searchInput.fill('zz-nonexistent-query-999');
+    await expect(page.getByText('No matching downloads')).toBeVisible();
+    await page.locator('main').getByRole('button', { name: 'Clear Search' }).click();
+    await expect(page.locator('[data-testid="download-row-dl-ubuntu-2404"]')).toBeVisible();
+
+    // 2. Settings modal saves cleanly
+    await page.locator('[data-testid="settings-button"]').click();
+    const settingsModal = page.locator('[data-testid="settings-modal"]');
+    await expect(settingsModal).toBeVisible();
+    await settingsModal.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(settingsModal).not.toBeVisible();
+
+    // 3. Stats modal loads KPI cards
+    await page.locator('[data-testid="stats-button"]').click();
+    await expect(page.locator('[data-testid="stats-kpi-total-bytes"]')).toBeVisible();
+    await expect(page.locator('[data-testid="stats-7day-chart"]')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-testid="stats-modal"]')).not.toBeVisible();
+
+    // 4. Site Grabber scans mock URL & shows candidates
+    await page.locator('[data-testid="site-grabber-button"]').click();
+    const grabberModal = page.locator('[data-testid="site-grabber-modal"]');
+    await expect(grabberModal).toBeVisible();
+    await grabberModal.locator('#grabber-start-url').fill('https://releases.example.org/files/');
+    await grabberModal.locator('[data-testid="grabber-scan-btn"]').click();
+    await expect(grabberModal.locator('[data-testid="grabber-selected-count"]')).not.toHaveText('0 / 0 selected');
+    await page.keyboard.press('Escape');
+    await expect(grabberModal).not.toBeVisible();
+
+    // 5. Portaled Context Menu Delete File from Disk opens ConfirmDialog
+    const row = page.locator('[data-testid="download-row-dl-ubuntu-2404"]');
+    await row.click({ button: 'right' });
+    const ctxMenu = page.locator('[data-testid="context-menu"]');
+    await expect(ctxMenu).toBeVisible();
+    await ctxMenu.getByRole('button', { name: /Delete File from Disk/i }).click();
+    const confirmDialog = page.locator('[data-testid="confirm-dialog"]');
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.locator('[data-testid="confirm-dialog-cancel"]').click();
+    await expect(confirmDialog).not.toBeVisible();
+    await expect(row).toBeVisible();
   });
 
   test('visual regression: captures pixel-perfect screenshots across dark and light themes', async ({ page }) => {
+    // Load deterministic static snapshot mode so progress ticks never drift across captures
+    await page.goto('/?static=1');
+    await expect(page.locator('header')).toBeVisible();
+    await expect(page.locator('[data-testid="download-row-dl-ubuntu-2404"]')).toBeVisible();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    const snapOpts = { maxDiffPixelRatio: 0.002, animations: 'disabled' as const };
+
     // 1. Dark theme main window
-    await expect(page).toHaveScreenshot('main-window-dark.png', { maxDiffPixelRatio: 0.01 });
+    await expect(page).toHaveScreenshot('main-window-dark.png', snapOpts);
 
     // Element-level screenshots: list row & progress bar + segment lanes (dark)
     const row = page.locator('[data-testid="download-row-dl-ubuntu-2404"]');
     await expect(row).toBeVisible();
-    await expect(row).toHaveScreenshot('download-row-dark.png', { maxDiffPixelRatio: 0.01 });
+    await expect(row).toHaveScreenshot('download-row-dark.png', snapOpts);
     const progressSegments = row.locator('[data-testid="download-progress-segments"]');
-    await expect(progressSegments).toHaveScreenshot('progress-segments-dark.png', { maxDiffPixelRatio: 0.01 });
+    await expect(progressSegments).toHaveScreenshot('progress-segments-dark.png', snapOpts);
 
     // 2. Dark theme Add dialog
     await page.keyboard.press('Control+n');
     const dialog = page.locator('[data-testid="add-download-dialog"]');
     await expect(dialog).toBeVisible();
-    await expect(page).toHaveScreenshot('add-dialog-dark.png', { maxDiffPixelRatio: 0.01 });
+    await expect(page).toHaveScreenshot('add-dialog-dark.png', snapOpts);
     await page.keyboard.press('Escape');
     await expect(dialog).not.toBeVisible();
 
@@ -175,9 +271,9 @@ test.describe('Fluxa Desktop UI', () => {
     await row.locator('[data-testid="details-button"]').click();
     const drawer = page.locator('[data-testid="detail-drawer"]');
     await expect(drawer).toBeVisible();
-    await expect(page).toHaveScreenshot('detail-drawer-dark.png', { maxDiffPixelRatio: 0.01 });
+    await expect(page).toHaveScreenshot('detail-drawer-dark.png', snapOpts);
     // Element-level screenshot: detail drawer
-    await expect(drawer).toHaveScreenshot('detail-drawer-element-dark.png', { maxDiffPixelRatio: 0.01 });
+    await expect(drawer).toHaveScreenshot('detail-drawer-element-dark.png', snapOpts);
     await page.keyboard.press('Escape');
     await expect(drawer).not.toBeVisible();
 
@@ -185,23 +281,24 @@ test.describe('Fluxa Desktop UI', () => {
     const themeBtn = page.locator('button[title*="theme"]');
     await themeBtn.click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
     // 4. Light theme main window
-    await expect(page).toHaveScreenshot('main-window-light.png', { maxDiffPixelRatio: 0.01 });
+    await expect(page).toHaveScreenshot('main-window-light.png', snapOpts);
 
     // Element-level screenshots: list row & progress bar + segment lanes (light)
-    await expect(row).toHaveScreenshot('download-row-light.png', { maxDiffPixelRatio: 0.01 });
-    await expect(progressSegments).toHaveScreenshot('progress-segments-light.png', { maxDiffPixelRatio: 0.01 });
+    await expect(row).toHaveScreenshot('download-row-light.png', snapOpts);
+    await expect(progressSegments).toHaveScreenshot('progress-segments-light.png', snapOpts);
 
     // Element-level screenshot: sidebar logo (light)
     const sidebarLogo = page.locator('[data-testid="sidebar-logo"]');
     await expect(sidebarLogo).toBeVisible();
-    await expect(sidebarLogo).toHaveScreenshot('sidebar-logo-light.png', { maxDiffPixelRatio: 0.01 });
+    await expect(sidebarLogo).toHaveScreenshot('sidebar-logo-light.png', snapOpts);
 
     // 5. Light theme Add dialog
     await page.keyboard.press('Control+n');
     await expect(dialog).toBeVisible();
-    await expect(page).toHaveScreenshot('add-dialog-light.png', { maxDiffPixelRatio: 0.01 });
+    await expect(page).toHaveScreenshot('add-dialog-light.png', snapOpts);
     await page.keyboard.press('Escape');
     await expect(dialog).not.toBeVisible();
 
@@ -209,9 +306,9 @@ test.describe('Fluxa Desktop UI', () => {
     await row.hover();
     await row.locator('[data-testid="details-button"]').click();
     await expect(drawer).toBeVisible();
-    await expect(page).toHaveScreenshot('detail-drawer-light.png', { maxDiffPixelRatio: 0.01 });
+    await expect(page).toHaveScreenshot('detail-drawer-light.png', snapOpts);
     // Element-level screenshot: detail drawer
-    await expect(drawer).toHaveScreenshot('detail-drawer-element-light.png', { maxDiffPixelRatio: 0.01 });
+    await expect(drawer).toHaveScreenshot('detail-drawer-element-light.png', snapOpts);
     await page.keyboard.press('Escape');
     await expect(drawer).not.toBeVisible();
   });
@@ -247,7 +344,7 @@ test.describe('Fluxa Desktop UI', () => {
           kind: 'https',
           mode: 'segmented',
           category_id: i % 2 === 0 ? 'cat-compressed' : 'cat-programs',
-          queue_id: 'queue-main',
+          queue_id: 'main',
           max_connections: 4,
           speed_limit_bps: null,
           speed_bps: 2_000_000,
@@ -264,7 +361,7 @@ test.describe('Fluxa Desktop UI', () => {
       }
 
       const extra = [
-        { id: 'dl-q1', status: 'queued', category_id: 'cat-compressed', queue_id: 'queue-main', file_name: 'queued.zip' },
+        { id: 'dl-q1', status: 'queued', category_id: 'cat-compressed', queue_id: 'main', file_name: 'queued.zip' },
         { id: 'dl-c1', status: 'completed', category_id: 'cat-compressed', queue_id: null, file_name: 'done.zip' },
         { id: 'dl-f1', status: 'failed', category_id: 'cat-video', queue_id: null, file_name: 'fail.mp4', error: 'Network timeout' },
       ];
@@ -327,22 +424,21 @@ test.describe('Fluxa Desktop UI', () => {
 
     for (const filterName of sidebarFilters) {
       const btn = page.locator(`button[title="${filterName}"]`);
-      if (await btn.isVisible()) {
-        await btn.click();
-        await page.waitForTimeout(100);
+      await expect(btn).toBeVisible();
+      await btn.click();
+      await expect(btn).toHaveAttribute('aria-current', 'page');
 
-        const errorBoundary = page.locator('[data-testid="download-list-error-boundary"]');
-        await expect(errorBoundary).not.toBeVisible();
+      const errorBoundary = page.locator('[data-testid="download-list-error-boundary"]');
+      await expect(errorBoundary).not.toBeVisible();
 
-        const hasListOrEmpty = await page.evaluate(() => {
-          const hasVirtualList = !!document.querySelector('[data-testid="virtual-download-list"]');
-          const hasEmpty =
-            document.body.innerText.includes('No downloads in this view') ||
-            document.body.innerText.includes('No matching downloads');
-          return hasVirtualList || hasEmpty;
-        });
-        expect(hasListOrEmpty).toBe(true);
-      }
+      const hasListOrEmpty = await page.evaluate(() => {
+        const hasVirtualList = !!document.querySelector('[data-testid="virtual-download-list"]');
+        const hasEmpty =
+          document.body.innerText.includes('No downloads in this view') ||
+          document.body.innerText.includes('No matching downloads');
+        return hasVirtualList || hasEmpty;
+      });
+      expect(hasListOrEmpty).toBe(true);
     }
 
     const badErrors = consoleErrors.filter((e) => e.includes('Maximum update depth exceeded'));
