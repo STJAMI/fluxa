@@ -118,6 +118,27 @@
     });
   }
 
+  function isHostMatchedByExcluded(hostname, excludedList) {
+    if (!hostname || !Array.isArray(excludedList)) return false;
+    var cleanHost = hostname.trim().toLowerCase().replace(/\.+$/, '');
+    for (var i = 0; i < excludedList.length; i++) {
+      var d = String(excludedList[i] || '').trim().toLowerCase().replace(/^\*\./, '').replace(/\.+$/, '');
+      if (!d) continue;
+      if (cleanHost === d || cleanHost.endsWith('.' + d)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function formatSizeShort(bytes) {
+    if (typeof bytes !== 'number' || bytes <= 0 || !isFinite(bytes)) return '';
+    if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+    if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    if (bytes >= 1024) return Math.round(bytes / 1024) + ' KB';
+    return bytes + ' B';
+  }
+
   function renderEmptyMediaState(container) {
     if (!container) return;
     var empty = document.createElement('div');
@@ -135,23 +156,38 @@
     var toggleShowDialog = document.getElementById('toggle-show-dialog');
     var toggleVideoButton = document.getElementById('toggle-video-button');
     var toggleExcludeSite = document.getElementById('toggle-exclude-site');
+    var excludeSiteRow = document.getElementById('exclude-site-row');
     var excludeSiteLabel = document.getElementById('exclude-site-label');
     var inputMinSize = document.getElementById('input-min-size');
     var openDesktopApp = document.getElementById('open-desktop-app');
+    var versionLabel = document.getElementById('version-label');
+
+    // Read extension version dynamically from manifest.json
+    try {
+      var extCtx = getExtApi();
+      if (versionLabel && extCtx.raw && extCtx.raw.runtime && extCtx.raw.runtime.getManifest) {
+        var manifest = extCtx.raw.runtime.getManifest();
+        if (manifest && manifest.version) {
+          versionLabel.textContent = 'Fluxa v' + manifest.version;
+        }
+      }
+    } catch (e) {}
 
     var currentTab = null;
     var currentHostname = '';
+    var isWebTab = false;
 
-    // 1. Get Active Tab
+    // 1. Get Active Tab first so media query can run in parallel with status + settings
     try {
       var tabs = await extTabsQuery({ active: true, currentWindow: true });
       if (tabs && tabs[0]) {
         currentTab = tabs[0];
         if (currentTab.url) {
           try {
-            currentHostname = new URL(currentTab.url).hostname;
-            if (currentHostname && excludeSiteLabel) {
-              excludeSiteLabel.textContent = 'Exclude ' + currentHostname;
+            var parsedTab = new URL(currentTab.url);
+            if (parsedTab.protocol === 'http:' || parsedTab.protocol === 'https:') {
+              currentHostname = parsedTab.hostname;
+              isWebTab = Boolean(currentHostname);
             }
           } catch (e) {}
         }
@@ -160,54 +196,64 @@
       console.warn('Could not query active tab:', err);
     }
 
-    // 2. Fetch Native Host Connection Status
-    try {
-      var statusRes = await extSendMessage({ type: 'GET_STATUS' });
-      if (statusBadge && statusText) {
-        if (statusRes && statusRes.connected) {
-          statusBadge.className = 'status-badge connected';
-          statusText.textContent = 'Connected';
-        } else {
-          statusBadge.className = 'status-badge disconnected';
-          statusText.textContent = 'Fluxa not running';
-        }
-      }
-    } catch (err) {
-      if (statusBadge && statusText) {
+    if (isWebTab && excludeSiteLabel) {
+      excludeSiteLabel.textContent = 'Exclude ' + currentHostname;
+    } else if (toggleExcludeSite) {
+      toggleExcludeSite.disabled = true;
+      if (excludeSiteRow) excludeSiteRow.classList.add('disabled');
+      if (excludeSiteLabel) excludeSiteLabel.textContent = 'Exclude site (not a web page)';
+    }
+
+    // 2. Fetch Status, Storage Settings, and Active Tab Media in parallel
+    var parallelResults = await Promise.all([
+      extSendMessage({ type: 'GET_STATUS' }),
+      extStorageGet(null),
+      currentTab && currentTab.id
+        ? extSendMessage({ type: 'GET_TAB_MEDIA', tabId: currentTab.id })
+        : Promise.resolve({ ok: true, items: [] }),
+    ]);
+
+    var statusRes = parallelResults[0];
+    var stored = parallelResults[1] || {};
+    var mediaRes = parallelResults[2];
+
+    // Update connection badge with distinct Bridge vs Desktop App states
+    if (statusBadge && statusText) {
+      if (statusRes && statusRes.connected) {
+        statusBadge.className = 'status-badge connected';
+        statusText.textContent = 'Connected';
+      } else if (statusRes && statusRes.error === 'host_unreachable') {
+        statusBadge.className = 'status-badge error';
+        statusText.textContent = 'Bridge not installed';
+      } else {
         statusBadge.className = 'status-badge disconnected';
         statusText.textContent = 'Fluxa not running';
       }
     }
 
-    // 3. Load Settings from Storage
-    try {
-      var stored = await extStorageGet(null);
-      if (toggleAutoCapture) {
-        toggleAutoCapture.checked = stored.autoCaptureEnabled !== false;
-      }
-      if (toggleShowDialog) {
-        toggleShowDialog.checked = stored.showDialogOnCapture !== false;
-      }
-      if (toggleVideoButton) {
-        toggleVideoButton.checked = stored.videoButtonEnabled !== false;
-      }
-
-      var minBytes = stored.minSizeBytes !== undefined ? stored.minSizeBytes : 1024 * 1024;
-      if (inputMinSize) {
-        inputMinSize.value = Math.round(minBytes / (1024 * 1024));
-      }
-
-      var excluded = stored.excludedDomains || [];
-      if (toggleExcludeSite && currentHostname && excluded.includes(currentHostname)) {
-        toggleExcludeSite.checked = true;
-      }
-    } catch (err) {
-      console.warn('Failed to load settings:', err);
+    // Apply loaded preferences
+    if (toggleAutoCapture) {
+      toggleAutoCapture.checked = stored.autoCaptureEnabled !== false;
+    }
+    if (toggleShowDialog) {
+      toggleShowDialog.checked = stored.showDialogOnCapture !== false;
+    }
+    if (toggleVideoButton) {
+      toggleVideoButton.checked = stored.videoButtonEnabled !== false;
     }
 
-    // 4. Load Detected Tab Media
-    if (currentTab && currentTab.id && mediaList && mediaCount) {
-      var mediaRes = await extSendMessage({ type: 'GET_TAB_MEDIA', tabId: currentTab.id });
+    var minBytes = stored.minSizeBytes !== undefined ? stored.minSizeBytes : 1024 * 1024;
+    if (inputMinSize) {
+      inputMinSize.value = String(Math.max(0, Math.min(10000, Math.round(minBytes / (1024 * 1024)))));
+    }
+
+    var excluded = Array.isArray(stored.excludedDomains) ? stored.excludedDomains : [];
+    if (toggleExcludeSite && isWebTab && isHostMatchedByExcluded(currentHostname, excluded)) {
+      toggleExcludeSite.checked = true;
+    }
+
+    // Render detected media list cleanly via safe DOM node construction
+    if (mediaList && mediaCount) {
       if (mediaRes && Array.isArray(mediaRes.items) && mediaRes.items.length > 0) {
         mediaCount.textContent = String(mediaRes.items.length);
         var fragment = document.createDocumentFragment();
@@ -230,28 +276,48 @@
 
           var meta = document.createElement('span');
           meta.className = 'media-meta';
-          var mediaKindLabel = (item.mediaType || 'media').toUpperCase();
-          meta.textContent = item.contentType
-            ? mediaKindLabel + ' \u2022 ' + item.contentType
-            : mediaKindLabel;
+          var parts = [(item.mediaType || 'media').toUpperCase()];
+          if (item.contentType) {
+            parts.push(item.contentType.split(';')[0].trim());
+          }
+          var sizeStr = formatSizeShort(item.size);
+          if (sizeStr) {
+            parts.push(sizeStr);
+          }
+          meta.textContent = parts.join(' \u2022 ');
 
           info.appendChild(title);
           info.appendChild(meta);
 
           var btn = document.createElement('button');
+          btn.type = 'button';
           btn.className = 'media-download-btn';
           btn.textContent = 'Download';
-          btn.addEventListener('click', function () {
-            btn.textContent = 'Sent!';
-            extSendMessage({
+          btn.addEventListener('click', async function () {
+            btn.disabled = true;
+            btn.textContent = 'Sending...';
+            var resp = await extSendMessage({
               type: 'CAPTURE_VIDEO_ELEMENT',
               url: item.url,
               title: item.title,
-              pageUrl: currentTab.url,
+              contentType: item.contentType,
+              mediaType: item.mediaType,
+              directStream: true,
+              tabId: currentTab ? currentTab.id : undefined,
+              pageUrl: currentTab ? currentTab.url : undefined,
+              cookieStoreId: currentTab ? currentTab.cookieStoreId : undefined,
             });
+            if (resp && resp.ok) {
+              btn.textContent = 'Sent \u2713';
+            } else if (resp && (resp.error === 'host_unreachable' || resp.error === 'fluxa_not_running')) {
+              btn.textContent = 'Offline';
+            } else {
+              btn.textContent = 'Failed';
+            }
             setTimeout(function () {
+              btn.disabled = false;
               btn.textContent = 'Download';
-            }, 2000);
+            }, 2200);
           });
 
           row.appendChild(info);
@@ -266,7 +332,7 @@
       }
     }
 
-    // 5. Change Handlers
+    // 3. Preference Change Handlers
     if (toggleAutoCapture) {
       toggleAutoCapture.addEventListener('change', async function () {
         await extStorageSet({ autoCaptureEnabled: toggleAutoCapture.checked });
@@ -287,17 +353,19 @@
 
     if (toggleExcludeSite) {
       toggleExcludeSite.addEventListener('change', async function () {
-        if (!currentHostname) return;
+        if (!isWebTab || !currentHostname) return;
         var cur = await extStorageGet('excludedDomains');
-        var excludedList = cur.excludedDomains || [];
+        var excludedList = Array.isArray(cur.excludedDomains) ? cur.excludedDomains.slice() : [];
 
         if (toggleExcludeSite.checked) {
           if (!excludedList.includes(currentHostname)) {
             excludedList.push(currentHostname);
           }
         } else {
+          var cleanHost = currentHostname.toLowerCase();
           excludedList = excludedList.filter(function (d) {
-            return d !== currentHostname;
+            var cleanD = String(d || '').trim().toLowerCase().replace(/^\*\./, '');
+            return cleanHost !== cleanD && !cleanHost.endsWith('.' + cleanD);
           });
         }
         await extStorageSet({ excludedDomains: excludedList });
@@ -305,16 +373,33 @@
     }
 
     if (inputMinSize) {
-      inputMinSize.addEventListener('change', async function () {
-        var mb = Math.max(0, parseInt(inputMinSize.value, 10) || 0);
-        inputMinSize.value = mb;
-        await extStorageSet({ minSizeBytes: mb * 1024 * 1024 });
+      var commitMinSize = async function (normalizeField) {
+        var parsed = parseInt(inputMinSize.value, 10);
+        if (Number.isNaN(parsed)) {
+          if (!normalizeField) return;
+          parsed = 0;
+        }
+        var clamped = Math.max(0, Math.min(10000, parsed));
+        if (normalizeField || parsed !== clamped) {
+          inputMinSize.value = String(clamped);
+        }
+        await extStorageSet({ minSizeBytes: clamped * 1024 * 1024 });
+      };
+      inputMinSize.addEventListener('input', function () {
+        commitMinSize(false);
+      });
+      inputMinSize.addEventListener('change', function () {
+        commitMinSize(true);
       });
     }
 
     if (openDesktopApp) {
       openDesktopApp.addEventListener('click', async function () {
+        openDesktopApp.disabled = true;
         await extSendMessage({ type: 'OPEN_DESKTOP_APP' });
+        setTimeout(function () {
+          openDesktopApp.disabled = false;
+        }, 800);
       });
     }
   }
@@ -330,6 +415,7 @@
     extStorageSet: extStorageSet,
     extTabsQuery: extTabsQuery,
     renderEmptyMediaState: renderEmptyMediaState,
+    isHostMatchedByExcluded: isHostMatchedByExcluded,
   };
 
   if (root) {

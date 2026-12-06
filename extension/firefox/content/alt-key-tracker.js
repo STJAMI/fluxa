@@ -1,6 +1,6 @@
 /**
  * Alt Key Tracker Content Script for Fluxa
- * When the user holds the Alt key while clicking a download link,
+ * When the user holds the Alt key while clicking or activating a download link,
  * informs the background script to bypass auto-capture.
  */
 (() => {
@@ -14,15 +14,21 @@
       if (maybePromise && typeof maybePromise.catch === 'function') {
         maybePromise.catch(() => {});
       }
-    } catch {}
+    } catch (e) {}
   }
 
   window.addEventListener(
     'keydown',
     (e) => {
       if (e.key === 'Alt') {
+        if (e.repeat || isAltPressed) return;
         isAltPressed = true;
         fireAltMessage({ type: 'ALT_KEY_STATE', altKey: true });
+      } else if (e.key === 'Enter' && (e.altKey || isAltPressed)) {
+        fireAltMessage({
+          type: 'ALT_CLICK_REGISTERED',
+          timestamp: Date.now(),
+        });
       }
     },
     true
@@ -58,16 +64,15 @@
     true
   );
 
-  window.addEventListener(
-    'click',
-    (e) => {
-      if (e.altKey || isAltPressed) {
-        fireAltMessage({
-          type: 'ALT_CLICK_REGISTERED',
-          timestamp: Date.now(),
-        });
-      }
-    },
-    true
-  );
+  function handleAltActivation(e) {
+    if (e.altKey || isAltPressed) {
+      fireAltMessage({
+        type: 'ALT_CLICK_REGISTERED',
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  window.addEventListener('mousedown', handleAltActivation, true);
+  window.addEventListener('click', handleAltActivation, true);
 })();

@@ -9,6 +9,7 @@
     '.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz',
     '.iso', '.img', '.bin',
     '.exe', '.msi', '.dmg', '.pkg', '.deb', '.rpm', '.apk',
+    '.torrent',
     '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv',
     '.mp3', '.flac', '.wav',
     '.pdf'
@@ -26,6 +27,7 @@
     'application/x-winexe',
     'application/msdos-windows',
     'application/x-msdos-program',
+    'application/x-bittorrent',
     'application/pdf',
     'application/x-iso9660-image',
     'application/x-7z-compressed',
@@ -64,16 +66,35 @@
     if (!hostname || !excludedDomains || !Array.isArray(excludedDomains)) {
       return false;
     }
-    var cleanHost = hostname.trim().toLowerCase();
+    var cleanHost = hostname.trim().toLowerCase().replace(/\.+$/, '');
     for (var i = 0; i < excludedDomains.length; i++) {
       var domain = excludedDomains[i];
-      var cleanDomain = (domain || '').trim().toLowerCase();
+      var cleanDomain = (domain || '').trim().toLowerCase().replace(/^\*\./, '').replace(/\.+$/, '');
       if (!cleanDomain) continue;
       if (cleanHost === cleanDomain || cleanHost.endsWith('.' + cleanDomain)) {
         return true;
       }
     }
     return false;
+  }
+
+  /**
+   * Sanitizes a captured download filename basename (strips directory components,
+   * `.part` suffix, control chars, illegal Windows characters, and `..` traversal).
+   */
+  function sanitizeDownloadFilename(rawFilename) {
+    if (!rawFilename || typeof rawFilename !== 'string') return undefined;
+    var base = rawFilename.split(/[\\/]/).pop() || '';
+    if (base.toLowerCase().endsWith('.part')) {
+      base = base.slice(0, -5);
+    }
+    base = base
+      .replace(/[\x00-\x1f\x7f\r\n]+/g, ' ')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/\.{2,}/g, '_')
+      .trim()
+      .replace(/^[\s.]+|[\s.]+$/g, '');
+    return base || undefined;
   }
 
   /**
@@ -110,11 +131,11 @@
       return false;
     }
 
-    // 3. Scheme check (only http, https, ftp, sftp)
+    // 3. Scheme check (only http, https, ftp, ftps, sftp)
     var parsedUrl;
     try {
       parsedUrl = new URL(downloadItem.url);
-    } catch {
+    } catch (e) {
       console.debug('[Fluxa AutoCapture] Skipped: invalid URL', downloadItem.url);
       return false;
     }
@@ -125,11 +146,20 @@
       return false;
     }
 
-    // 4. Excluded domains check
+    // 4. Excluded domains check (both target URL hostname and initiating page referrer hostname)
     var excludedDomains = options && options.excludedDomains ? options.excludedDomains : [];
     if (isDomainExcluded(parsedUrl.hostname, excludedDomains)) {
       console.debug('[Fluxa AutoCapture] Skipped: excluded domain', parsedUrl.hostname);
       return false;
+    }
+    if (downloadItem.referrer) {
+      try {
+        var refHost = new URL(downloadItem.referrer).hostname;
+        if (isDomainExcluded(refHost, excludedDomains)) {
+          console.debug('[Fluxa AutoCapture] Skipped: excluded referrer domain', refHost);
+          return false;
+        }
+      } catch (e) {}
     }
 
     // 5. Min size check
@@ -172,9 +202,10 @@
       return true;
     }
 
-    // 8. If file size is explicitly known and larger than minSizeBytes (and minSizeBytes > 0)
-    if (fileSize >= minSizeBytes && minSizeBytes > 0) {
-      console.debug('[Fluxa AutoCapture] Captured: fileSize >= minSizeBytes', fileSize, downloadItem.url);
+    // 8. If Min Size is explicitly set to 0, capture all downloads regardless of extension/MIME;
+    //    otherwise capture if file size is explicitly known and >= minSizeBytes.
+    if (minSizeBytes === 0 || (fileSize >= minSizeBytes && minSizeBytes > 0)) {
+      console.debug('[Fluxa AutoCapture] Captured: size threshold satisfied', fileSize, minSizeBytes, downloadItem.url);
       return true;
     }
 
@@ -184,12 +215,15 @@
 
   /**
    * Orchestrates full auto-capture flow for an onCreated download item:
-   * checks shouldCapture, fetches cookies, sends to host, and only cancels/erases on ok: true.
+   * checks shouldCapture, pauses browser download immediately before IPC/cold-start,
+   * fetches cookies, sends to host, cancels+erases on ok: true, or resumes cleanly on failure.
    */
   async function handleDownloadCreated(downloadItem, deps) {
     var getSettings = deps.getSettings;
     var getCookies = deps.getCookies;
     var sendNativeMessage = deps.sendNativeMessage;
+    var pauseDownload = deps.pauseDownload;
+    var resumeDownload = deps.resumeDownload;
     var cancelDownload = deps.cancelDownload;
     var eraseDownload = deps.eraseDownload;
     var isAltHeld = deps.isAltHeld;
@@ -207,6 +241,16 @@
       return { captured: false, reason: 'filtered' };
     }
 
+    // Pause immediately before async cookie/IPC handoff so fast downloads don't finish
+    // writing a duplicate file in Firefox while Fluxa cold-starts.
+    var pausedByFluxa = false;
+    if (pauseDownload) {
+      try {
+        await pauseDownload(downloadItem.id);
+        pausedByFluxa = true;
+      } catch (e) {}
+    }
+
     var cookieHeader = getCookies
       ? await getCookies(
           downloadItem.url,
@@ -215,10 +259,7 @@
         )
       : '';
 
-    var fileName = downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : undefined;
-    if (fileName && fileName.toLowerCase().endsWith('.part')) {
-      fileName = fileName.slice(0, -5);
-    }
+    var fileName = sanitizeDownloadFilename(downloadItem.filename);
 
     var fileSize = typeof downloadItem.fileSize === 'number' && downloadItem.fileSize > 0
       ? downloadItem.fileSize
@@ -245,10 +286,15 @@
         if (cancelDownload) await cancelDownload(downloadItem.id);
         if (eraseDownload) await eraseDownload({ id: downloadItem.id });
       } catch (err) {
-        // Ignored
+        // Ignored if download already cancelled/removed
       }
       return { captured: true, ok: true, downloadId: res.download_id };
     } else {
+      if (pausedByFluxa && resumeDownload) {
+        try {
+          await resumeDownload(downloadItem.id);
+        } catch (err) {}
+      }
       console.warn('[Fluxa] Native host rejected or unreachable; falling back to browser download', res);
       return { captured: true, ok: false, fallback: true, error: res && res.error };
     }
@@ -257,7 +303,7 @@
   /**
    * Checks whether the Alt-key bypass is currently active, with automatic expiration.
    * Active if Alt is held down and last keydown occurred within 3000 ms,
-   * or an explicit Alt-click was registered within 2000 ms.
+   * or an explicit Alt-click was registered within `clickWindowMs` (default 2000 ms).
    */
   function isAltBypassActive(altState) {
     if (!altState) return false;
@@ -265,9 +311,10 @@
     var lastDown = typeof altState.lastAltKeyDownTimestamp === 'number' ? altState.lastAltKeyDownTimestamp : 0;
     var lastClick = typeof altState.lastAltClickTimestamp === 'number' ? altState.lastAltClickTimestamp : 0;
     var now = typeof altState.now === 'number' ? altState.now : Date.now();
+    var clickWindowMs = typeof altState.clickWindowMs === 'number' ? altState.clickWindowMs : 2000;
 
     var isAltActive = isAltPressed && lastDown > 0 && (now - lastDown < 3000);
-    var isAltClickRecent = lastClick > 0 && (now - lastClick < 2000);
+    var isAltClickRecent = lastClick > 0 && (now - lastClick < clickWindowMs);
 
     return isAltActive || isAltClickRecent;
   }
@@ -278,6 +325,7 @@
     DEFAULT_MIN_SIZE_BYTES: DEFAULT_MIN_SIZE_BYTES,
     isDownloadableMimeType: isDownloadableMimeType,
     isDomainExcluded: isDomainExcluded,
+    sanitizeDownloadFilename: sanitizeDownloadFilename,
     serializeCookies: serializeCookies,
     shouldCaptureDownload: shouldCaptureDownload,
     handleDownloadCreated: handleDownloadCreated,

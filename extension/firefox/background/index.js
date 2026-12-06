@@ -14,10 +14,30 @@
       ? new FluxaMediaSniffer.TabMediaRegistry()
       : null;
 
-  // In-memory state for Alt-key tracking
-  let lastAltClickTimestamp = 0;
-  let isAltKeyPressed = false;
-  let lastAltKeyDownTimestamp = 0;
+  // Per-tab Alt-key tracking state (tabId -> { isAltKeyPressed, lastAltKeyDownTimestamp, lastAltClickTimestamp })
+  const altStateByTab = new Map();
+  let lastActiveAltTabId = 0;
+
+  function getOrCreateAltState(tabId) {
+    const key = typeof tabId === 'number' && tabId > 0 ? tabId : 0;
+    let st = altStateByTab.get(key);
+    if (!st) {
+      st = {
+        isAltKeyPressed: false,
+        lastAltKeyDownTimestamp: 0,
+        lastAltClickTimestamp: 0,
+      };
+      altStateByTab.set(key, st);
+    }
+    return st;
+  }
+
+  function resetAllAltKeysPressed() {
+    altStateByTab.forEach((st) => {
+      st.isAltKeyPressed = false;
+      st.lastAltKeyDownTimestamp = 0;
+    });
+  }
 
   // Fallback compatibility for Firefox `browser` vs Chrome `chrome`
   const api =
@@ -123,6 +143,16 @@
     }
   }
 
+  function getTopLevelSite(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      const reg = getRegistrableDomain(parsed.hostname) || parsed.hostname;
+      return `${parsed.protocol}//${reg}`;
+    } catch (e) {
+      return null;
+    }
+  }
+
   /**
    * Maps sniffed stream metadata into a valid Rust `DownloadKind` (`snake_case`) variant.
    */
@@ -181,6 +211,25 @@
     });
   }
 
+  function callDownloadsApi(methodName, arg) {
+    if (!api || !api.downloads || typeof api.downloads[methodName] !== 'function') {
+      return Promise.resolve();
+    }
+    if (typeof browser !== 'undefined' && browser && browser.downloads) {
+      return Promise.resolve(browser.downloads[methodName](arg)).catch(() => {});
+    }
+    return new Promise((resolve) => {
+      try {
+        api.downloads[methodName](arg, () => {
+          if (api.runtime) void api.runtime.lastError;
+          resolve();
+        });
+      } catch (e) {
+        resolve();
+      }
+    });
+  }
+
   /**
    * Loads extension configuration from local storage.
    */
@@ -192,7 +241,7 @@
       autoCaptureEnabled: true,
       minSizeBytes: 1024 * 1024, // 1 MB
       capturedExtensions: (autoCapGlobal && autoCapGlobal.DEFAULT_EXTENSIONS) || [
-        '.zip', '.rar', '.7z', '.tar', '.gz', '.iso', '.exe', '.msi', '.bin',
+        '.zip', '.rar', '.7z', '.tar', '.gz', '.iso', '.exe', '.msi', '.bin', '.torrent',
         '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.mp3', '.pdf',
       ],
       excludedDomains: [],
@@ -238,31 +287,54 @@
     }
   }
 
+  async function queryCookiesRaw(query) {
+    if (typeof browser !== 'undefined' && browser && browser.cookies && browser.cookies.getAll) {
+      return await browser.cookies.getAll(query);
+    }
+    return await new Promise((resolve) => {
+      api.cookies.getAll(query, (list) => resolve(list || []));
+    });
+  }
+
   /**
    * Helper to fetch and serialize cookies for a given URL.
    * For cross-site requests (different registrable domain from `contextPageUrl`),
-   * restricts to `SameSite=None` (`no_restriction`) cookies to prevent cross-site
-   * first-party HttpOnly cookie leakage.
+   * queries Firefox's partitioned cookie jar (Total Cookie Protection `partitionKey`)
+   * and restricts unpartitioned cookies to `SameSite=None` (`no_restriction`).
    */
   async function getCookiesForUrl(url, cookieStoreId, contextPageUrl) {
     if (!api || !api.cookies || !api.cookies.getAll) return '';
     try {
-      const query = { url };
+      const isCrossSite = Boolean(contextPageUrl && !isSameSiteOrParentDomain(url, contextPageUrl));
+      const baseQuery = { url };
       if (cookieStoreId) {
-        query.storeId = cookieStoreId;
+        baseQuery.storeId = cookieStoreId;
       }
-      let cookies;
-      if (typeof browser !== 'undefined' && browser && browser.cookies && browser.cookies.getAll) {
-        cookies = await browser.cookies.getAll(query);
+
+      let cookies = [];
+      if (isCrossSite) {
+        const topLevelSite = getTopLevelSite(contextPageUrl);
+        if (topLevelSite) {
+          try {
+            const partitioned = await queryCookiesRaw(
+              Object.assign({}, baseQuery, { partitionKey: { topLevelSite } })
+            );
+            if (Array.isArray(partitioned) && partitioned.length > 0) {
+              cookies = partitioned;
+            }
+          } catch (e) {}
+        }
+        if (cookies.length === 0) {
+          const unpartitioned = await queryCookiesRaw(baseQuery);
+          cookies = (Array.isArray(unpartitioned) ? unpartitioned : []).filter(
+            (c) => c && c.sameSite === 'no_restriction'
+          );
+        }
       } else {
-        cookies = await new Promise((resolve) => {
-          api.cookies.getAll(query, (list) => resolve(list || []));
-        });
+        const raw = await queryCookiesRaw(baseQuery);
+        cookies = Array.isArray(raw) ? raw : [];
       }
-      cookies = Array.isArray(cookies) ? cookies : [];
-      if (contextPageUrl && !isSameSiteOrParentDomain(url, contextPageUrl)) {
-        cookies = cookies.filter((c) => c && c.sameSite === 'no_restriction');
-      }
+
       const autoCapGlobal =
         (typeof window !== 'undefined' && window.FluxaAutoCapture) ||
         (root && root.FluxaAutoCapture);
@@ -300,12 +372,12 @@
       const items = [
         {
           id: 'fluxa-download-link',
-          title: 'Download with Fluxa',
+          title: 'Download link with Fluxa',
           contexts: ['link'],
         },
         {
           id: 'fluxa-download-media',
-          title: 'Download with Fluxa',
+          title: 'Download media with Fluxa',
           contexts: ['image', 'video', 'audio'],
         },
         {
@@ -332,8 +404,9 @@
     return contextMenuSetupChain;
   }
 
-  // Sniff media requests from web traffic (onBeforeRequest + onHeadersReceived)
-  function handleSniffedRequest(url, contentType, tabId, initiatorUrl) {
+  // Sniff media requests from completed response headers ONLY (no duplicate onBeforeRequest
+  // and no per-hit fluxa-host.exe spawning).
+  function handleSniffedRequest(url, contentType, tabId, initiatorUrl, contentLength) {
     if (!mediaRegistry || tabId <= 0) return;
 
     if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.isMediaRequest(url, contentType)) {
@@ -342,14 +415,19 @@
         url: url,
         contentType: contentType,
         mediaType: mediaType,
+        size: contentLength,
       });
 
       if (added) {
-        const tabItems = mediaRegistry.getTabMedia(tabId);
-        const latest = tabItems.length > 0 ? tabItems[tabItems.length - 1] : null;
-        console.debug('[Fluxa Sniffer] Detected media stream:', url, 'contentType:', contentType, 'for tab:', tabId);
-        sendNativeHostMessage(
-          buildSniffedMediaPayload(url, contentType, tabId, initiatorUrl, mediaType, latest)
+        console.debug(
+          '[Fluxa Sniffer] Detected media stream:',
+          url,
+          'contentType:',
+          contentType,
+          'size:',
+          contentLength,
+          'for tab:',
+          tabId
         );
       }
     }
@@ -364,12 +442,22 @@
         return false;
       }
       if (message.type === 'ALT_KEY_STATE') {
-        isAltKeyPressed = Boolean(message.altKey);
-        lastAltKeyDownTimestamp = isAltKeyPressed ? Date.now() : 0;
+        const tabId = sender && sender.tab ? sender.tab.id : 0;
+        const st = getOrCreateAltState(tabId);
+        st.isAltKeyPressed = Boolean(message.altKey);
+        st.lastAltKeyDownTimestamp = st.isAltKeyPressed ? Date.now() : 0;
+        if (st.isAltKeyPressed && tabId > 0) {
+          lastActiveAltTabId = tabId;
+        }
         return false;
       }
       if (message.type === 'ALT_CLICK_REGISTERED') {
-        lastAltClickTimestamp = message.timestamp || Date.now();
+        const tabId = sender && sender.tab ? sender.tab.id : 0;
+        const st = getOrCreateAltState(tabId);
+        st.lastAltClickTimestamp = message.timestamp || Date.now();
+        if (tabId > 0) {
+          lastActiveAltTabId = tabId;
+        }
         return false;
       }
       if (message.type === 'GET_STATUS') {
@@ -389,30 +477,52 @@
       if (message.type === 'CAPTURE_VIDEO_ELEMENT') {
         (async () => {
           try {
-            const tabId = sender && sender.tab ? sender.tab.id : null;
-            const pageUrl = message.pageUrl || (sender && sender.tab ? sender.tab.url : '') || '';
+            const tabId =
+              message.tabId || (sender && sender.tab ? sender.tab.id : null);
+            // Prefer top-level tab URL/title for embedded iframes so yt-dlp & filenames reflect the host page
+            const tabUrl = sender && sender.tab && sender.tab.url ? sender.tab.url : '';
+            const pageUrl = message.directStream
+              ? (message.pageUrl || tabUrl || '')
+              : (tabUrl || message.pageUrl || '');
+            const cookieStoreId =
+              message.cookieStoreId || (sender && sender.tab ? sender.tab.cookieStoreId : undefined);
             const tabMedia = mediaRegistry && tabId ? mediaRegistry.getTabMedia(tabId) : [];
 
             let target = null;
-            if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.resolveMediaTargetForVideo) {
-              target = FluxaMediaSniffer.resolveMediaTargetForVideo(
-                { src: message.url || message.videoSrc },
-                tabMedia,
-                pageUrl
-              );
-            }
+            if (message.directStream && message.url && !message.url.startsWith('blob:')) {
+              // User explicitly picked a specific stream in the extension popup
+              const mType =
+                message.mediaType ||
+                (typeof FluxaMediaSniffer !== 'undefined'
+                  ? FluxaMediaSniffer.classifyMediaType(message.url, message.contentType)
+                  : 'direct');
+              target = {
+                url: message.url,
+                mediaType: mType,
+                contentType: message.contentType || '',
+                source: 'popup_direct',
+              };
+            } else {
+              if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.resolveMediaTargetForVideo) {
+                target = FluxaMediaSniffer.resolveMediaTargetForVideo(
+                  { src: message.url || message.videoSrc, contentType: message.contentType },
+                  tabMedia,
+                  pageUrl
+                );
+              }
 
-            if ((!target || target.error === 'no_stream_detected') && pageUrl) {
-              const isYtdlp =
-                typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.isYtdlpSupportedPage
-                  ? FluxaMediaSniffer.isYtdlpSupportedPage(pageUrl)
-                  : false;
-              if (isYtdlp) {
-                target = {
-                  url: pageUrl,
-                  mediaType: 'ytdlp',
-                  source: 'ytdlp_page',
-                };
+              if ((!target || target.error === 'no_stream_detected') && pageUrl) {
+                const isYtdlp =
+                  typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.isYtdlpSupportedPage
+                    ? FluxaMediaSniffer.isYtdlpSupportedPage(pageUrl)
+                    : false;
+                if (isYtdlp) {
+                  target = {
+                    url: pageUrl,
+                    mediaType: 'ytdlp',
+                    source: 'ytdlp_page',
+                  };
+                }
               }
             }
 
@@ -437,22 +547,33 @@
 
             const cookieHeader = await getCookiesForUrl(
               targetUrl,
-              sender && sender.tab ? sender.tab.cookieStoreId : undefined,
-              pageUrl || (sender && sender.tab ? sender.tab.url : undefined)
+              cookieStoreId,
+              pageUrl || tabUrl || undefined
             );
 
+            const effectiveTitle =
+              message.title || (sender && sender.tab && sender.tab.title) || '';
+            const inferredExt =
+              typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.inferExtensionFromMedia
+                ? FluxaMediaSniffer.inferExtensionFromMedia(
+                    targetUrl,
+                    (target && target.contentType) || message.contentType,
+                    target && target.mediaType
+                  )
+                : '.mp4';
+
             let filename;
-            if (message.title) {
+            if (effectiveTitle) {
               if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.sanitizeCapturedFilename) {
-                filename = FluxaMediaSniffer.sanitizeCapturedFilename(message.title, '.mp4');
+                filename = FluxaMediaSniffer.sanitizeCapturedFilename(effectiveTitle, inferredExt);
               } else {
-                let clean = message.title
+                let clean = effectiveTitle
                   .replace(/[\x00-\x1f\x7f\r\n]+/g, ' ')
                   .replace(/[\\/:*?"<>|]/g, '_')
                   .replace(/\.{2,}/g, '_')
                   .trim();
-                clean = clean.slice(0, 116).replace(/[\s._]+$/, '');
-                filename = clean ? `${clean}.mp4` : undefined;
+                clean = clean.slice(0, 120 - inferredExt.length).replace(/[\s._]+$/, '');
+                filename = clean ? `${clean}${inferredExt}` : undefined;
               }
             }
 
@@ -465,7 +586,10 @@
               user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Mozilla/5.0 Fluxa/1.0',
               show_dialog: true,
               auto_start: false,
-              media_type: target && target.mediaType !== 'page_fallback' ? target.mediaType : undefined,
+              media_type:
+                target && target.mediaType && target.mediaType !== 'page_fallback' && target.mediaType !== 'direct'
+                  ? target.mediaType
+                  : undefined,
             });
 
             sendResponse(res);
@@ -482,6 +606,26 @@
 
   const tabUrls = new Map();
 
+  // Seed existing open tabs on extension startup so the very first navigation clears stale media properly.
+  if (api && api.tabs && api.tabs.query) {
+    try {
+      const seedTabs = (tabs) => {
+        if (Array.isArray(tabs)) {
+          tabs.forEach((t) => {
+            if (t && t.id && t.url) {
+              tabUrls.set(t.id, t.url);
+            }
+          });
+        }
+      };
+      if (typeof browser !== 'undefined' && browser && browser.tabs && browser.tabs.query) {
+        Promise.resolve(browser.tabs.query({})).then(seedTabs).catch(() => {});
+      } else {
+        api.tabs.query({}, seedTabs);
+      }
+    } catch (e) {}
+  }
+
   if (api && api.tabs && api.tabs.onUpdated) {
     api.tabs.onUpdated.addListener((tabId, changeInfo) => {
       if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.handleTabUpdated) {
@@ -495,6 +639,7 @@
   if (api && api.tabs && api.tabs.onRemoved) {
     api.tabs.onRemoved.addListener((tabId) => {
       tabUrls.delete(tabId);
+      altStateByTab.delete(tabId);
       if (mediaRegistry) {
         console.debug('[Fluxa Sniffer] Tab closed: clearing tab media for tab', tabId);
         mediaRegistry.clearTab(tabId);
@@ -503,143 +648,113 @@
   }
 
   if (api && api.tabs && api.tabs.onActivated) {
-    api.tabs.onActivated.addListener(() => {
-      isAltKeyPressed = false;
-      lastAltKeyDownTimestamp = 0;
+    api.tabs.onActivated.addListener((activeInfo) => {
+      resetAllAltKeysPressed();
+      if (activeInfo && activeInfo.tabId) {
+        lastActiveAltTabId = activeInfo.tabId;
+      }
     });
   }
   if (api && api.windows && api.windows.onFocusChanged) {
     api.windows.onFocusChanged.addListener(() => {
-      isAltKeyPressed = false;
-      lastAltKeyDownTimestamp = 0;
+      resetAllAltKeysPressed();
     });
   }
 
-  if (api && api.webRequest && api.webRequest.onBeforeRequest) {
-    api.webRequest.onBeforeRequest.addListener(
-      (details) => {
-        handleSniffedRequest(
-          details.url,
-          '',
-          details.tabId,
-          details.initiator || details.documentUrl || ''
-        );
-      },
-      { urls: ['<all_urls>'] }
-    );
-  }
-
+  // Sniff media strictly from successful GET response headers (200..299, http/https only)
   if (api && api.webRequest && api.webRequest.onHeadersReceived) {
     api.webRequest.onHeadersReceived.addListener(
       (details) => {
+        if (!details || details.tabId <= 0) return;
+        if (details.method && details.method.toUpperCase() !== 'GET') return;
+        if (
+          typeof details.statusCode === 'number' &&
+          (details.statusCode < 200 || details.statusCode >= 300)
+        ) {
+          return;
+        }
+        if (
+          !details.url ||
+          (!details.url.startsWith('http://') && !details.url.startsWith('https://'))
+        ) {
+          return;
+        }
         let contentType = '';
+        let contentLength;
         if (details.responseHeaders) {
-          const ctHeader = details.responseHeaders.find(
-            (h) => h.name.toLowerCase() === 'content-type'
-          );
-          if (ctHeader && ctHeader.value) {
-            contentType = ctHeader.value;
+          for (let i = 0; i < details.responseHeaders.length; i++) {
+            const h = details.responseHeaders[i];
+            if (!h || !h.name || !h.value) continue;
+            const lowerName = h.name.toLowerCase();
+            if (lowerName === 'content-type') {
+              contentType = h.value;
+            } else if (lowerName === 'content-length') {
+              const parsedLen = parseInt(h.value, 10);
+              if (!Number.isNaN(parsedLen) && parsedLen > 0) {
+                contentLength = parsedLen;
+              }
+            }
           }
         }
         handleSniffedRequest(
           details.url,
           contentType,
           details.tabId,
-          details.initiator || details.documentUrl || ''
+          details.initiator || details.documentUrl || '',
+          contentLength
         );
       },
-      { urls: ['<all_urls>'] },
+      { urls: ['http://*/*', 'https://*/*'] },
       ['responseHeaders']
     );
   }
 
   if (api && api.downloads && api.downloads.onCreated) {
     api.downloads.onCreated.addListener(async (downloadItem) => {
-      const settings = await getExtensionSettings();
       const autoCapGlobal =
         (typeof window !== 'undefined' && window.FluxaAutoCapture) ||
         (root && root.FluxaAutoCapture);
 
-      const altState = {
-        isAltKeyPressed,
-        lastAltKeyDownTimestamp,
-        lastAltClickTimestamp,
-        now: Date.now(),
-      };
-
-      const altHeld =
-        autoCapGlobal && autoCapGlobal.isAltBypassActive
-          ? autoCapGlobal.isAltBypassActive(altState)
-          : (isAltKeyPressed && Date.now() - lastAltKeyDownTimestamp < 3000) ||
-            Date.now() - lastAltClickTimestamp < 2000;
-
-      if (isAltKeyPressed && Date.now() - lastAltKeyDownTimestamp >= 3000) {
-        isAltKeyPressed = false;
-        lastAltKeyDownTimestamp = 0;
-      }
-
-      const captureOpts = {
-        enabled: settings.autoCaptureEnabled,
-        minSizeBytes: settings.minSizeBytes,
-        capturedExtensions: settings.capturedExtensions,
-        excludedDomains: settings.excludedDomains,
-        altKeyHeld: altHeld,
-      };
-
-      const shouldCapture = autoCapGlobal
-        ? autoCapGlobal.shouldCaptureDownload(downloadItem, captureOpts)
-        : false;
-
-      if (!shouldCapture) {
-        return;
-      }
-
-      console.debug('[Fluxa AutoCapture] Intercepting download:', downloadItem.id, downloadItem.url);
-
-      const cookieHeader = await getCookiesForUrl(
-        downloadItem.url,
-        downloadItem.cookieStoreId,
-        downloadItem.referrer || undefined
-      );
-
-      let fileName = downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : undefined;
-      if (fileName && fileName.toLowerCase().endsWith('.part')) {
-        fileName = fileName.slice(0, -5);
-      }
-
-      const fileSize =
-        typeof downloadItem.fileSize === 'number' && downloadItem.fileSize > 0
-          ? downloadItem.fileSize
-          : typeof downloadItem.totalBytes === 'number' && downloadItem.totalBytes > 0
-            ? downloadItem.totalBytes
-            : undefined;
-
-      const showDialog = settings.showDialogOnCapture !== false;
-      const payload = {
-        type: 'add_download',
-        url: downloadItem.url,
-        filename: fileName || undefined,
-        referrer: downloadItem.referrer || undefined,
-        cookies: cookieHeader || undefined,
-        user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Mozilla/5.0 Fluxa/1.0',
-        size: fileSize,
-        content_type: downloadItem.mime || downloadItem.mimeType || undefined,
-        show_dialog: showDialog,
-        auto_start: !showDialog,
-      };
-
-      const res = await sendNativeHostMessage(payload);
-
-      if (res && res.ok) {
-        console.debug('[Fluxa AutoCapture] Successfully handed off to Fluxa; cancelling browser download:', downloadItem.id);
-        try {
-          await api.downloads.cancel(downloadItem.id);
-          await api.downloads.erase({ id: downloadItem.id });
-        } catch (err) {
-          // Ignored if download already finished or cancelled
+      const now = Date.now();
+      const checkTabAlt = (st) => {
+        if (!st) return false;
+        const payload = {
+          isAltKeyPressed: st.isAltKeyPressed,
+          lastAltKeyDownTimestamp: st.lastAltKeyDownTimestamp,
+          lastAltClickTimestamp: st.lastAltClickTimestamp,
+          now,
+          clickWindowMs: 5000,
+        };
+        const active =
+          autoCapGlobal && autoCapGlobal.isAltBypassActive
+            ? autoCapGlobal.isAltBypassActive(payload)
+            : (st.isAltKeyPressed && now - st.lastAltKeyDownTimestamp < 3000) ||
+              now - st.lastAltClickTimestamp < 5000;
+        if (st.isAltKeyPressed && now - st.lastAltKeyDownTimestamp >= 3000) {
+          st.isAltKeyPressed = false;
+          st.lastAltKeyDownTimestamp = 0;
         }
-      } else {
-        console.warn('[Fluxa AutoCapture] Native host was unreachable or rejected capture; falling back to native browser download.', res);
+        return active;
+      };
+
+      const isAltHeld = () => {
+        const activeSt = altStateByTab.get(lastActiveAltTabId);
+        if (checkTabAlt(activeSt)) return true;
+        const fallbackSt = altStateByTab.get(0);
+        return checkTabAlt(fallbackSt);
+      };
+
+      if (autoCapGlobal && autoCapGlobal.handleDownloadCreated) {
+        await autoCapGlobal.handleDownloadCreated(downloadItem, {
+          getSettings: getExtensionSettings,
+          getCookies: getCookiesForUrl,
+          sendNativeMessage: sendNativeHostMessage,
+          pauseDownload: (id) => callDownloadsApi('pause', id),
+          resumeDownload: (id) => callDownloadsApi('resume', id),
+          cancelDownload: (id) => callDownloadsApi('cancel', id),
+          eraseDownload: (q) => callDownloadsApi('erase', q),
+          isAltHeld,
+        });
       }
     });
   }
@@ -654,8 +769,8 @@
 
   if (api && api.contextMenus && api.contextMenus.onClicked) {
     api.contextMenus.onClicked.addListener(async (info, tab) => {
-      if (info.menuItemId === 'fluxa-download-link' || info.menuItemId === 'fluxa-download-media') {
-        const targetUrl = info.linkUrl || info.srcUrl;
+      if (info.menuItemId === 'fluxa-download-link') {
+        const targetUrl = info.linkUrl;
         if (!targetUrl) return;
 
         const cookieHeader = await getCookiesForUrl(
@@ -671,27 +786,113 @@
           cookies: cookieHeader || undefined,
           user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Mozilla/5.0 Fluxa/1.0',
           show_dialog: true,
+          auto_start: false,
+        });
+      } else if (info.menuItemId === 'fluxa-download-media') {
+        let targetUrl = info.srcUrl || info.linkUrl || '';
+        let mediaType;
+        if (targetUrl.startsWith('blob:') && tab && tab.id) {
+          const tabMedia = mediaRegistry ? mediaRegistry.getTabMedia(tab.id) : [];
+          if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.resolveMediaTargetForVideo) {
+            const resolved = FluxaMediaSniffer.resolveMediaTargetForVideo(
+              { src: targetUrl },
+              tabMedia,
+              tab.url || ''
+            );
+            if (resolved && resolved.url && !resolved.url.startsWith('blob:')) {
+              targetUrl = resolved.url;
+              mediaType = resolved.mediaType !== 'direct' ? resolved.mediaType : undefined;
+            } else {
+              return;
+            }
+          } else {
+            return;
+          }
+        }
+        if (!targetUrl || targetUrl.startsWith('blob:')) return;
+
+        const cookieHeader = await getCookiesForUrl(
+          targetUrl,
+          tab ? tab.cookieStoreId : undefined,
+          tab ? tab.url : undefined
+        );
+
+        await sendNativeHostMessage({
+          type: 'add_download',
+          url: targetUrl,
+          referrer: tab ? tab.url : undefined,
+          cookies: cookieHeader || undefined,
+          user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Mozilla/5.0 Fluxa/1.0',
+          show_dialog: true,
+          auto_start: false,
+          media_type: mediaType,
         });
       } else if (info.menuItemId === 'fluxa-download-page') {
         if (!tab || !tab.id) return;
 
         try {
-          const results = await api.tabs.executeScript(tab.id, {
-            code: "Array.from(document.querySelectorAll('a[href]')).map(a => a.href).filter(h => h.startsWith('http://') || h.startsWith('https://'))",
-          });
+          // Scrape links inside current text selection if non-collapsed, otherwise all page links
+          const scrapeCode = `(() => {
+            const sel = window.getSelection && window.getSelection();
+            let anchors = [];
+            if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+              const seen = new Set();
+              const allLinks = document.querySelectorAll('a[href]');
+              for (let i = 0; i < sel.rangeCount; i++) {
+                const range = sel.getRangeAt(i);
+                for (let j = 0; j < allLinks.length; j++) {
+                  const a = allLinks[j];
+                  try {
+                    if (range.intersectsNode(a) && !seen.has(a.href)) {
+                      seen.add(a.href);
+                      anchors.push(a.href);
+                    }
+                  } catch (e) {}
+                }
+              }
+            }
+            if (anchors.length === 0) {
+              anchors = Array.from(document.querySelectorAll('a[href]')).map(a => a.href);
+            }
+            return anchors.filter(h => h && (h.startsWith('http://') || h.startsWith('https://')));
+          })()`;
 
-          const urls = results && results[0] ? Array.from(new Set(results[0])) : [];
-          if (urls.length === 0) return;
+          const results = await api.tabs.executeScript(tab.id, { code: scrapeCode });
+          const allUrls = results && results[0] ? Array.from(new Set(results[0])).slice(0, 500) : [];
+          if (allUrls.length === 0) return;
 
-          const cookieHeader = await getCookiesForUrl(tab.url, tab.cookieStoreId, tab.url);
+          // Split same-site URLs (eligible for tab cookies) from cross-site URLs (no first-party cookies)
+          const sameSiteUrls = [];
+          const crossSiteUrls = [];
+          for (let i = 0; i < allUrls.length; i++) {
+            const u = allUrls[i];
+            if (tab.url && isSameSiteOrParentDomain(u, tab.url)) {
+              sameSiteUrls.push(u);
+            } else {
+              crossSiteUrls.push(u);
+            }
+          }
 
-          await sendNativeHostMessage({
-            type: 'batch_add_downloads',
-            urls: urls.slice(0, 500),
-            referrer: tab.url,
-            cookies: cookieHeader || undefined,
-            page_url: tab.url,
-          });
+          if (sameSiteUrls.length > 0) {
+            const cookieHeader = await getCookiesForUrl(tab.url, tab.cookieStoreId, tab.url);
+            await sendNativeHostMessage({
+              type: 'batch_add_downloads',
+              urls: sameSiteUrls,
+              referrer: tab.url,
+              cookies: cookieHeader || undefined,
+              page_url: tab.url,
+            });
+          }
+
+          if (crossSiteUrls.length > 0) {
+            await sendNativeHostMessage({
+              type: 'batch_add_downloads',
+              urls: crossSiteUrls,
+              referrer: tab.url,
+              cookies: undefined,
+              page_url: tab.url,
+            });
+          }
         } catch (err) {
           console.warn('[Fluxa] Error gathering page links for batch download:', err);
         }

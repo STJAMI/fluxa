@@ -10,17 +10,17 @@
     <!-- Header -->
     <header class="popup-header">
       <div class="brand">
-        <img src="../icons/icon-32.png" alt="Fluxa" class="brand-icon">
+        <img src="../icons/icon-32.png" alt="Fluxa" class="brand-icon" width="22" height="22">
         <span class="brand-name">Fluxa</span>
       </div>
-      <div id="status-badge" class="status-badge checking">
-        <span class="status-dot"></span>
+      <div id="status-badge" class="status-badge checking" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
         <span id="status-text">Checking...</span>
       </div>
     </header>
 
     <!-- Detected Media on this Tab -->
-    <section class="section">
+    <section class="section" aria-label="Detected media on active tab">
       <div class="section-title">
         <span>Detected Media (Active Tab)</span>
         <span id="media-count" class="badge-count">0</span>
@@ -31,7 +31,7 @@
     </section>
 
     <!-- Auto-Capture & Preferences -->
-    <section class="section settings-section">
+    <section class="section settings-section" aria-label="Extension preferences">
       <div class="section-title">Preferences</div>
 
       <label class="toggle-row">
@@ -49,21 +49,21 @@
         <input type="checkbox" id="toggle-video-button" class="toggle-checkbox" checked>
       </label>
 
-      <label class="toggle-row">
+      <label class="toggle-row" id="exclude-site-row">
         <span class="toggle-label" id="exclude-site-label">Exclude this site</span>
         <input type="checkbox" id="toggle-exclude-site" class="toggle-checkbox">
       </label>
 
       <div class="input-row">
-        <span class="input-label">Min Size (MB)</span>
+        <label for="input-min-size" class="input-label">Min Size (MB)</label>
         <input type="number" id="input-min-size" class="number-input" min="0" max="10000" step="1" value="1">
       </div>
     </section>
 
     <!-- Footer Links -->
     <footer class="popup-footer">
-      <span class="version-label">Fluxa v1.0.0</span>
-      <span id="open-desktop-app" class="footer-action">Open Desktop App</span>
+      <span id="version-label" class="version-label">Fluxa v1.0.0</span>
+      <button type="button" id="open-desktop-app" class="footer-action">Open Desktop App</button>
     </footer>
   </div>
 

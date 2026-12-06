@@ -11,21 +11,57 @@
     '.mp3', '.flac', '.wav', '.ogg', '.m4a', '.aac',
   ];
 
+  // Note: .m4a is intentionally NOT listed here so standalone M4A audio files are never suppressed.
   var CHUNK_PATTERNS = [
     /\.ts(\?|$)/i,
     /\.m4s(\?|$)/i,
-    /\.m4a(\?|$)/i,
     /seg-\d+/i,
     /fragment-\d+/i,
     /chunk-\d+/i,
     /slice-\d+/i,
   ];
 
+  var SIGNED_CDN_PARAMS = [
+    'signature',
+    'sig',
+    'x-amz-signature',
+    'policy',
+    'token',
+    'hmac',
+    'hdnts',
+    'hash',
+    'key-pair-id',
+    'auth',
+  ];
+
+  function safeDecodeURIComponent(str) {
+    if (typeof str !== 'string') return '';
+    try {
+      return decodeURIComponent(str);
+    } catch (e) {
+      return str;
+    }
+  }
+
   function matchesDomain(host, domain) {
     if (!host || !domain) return false;
     var h = host.toLowerCase();
     var d = domain.toLowerCase();
     return h === d || h.endsWith('.' + d);
+  }
+
+  function hasSignedCdnParams(searchParams) {
+    if (!searchParams) return false;
+    var keys = [];
+    searchParams.forEach(function (_v, k) {
+      keys.push(k.toLowerCase());
+    });
+    for (var i = 0; i < keys.length; i++) {
+      if (SIGNED_CDN_PARAMS.indexOf(keys[i]) !== -1) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -50,7 +86,7 @@
       }
 
       // Generic adaptive stream chunks / range queries:
-      // Strip common byte-range, sequence and chunk query parameters
+      // Strip common byte-range, sequence and chunk query parameters for dedupe key only
       var paramsToStrip = ['range', 'rn', 'rbuf', 'sq', 'chunk', 'seg', 'segment', 'part', 'bytes'];
       var searchParams = new URLSearchParams(parsed.search);
       var hasStripped = false;
@@ -75,13 +111,26 @@
   /**
    * Strips byte-range and sequence query parameters from adaptive stream chunk URLs
    * so that downloading the URL fetches the full stream rather than a slice.
+   * Preserves signed CDN URLs (CloudFront/S3/Akamai/etc.) intact so HMAC signatures never break;
+   * YouTube `googlevideo.com/videoplayback` safely drops unsigned range/rn/rbuf/sq params.
    */
   function stripRangeParams(url) {
     if (!url || typeof url !== 'string') return '';
     try {
       var parsed = new URL(url);
-      var paramsToStrip = ['range', 'rn', 'rbuf', 'sq', 'chunk', 'seg', 'segment', 'part'];
+      var host = parsed.hostname.toLowerCase();
+      var pathname = parsed.pathname.toLowerCase();
       var searchParams = new URLSearchParams(parsed.search);
+      var isGoogleVideo =
+        matchesDomain(host, 'googlevideo.com') || pathname.includes('/videoplayback');
+
+      if (!isGoogleVideo && hasSignedCdnParams(searchParams)) {
+        return url;
+      }
+
+      var paramsToStrip = isGoogleVideo
+        ? ['range', 'rn', 'rbuf', 'sq']
+        : ['range', 'rn', 'rbuf', 'sq', 'chunk', 'seg', 'segment', 'part'];
       var stripped = false;
       for (var i = 0; i < paramsToStrip.length; i++) {
         if (searchParams.has(paramsToStrip[i])) {
@@ -109,6 +158,9 @@
     var searchParams = null;
     try {
       var parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return false;
+      }
       pathname = parsed.pathname.toLowerCase();
       searchParams = parsed.searchParams;
     } catch (e) {
@@ -134,7 +186,7 @@
       if (searchParams.has('mime')) {
         var mimeParam = searchParams.get('mime');
         if (mimeParam) {
-          var cleanMime = decodeURIComponent(mimeParam).trim().toLowerCase();
+          var cleanMime = safeDecodeURIComponent(mimeParam).trim().toLowerCase();
           if (cleanMime.startsWith('video/') || cleanMime.startsWith('audio/')) {
             return true;
           }
@@ -187,6 +239,46 @@
     }
 
     return 'direct';
+  }
+
+  /**
+   * Infers the most appropriate filename extension from Content-Type, URL pathname, or mediaType.
+   */
+  function inferExtensionFromMedia(url, contentType, mediaType) {
+    var ct = (contentType || '').split(';')[0].trim().toLowerCase();
+    if (ct === 'video/webm' || ct === 'audio/webm') return '.webm';
+    if (ct === 'video/x-matroska') return '.mkv';
+    if (ct === 'video/quicktime') return '.mov';
+    if (ct === 'audio/mpeg') return '.mp3';
+    if (ct === 'audio/mp4' || ct === 'audio/x-m4a') return '.m4a';
+    if (ct === 'audio/aac') return '.aac';
+    if (ct === 'audio/flac') return '.flac';
+    if (ct === 'audio/ogg' || ct === 'video/ogg') return '.ogg';
+    if (ct === 'audio/wav' || ct === 'audio/x-wav') return '.wav';
+    if (ct === 'video/mp4') return '.mp4';
+
+    if (url) {
+      try {
+        var parsed = new URL(url);
+        var mimeParam = parsed.searchParams.get('mime');
+        if (mimeParam) {
+          var dec = safeDecodeURIComponent(mimeParam).toLowerCase();
+          if (dec.indexOf('webm') !== -1) return '.webm';
+          if (dec.indexOf('audio/mp4') !== -1 || dec.indexOf('m4a') !== -1) return '.m4a';
+          if (dec.indexOf('mp4') !== -1) return '.mp4';
+        }
+        var p = parsed.pathname.toLowerCase();
+        var known = ['.webm', '.mkv', '.mov', '.avi', '.flv', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.wav', '.mp4'];
+        for (var i = 0; i < known.length; i++) {
+          if (p.endsWith(known[i])) return known[i];
+        }
+      } catch (e) {}
+    }
+
+    if (mediaType === 'hls' || mediaType === 'dash' || mediaType === 'ytdlp') {
+      return '.mp4';
+    }
+    return '.mp4';
   }
 
   /**
@@ -250,7 +342,7 @@
         var mime = parsedUrl.searchParams.get('mime') || '';
         var itag = parsedUrl.searchParams.get('itag') || '';
         if (mime) {
-          var decodedMime = decodeURIComponent(mime);
+          var decodedMime = safeDecodeURIComponent(mime);
           var label = 'Video Stream';
           if (decodedMime.includes('video/mp4')) label = 'Video (MP4)';
           else if (decodedMime.includes('video/webm')) label = 'Video (WebM)';
@@ -272,7 +364,7 @@
       title: itemTitle || 'Detected Video',
       mediaType: mediaType,
       contentType: item.contentType,
-      size: item.size || undefined,
+      size: typeof item.size === 'number' && item.size > 0 ? item.size : undefined,
       timestamp: Date.now(),
     };
 
@@ -451,6 +543,7 @@
     stripRangeParams: stripRangeParams,
     isMediaRequest: isMediaRequest,
     classifyMediaType: classifyMediaType,
+    inferExtensionFromMedia: inferExtensionFromMedia,
     TabMediaRegistry: TabMediaRegistry,
     resolveMediaTargetForVideo: resolveMediaTargetForVideo,
     isYtdlpSupportedPage: isYtdlpSupportedPage,
