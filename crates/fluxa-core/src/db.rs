@@ -7,12 +7,39 @@ use std::path::{Path, PathBuf};
 
 use fluxa_common::{
     brand::{APP_NAME, PORTABLE_FLAG_FILE},
-    AppSettings, Category, ChecksumAlgo, ConflictPolicy, DailyStats, DownloadId, DownloadItem,
-    DownloadKind, DownloadStatus, FinishScheduleAction, FluxaError, FluxaResult, ProxyConfig,
-    QueueConfig, ScheduleConfig, SegmentRecord, SegmentView, SiteRule, StreamMode, ThemeMode,
+    AppSettings, AuthCredentials, Category, ChecksumAlgo, ConflictPolicy, DailyStats, DownloadId,
+    DownloadItem, DownloadKind, DownloadStatus, FinishScheduleAction, FluxaError, FluxaResult,
+    ProxyConfig, QueueConfig, ScheduleConfig, SegmentRecord, SegmentView, SiteRule, StreamMode,
+    ThemeMode,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+/// Per-download execution extras persisted alongside a download row (DB schema v3).
+/// Sensitive fields (`proxy.password`, `auth`) are DPAPI-encrypted at rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadExecutionExtras {
+    pub proxy: Option<ProxyConfig>,
+    pub auth: Option<AuthCredentials>,
+    pub ignore_tls_errors: bool,
+    pub audio_only_format: Option<String>,
+    pub subtitle_langs: Option<Vec<String>>,
+    pub selected_file_indices: Option<Vec<usize>>,
+    pub sequential_torrent: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredMediaOptions {
+    #[serde(default)]
+    audio_only_format: Option<String>,
+    #[serde(default)]
+    subtitle_langs: Option<Vec<String>>,
+    #[serde(default)]
+    selected_file_indices: Option<Vec<usize>>,
+    #[serde(default)]
+    sequential_torrent: Option<bool>,
+}
 
 /// Resolves the data directory given an executable parent directory, checking for `portable.flag`.
 pub fn resolve_data_directory_for_exe(exe_dir: &Path) -> (PathBuf, bool) {
@@ -259,7 +286,7 @@ pub fn dpapi_decrypt_from_hex(hex_str: &str) -> Option<String> {
     }
 }
 
-pub const CURRENT_DB_VERSION: u32 = 2;
+pub const CURRENT_DB_VERSION: u32 = 3;
 
 #[derive(Debug)]
 pub struct StorageDb {
@@ -415,7 +442,12 @@ impl StorageDb {
                 notes TEXT NOT NULL DEFAULT '',
                 page_url TEXT,
                 media_type TEXT,
-                media_format_id TEXT
+                media_format_id TEXT,
+                queue_position INTEGER,
+                proxy_json TEXT,
+                auth_enc TEXT,
+                ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
+                media_options_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS segments (
@@ -526,6 +558,35 @@ impl StorageDb {
             if !has_media_format_id {
                 conn.execute_batch("ALTER TABLE downloads ADD COLUMN media_format_id TEXT;")
                     .map_err(|e| FluxaError::Database(e.to_string()))?;
+            }
+        }
+
+        if cur_v < 3 {
+            let v3_columns = [
+                ("queue_position", "ALTER TABLE downloads ADD COLUMN queue_position INTEGER;"),
+                ("proxy_json", "ALTER TABLE downloads ADD COLUMN proxy_json TEXT;"),
+                ("auth_enc", "ALTER TABLE downloads ADD COLUMN auth_enc TEXT;"),
+                (
+                    "ignore_tls_errors",
+                    "ALTER TABLE downloads ADD COLUMN ignore_tls_errors INTEGER NOT NULL DEFAULT 0;",
+                ),
+                (
+                    "media_options_json",
+                    "ALTER TABLE downloads ADD COLUMN media_options_json TEXT;",
+                ),
+            ];
+            for (col_name, alter_sql) in v3_columns {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT count(*) FROM pragma_table_info('downloads') WHERE name = ?1",
+                        params![col_name],
+                        |r| r.get::<_, i64>(0).map(|c| c > 0),
+                    )
+                    .unwrap_or(false);
+                if !exists {
+                    conn.execute_batch(alter_sql)
+                        .map_err(|e| FluxaError::Database(e.to_string()))?;
+                }
             }
         }
 
@@ -905,6 +966,109 @@ impl StorageDb {
         hex_opt.flatten().and_then(|h| dpapi_decrypt_from_hex(&h))
     }
 
+    /// Saves per-download execution extras (proxy, auth, TLS override, media/torrent options)
+    /// in the v3 columns of `downloads`. Sensitive fields are DPAPI-encrypted at rest.
+    pub fn save_download_extras(
+        &self,
+        id: &DownloadId,
+        extras: &DownloadExecutionExtras,
+    ) -> FluxaResult<()> {
+        let proxy_json = match extras.proxy.as_ref() {
+            Some(p) => {
+                let enc = encrypt_proxy_for_db(p)?;
+                Some(serde_json::to_string(&enc).map_err(|e| FluxaError::Database(e.to_string()))?)
+            }
+            None => None,
+        };
+        let auth_enc = match extras.auth.as_ref() {
+            Some(a) => {
+                let raw =
+                    serde_json::to_string(a).map_err(|e| FluxaError::Database(e.to_string()))?;
+                Some(dpapi_encrypt_to_hex(&raw)?)
+            }
+            None => None,
+        };
+        let media_opts = StoredMediaOptions {
+            audio_only_format: extras.audio_only_format.clone(),
+            subtitle_langs: extras.subtitle_langs.clone(),
+            selected_file_indices: extras.selected_file_indices.clone(),
+            sequential_torrent: extras.sequential_torrent,
+        };
+        let media_options_json = if media_opts.audio_only_format.is_none()
+            && media_opts.subtitle_langs.is_none()
+            && media_opts.selected_file_indices.is_none()
+            && media_opts.sequential_torrent.is_none()
+        {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&media_opts)
+                    .map_err(|e| FluxaError::Database(e.to_string()))?,
+            )
+        };
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE downloads
+             SET proxy_json = ?2,
+                 auth_enc = ?3,
+                 ignore_tls_errors = ?4,
+                 media_options_json = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                proxy_json,
+                auth_enc,
+                i64::from(extras.ignore_tls_errors),
+                media_options_json,
+            ],
+        )
+        .map_err(|e| FluxaError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Loads per-download execution extras (decrypting proxy password and auth credentials).
+    pub fn load_download_extras(&self, id: &DownloadId) -> FluxaResult<DownloadExecutionExtras> {
+        type RawExtrasRow = (Option<String>, Option<String>, i64, Option<String>);
+        let conn = self.conn.lock();
+        let row: Option<RawExtrasRow> = conn
+            .query_row(
+                "SELECT proxy_json, auth_enc, COALESCE(ignore_tls_errors, 0), media_options_json
+                 FROM downloads WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| FluxaError::Database(e.to_string()))?;
+
+        let Some((proxy_json, auth_enc, ignore_tls, media_json)) = row else {
+            return Ok(DownloadExecutionExtras::default());
+        };
+
+        let proxy = proxy_json.and_then(|s| {
+            serde_json::from_str::<ProxyConfig>(&s).ok().map(|mut p| {
+                decrypt_proxy_from_db(&mut p);
+                p
+            })
+        });
+        let auth = auth_enc
+            .and_then(|h| dpapi_decrypt_from_hex(&h))
+            .and_then(|raw| serde_json::from_str::<AuthCredentials>(&raw).ok());
+        let media = media_json
+            .and_then(|s| serde_json::from_str::<StoredMediaOptions>(&s).ok())
+            .unwrap_or_default();
+
+        Ok(DownloadExecutionExtras {
+            proxy,
+            auth,
+            ignore_tls_errors: ignore_tls != 0,
+            audio_only_format: media.audio_only_format,
+            subtitle_langs: media.subtitle_langs,
+            selected_file_indices: media.selected_file_indices,
+            sequential_torrent: media.sequential_torrent,
+        })
+    }
+
     pub fn delete_segments(&self, download_id: &DownloadId) -> FluxaResult<()> {
         let conn = self.conn.lock();
         conn.execute(
@@ -980,97 +1144,80 @@ impl StorageDb {
         Ok(out)
     }
 
-    pub fn list_downloads(&self) -> FluxaResult<Vec<DownloadItem>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                r#"
-                SELECT id, url, final_url, mirrors_json, file_name, dir, size, downloaded,
-                       status, kind, mode, category_id, queue_id, max_connections, speed_limit_bps,
-                       created_at, completed_at, referer, user_agent, headers_json,
-                       etag, last_modified, checksum_algo, checksum, computed_checksum, error,
-                       post_action_json, tags_json, rating, notes, page_url, media_type, media_format_id
-                FROM downloads
-                ORDER BY created_at DESC
-                "#,
-            )
-            .map_err(|e| FluxaError::Database(e.to_string()))?;
+    const DOWNLOAD_SELECT_COLS: &'static str = r#"
+        id, url, final_url, mirrors_json, file_name, dir, size, downloaded,
+        status, kind, mode, category_id, queue_id, max_connections, speed_limit_bps,
+        created_at, completed_at, referer, user_agent, headers_json,
+        etag, last_modified, checksum_algo, checksum, computed_checksum, error,
+        post_action_json, tags_json, rating, notes, page_url, media_type, media_format_id
+    "#;
 
-        let rows = stmt
-            .query_map([], |r| {
-                let id: String = r.get(0)?;
-                let mirrors_s: String = r.get(3)?;
-                let headers_s: String = r.get(19)?;
-                let post_s: String = r.get(26)?;
-                let tags_s: String = r.get(27)?;
-                let mode_s: String = r.get(10)?;
-                let mode = match mode_s.as_str() {
-                    "single" => StreamMode::Single,
-                    "chunked" => StreamMode::Chunked,
-                    _ => StreamMode::Segmented,
-                };
-                let algo_s: Option<String> = r.get(22)?;
-                let raw_final_url: Option<String> = r.get(2)?;
-                let dec_mirrors: Vec<String> = serde_json::from_str::<Vec<String>>(&mirrors_s)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|m| decrypt_url_password_from_db(&m))
-                    .collect();
-                Ok(DownloadItem {
-                    id,
-                    url: decrypt_url_password_from_db(&r.get::<_, String>(1)?),
-                    final_url: raw_final_url.map(|u| decrypt_url_password_from_db(&u)),
-                    mirrors: dec_mirrors,
-                    file_name: r.get(4)?,
-                    dir: r.get(5)?,
-                    size: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                    downloaded: r.get::<_, i64>(7)? as u64,
-                    status: DownloadStatus::from_db(&r.get::<_, String>(8)?),
-                    kind: DownloadKind::from_db(&r.get::<_, String>(9)?),
-                    mode,
-                    category_id: r.get(11)?,
-                    queue_id: r.get(12)?,
-                    max_connections: r.get::<_, i64>(13)? as u8,
-                    speed_limit_bps: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
-                    speed_bps: 0,
-                    eta_secs: None,
-                    created_at: r.get(15)?,
-                    completed_at: r.get(16)?,
-                    referer: r.get(17)?,
-                    user_agent: r.get(18)?,
-                    headers: decrypt_headers_from_db(
-                        serde_json::from_str::<BTreeMap<String, String>>(&headers_s)
-                            .unwrap_or_default(),
-                    ),
-                    etag: r.get(20)?,
-                    last_modified: r.get(21)?,
-                    checksum_algo: algo_s.as_deref().and_then(ChecksumAlgo::from_db),
-                    expected_checksum: r.get(23)?,
-                    computed_checksum: r.get(24)?,
-                    error: r.get(25)?,
-                    segments: Vec::new(),
-                    post_action: serde_json::from_str(&post_s).unwrap_or_default(),
-                    tags: serde_json::from_str(&tags_s).unwrap_or_default(),
-                    rating: r.get::<_, i64>(28)? as u8,
-                    notes: r.get(29)?,
-                    page_url: r.get(30)?,
-                    revision: 0,
-                    media_type: r.get(31)?,
-                    media_format_id: r.get(32)?,
-                    upload_speed_bps: None,
-                    peers: None,
-                })
-            })
-            .map_err(|e| FluxaError::Database(e.to_string()))?;
+    fn row_to_download_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadItem> {
+        let id: String = r.get(0)?;
+        let mirrors_s: String = r.get(3)?;
+        let headers_s: String = r.get(19)?;
+        let post_s: String = r.get(26)?;
+        let tags_s: String = r.get(27)?;
+        let mode_s: String = r.get(10)?;
+        let mode = match mode_s.as_str() {
+            "single" => StreamMode::Single,
+            "chunked" => StreamMode::Chunked,
+            _ => StreamMode::Segmented,
+        };
+        let algo_s: Option<String> = r.get(22)?;
+        let raw_final_url: Option<String> = r.get(2)?;
+        let dec_mirrors: Vec<String> = serde_json::from_str::<Vec<String>>(&mirrors_s)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| decrypt_url_password_from_db(&m))
+            .collect();
+        Ok(DownloadItem {
+            id,
+            url: decrypt_url_password_from_db(&r.get::<_, String>(1)?),
+            final_url: raw_final_url.map(|u| decrypt_url_password_from_db(&u)),
+            mirrors: dec_mirrors,
+            file_name: r.get(4)?,
+            dir: r.get(5)?,
+            size: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+            downloaded: r.get::<_, i64>(7)? as u64,
+            status: DownloadStatus::from_db(&r.get::<_, String>(8)?),
+            kind: DownloadKind::from_db(&r.get::<_, String>(9)?),
+            mode,
+            category_id: r.get(11)?,
+            queue_id: r.get(12)?,
+            max_connections: r.get::<_, i64>(13)? as u8,
+            speed_limit_bps: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+            speed_bps: 0,
+            eta_secs: None,
+            created_at: r.get(15)?,
+            completed_at: r.get(16)?,
+            referer: r.get(17)?,
+            user_agent: r.get(18)?,
+            headers: decrypt_headers_from_db(
+                serde_json::from_str::<BTreeMap<String, String>>(&headers_s).unwrap_or_default(),
+            ),
+            etag: r.get(20)?,
+            last_modified: r.get(21)?,
+            checksum_algo: algo_s.as_deref().and_then(ChecksumAlgo::from_db),
+            expected_checksum: r.get(23)?,
+            computed_checksum: r.get(24)?,
+            error: r.get(25)?,
+            segments: Vec::new(),
+            post_action: serde_json::from_str(&post_s).unwrap_or_default(),
+            tags: serde_json::from_str(&tags_s).unwrap_or_default(),
+            rating: r.get::<_, i64>(28)? as u8,
+            notes: r.get(29)?,
+            page_url: r.get(30)?,
+            revision: 0,
+            media_type: r.get(31)?,
+            media_format_id: r.get(32)?,
+            upload_speed_bps: None,
+            peers: None,
+        })
+    }
 
-        let mut items = Vec::new();
-        for row in rows {
-            items.push(row.map_err(|e| FluxaError::Database(e.to_string()))?);
-        }
-        drop(stmt);
-        drop(conn);
-
-        for item in &mut items {
+    fn populate_segments(&self, items: &mut [DownloadItem]) {
+        for item in items {
             if let Ok(segs) = self.load_segments(&item.id) {
                 item.segments = segs
                     .into_iter()
@@ -1085,6 +1232,86 @@ impl StorageDb {
                     .collect();
             }
         }
+    }
+
+    /// Fast indexed primary-key lookup returning only `(queue_id, created_at)` without
+    /// scanning the table or decrypting headers/URLs.
+    pub fn get_download_queue_and_created_at(
+        &self,
+        id: &DownloadId,
+    ) -> FluxaResult<Option<(Option<String>, i64)>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT queue_id, created_at FROM downloads WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| FluxaError::Database(e.to_string()))
+    }
+
+    /// Targeted primary-key lookup for a single download (plus its persisted segments).
+    pub fn get_download(&self, id: &DownloadId) -> FluxaResult<Option<DownloadItem>> {
+        let sql = format!("SELECT {} FROM downloads WHERE id = ?1", Self::DOWNLOAD_SELECT_COLS);
+        let item_opt = {
+            let conn = self.conn.lock();
+            conn.query_row(&sql, params![id], Self::row_to_download_item)
+                .optional()
+                .map_err(|e| FluxaError::Database(e.to_string()))?
+        };
+        let mut item = match item_opt {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        self.populate_segments(std::slice::from_mut(&mut item));
+        Ok(Some(item))
+    }
+
+    /// Lists downloads belonging to `queue_id` in strict FIFO execution order:
+    /// explicit `queue_position ASC` first (from `ReorderQueue`), then `created_at ASC`.
+    pub fn list_downloads_for_queue_fifo(&self, queue_id: &str) -> FluxaResult<Vec<DownloadItem>> {
+        let sql = format!(
+            "SELECT {} FROM downloads WHERE queue_id = ?1 ORDER BY COALESCE(queue_position, 2147483647) ASC, created_at ASC",
+            Self::DOWNLOAD_SELECT_COLS
+        );
+        let mut items = {
+            let conn = self.conn.lock();
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| FluxaError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![queue_id], Self::row_to_download_item)
+                .map_err(|e| FluxaError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| FluxaError::Database(e.to_string()))?);
+            }
+            out
+        };
+        self.populate_segments(&mut items);
+        Ok(items)
+    }
+
+    pub fn list_downloads(&self) -> FluxaResult<Vec<DownloadItem>> {
+        let sql = format!(
+            "SELECT {} FROM downloads ORDER BY created_at DESC",
+            Self::DOWNLOAD_SELECT_COLS
+        );
+        let mut items = {
+            let conn = self.conn.lock();
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| FluxaError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], Self::row_to_download_item)
+                .map_err(|e| FluxaError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| FluxaError::Database(e.to_string()))?);
+            }
+            out
+        };
+        self.populate_segments(&mut items);
         Ok(items)
     }
 
@@ -1152,7 +1379,17 @@ impl StorageDb {
     }
 
     pub fn delete_category(&self, id: &str) -> FluxaResult<()> {
+        if id == "other" {
+            return Err(FluxaError::Protocol(
+                "Default 'other' category cannot be deleted".into(),
+            ));
+        }
         let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE downloads SET category_id = 'other' WHERE category_id = ?1",
+            params![id],
+        )
+        .map_err(|e| FluxaError::Database(e.to_string()))?;
         conn.execute("DELETE FROM categories WHERE id = ?1", params![id])
             .map_err(|e| FluxaError::Database(e.to_string()))?;
         Ok(())
@@ -1221,7 +1458,7 @@ impl StorageDb {
     pub fn move_download_to_queue(&self, id: &DownloadId, queue_id: &str) -> FluxaResult<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE downloads SET queue_id = ?1 WHERE id = ?2",
+            "UPDATE downloads SET queue_id = ?1, queue_position = NULL WHERE id = ?2",
             params![queue_id, id],
         )
         .map_err(|e| FluxaError::Database(e.to_string()))?;
@@ -1229,16 +1466,19 @@ impl StorageDb {
     }
 
     pub fn reorder_queue(&self, queue_id: &str, ordered_ids: &[DownloadId]) -> FluxaResult<()> {
-        let conn = self.conn.lock();
-        let now = chrono::Utc::now().timestamp();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| FluxaError::Database(e.to_string()))?;
         for (idx, id) in ordered_ids.iter().enumerate() {
-            let fake_ts = now + (ordered_ids.len().saturating_sub(idx)) as i64 * 10;
-            conn.execute(
-                "UPDATE downloads SET created_at = ?1 WHERE id = ?2 AND queue_id = ?3",
-                params![fake_ts, id, queue_id],
+            tx.execute(
+                "UPDATE downloads SET queue_position = ?1 WHERE id = ?2 AND queue_id = ?3",
+                params![idx as i64, id, queue_id],
             )
             .map_err(|e| FluxaError::Database(e.to_string()))?;
         }
+        tx.commit()
+            .map_err(|e| FluxaError::Database(e.to_string()))?;
         Ok(())
     }
 
@@ -1308,6 +1548,11 @@ impl StorageDb {
 
     pub fn delete_schedule(&self, id: &str) -> FluxaResult<()> {
         let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE queues SET schedule_id = NULL WHERE schedule_id = ?1",
+            params![id],
+        )
+        .map_err(|e| FluxaError::Database(e.to_string()))?;
         conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])
             .map_err(|e| FluxaError::Database(e.to_string()))?;
         Ok(())
@@ -1411,6 +1656,26 @@ impl StorageDb {
                 bytes_down_delta as i64,
                 bytes_up_delta as i64,
                 completed_delta as i64
+            ],
+        )
+        .map_err(|e| FluxaError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_daily_stats(&self, stat: &DailyStats) -> FluxaResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO stats_daily (date, bytes_down, bytes_up, downloads_count)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(date) DO UPDATE SET
+               bytes_down = excluded.bytes_down,
+               bytes_up = excluded.bytes_up,
+               downloads_count = excluded.downloads_count",
+            params![
+                stat.date,
+                stat.bytes_down as i64,
+                stat.bytes_up as i64,
+                stat.downloads_count as i64,
             ],
         )
         .map_err(|e| FluxaError::Database(e.to_string()))?;
@@ -1636,9 +1901,9 @@ mod tests {
         // 2. Open via StorageDb::open
         let db = StorageDb::open(&db_path).expect("v1 DB must open and upgrade in-place");
 
-        // 3. Verify user_version was bumped to 2
+        // 3. Verify user_version was bumped to CURRENT_DB_VERSION (3)
         let uv: u32 = db.conn.lock().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(uv, 2, "user_version must be bumped to 2");
+        assert_eq!(uv, CURRENT_DB_VERSION, "user_version must be bumped to CURRENT_DB_VERSION");
 
         // 4. Verify no .legacy- backup was created
         let backup_exists = std::fs::read_dir(dir.path())

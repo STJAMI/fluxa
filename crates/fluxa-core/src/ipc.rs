@@ -119,13 +119,33 @@ pub fn get_firefox_native_host_status(
     let mut valid = false;
     let mut registered = false;
 
+    fn norm_win_cmp(p: &Path) -> String {
+        let s = crate::post_actions::normalize_windows_launch_path(p);
+        let mut s = s.replace('/', "\\");
+        while s.ends_with('\\') && s.len() > 3 {
+            s.pop();
+        }
+        #[cfg(windows)]
+        {
+            s.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            s
+        }
+    }
+
     if manifest_exists {
         if let Ok(bytes) = std::fs::read(manifest_path) {
-            // Verify NO UTF-8 BOM
+            // Verify NO UTF-8 BOM, valid manifest structure, and pointing to an existing host binary
             if !bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 if let Ok(manifest) = serde_json::from_slice::<FirefoxNativeHostManifest>(&bytes) {
+                    let manifest_host_path = Path::new(&manifest.path);
+                    let host_path_matches = manifest_host_path.exists()
+                        && norm_win_cmp(manifest_host_path) == norm_win_cmp(host_exe_path);
                     if manifest.name == NATIVE_HOST_NAME
                         && manifest.allowed_extensions.iter().any(|e| e == EXTENSION_ID)
+                        && host_path_matches
                     {
                         valid = true;
                     }
@@ -143,7 +163,7 @@ pub fn get_firefox_native_host_status(
         let key_path = format!(r"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}");
         if let Ok(key) = hkcu.open_subkey_with_flags(&key_path, KEY_READ) {
             if let Ok(reg_val) = key.get_value::<String, _>("") {
-                if std::path::Path::new(&reg_val) == manifest_path {
+                if norm_win_cmp(Path::new(&reg_val)) == norm_win_cmp(manifest_path) {
                     registered = true;
                 }
             }
@@ -370,12 +390,13 @@ struct GithubReleaseDto {
     pub html_url: String,
 }
 
-/// Queries the GitHub Releases API once a week (only when enabled in settings) and returns
-/// `Some((latest_version, html_url))` if a newer tag exists. Never auto-downloads anything (Blueprint §12).
+/// Queries the GitHub Releases API and returns `Ok(Some((latest_version, html_url)))` if a
+/// newer stable tag exists, `Ok(None)` if up-to-date, or `Err` on network/HTTP/parse failure.
+/// Never auto-downloads anything (Blueprint §12).
 pub async fn check_github_release_if_newer(
     api_url_override: Option<&str>,
     proxy: Option<&ProxyConfig>,
-) -> Option<(String, String)> {
+) -> FluxaResult<Option<(String, String)>> {
     let url = api_url_override.unwrap_or(GITHUB_RELEASES_API);
     let ua = format!("Fluxa/{APP_VERSION}");
     let client = build_http_client(
@@ -385,32 +406,59 @@ pub async fn check_github_release_if_newer(
             timeout: Some(Duration::from_secs(6)),
             ..HttpClientOptions::default()
         },
-    )
-    .ok()?;
+    )?;
 
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| FluxaError::Network(format!("Update check failed: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(FluxaError::HttpStatus {
+            status: status.as_u16(),
+            message: format!("GitHub Releases API returned HTTP {status}"),
+        });
     }
-    let dto: GithubReleaseDto = resp.json().await.ok()?;
+    let dto: GithubReleaseDto = resp
+        .json()
+        .await
+        .map_err(|e| FluxaError::Protocol(format!("Invalid GitHub Releases JSON: {e}")))?;
     let latest_clean = dto.tag_name.trim().trim_start_matches('v').to_string();
     if is_semver_newer(&latest_clean, APP_VERSION) {
-        Some((latest_clean, dto.html_url))
+        Ok(Some((latest_clean, dto.html_url)))
     } else {
-        None
+        Ok(None)
     }
 }
 
 pub fn is_semver_newer(candidate: &str, current: &str) -> bool {
-    let parse_parts = |s: &str| -> Vec<u32> {
-        s.trim_start_matches('v')
-            .split('.')
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
+    let parse_semver = |s: &str| -> Option<((u32, u32, u32), bool, String)> {
+        let trimmed = s.trim().trim_start_matches(['v', 'V']);
+        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p.to_string())),
+            None => (without_build, None),
+        };
+        let mut iter = core.split('.');
+        let major = iter.next()?.parse::<u32>().ok()?;
+        let minor = iter.next().unwrap_or("0").parse::<u32>().ok()?;
+        let patch = iter.next().unwrap_or("0").parse::<u32>().ok()?;
+        Some(((major, minor, patch), pre.is_none(), pre.unwrap_or_default()))
     };
-    let c = parse_parts(candidate);
-    let cur = parse_parts(current);
-    c > cur
+    let (Some((c_core, c_stable, c_pre)), Some((cur_core, cur_stable, cur_pre))) =
+        (parse_semver(candidate), parse_semver(current))
+    else {
+        return false;
+    };
+    if c_core != cur_core {
+        return c_core > cur_core;
+    }
+    // Same major.minor.patch: stable release (true) > pre-release (false)
+    if c_stable != cur_stable {
+        return c_stable && !cur_stable;
+    }
+    !c_stable && c_pre > cur_pre
 }
 
 #[cfg(test)]

@@ -245,9 +245,18 @@ pub async fn run_antivirus_scan(file_path: &Path, custom_command: &str) -> Fluxa
     let file_str = file_path.to_string_lossy().into_owned();
 
     if !custom_command.trim().is_empty() {
-        let cmd_str = custom_command.replace("{file}", &format!("\"{file_str}\""));
-        let status = Command::new("cmd")
-            .args(["/C", &cmd_str])
+        let cmd_str = custom_command.trim().replace("{file}", &format!("\"{file_str}\""));
+        let mut cmd = Command::new("cmd");
+        fluxa_media::configure_no_window(&mut cmd);
+        #[cfg(windows)]
+        {
+            cmd.raw_arg(format!("/C \"{cmd_str}\""));
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.args(["/C", &cmd_str]);
+        }
+        let status = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -263,7 +272,9 @@ pub async fn run_antivirus_scan(file_path: &Path, custom_command: &str) -> Fluxa
 
     let defender = PathBuf::from(r"C:\Program Files\Windows Defender\MpCmdRun.exe");
     if defender.exists() {
-        let status = Command::new(defender)
+        let mut cmd = Command::new(defender);
+        fluxa_media::configure_no_window(&mut cmd);
+        let status = cmd
             .args(["-Scan", "-ScanType", "3", "-File", &file_str])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -271,9 +282,17 @@ pub async fn run_antivirus_scan(file_path: &Path, custom_command: &str) -> Fluxa
             .await
             .map_err(|e| FluxaError::Io(format!("Windows Defender scan failed: {e}")))?;
         if !status.success() {
-            return Err(FluxaError::SecurityViolation(
-                "Windows Defender detected a threat in downloaded file".into(),
-            ));
+            // MpCmdRun exit code 2 indicates a detected threat; other non-zero codes indicate
+            // operational errors (e.g. Defender disabled because a third-party AV is active).
+            if status.code() == Some(2) {
+                return Err(FluxaError::SecurityViolation(
+                    "Windows Defender detected a threat in downloaded file".into(),
+                ));
+            }
+            return Err(FluxaError::Io(format!(
+                "Windows Defender scan could not complete (exit code {:?}; Defender may be disabled)",
+                status.code()
+            )));
         }
     }
     Ok(())
@@ -311,16 +330,24 @@ pub async fn extract_archive_with_7z(archive_path: &Path, dest_dir: &Path) -> Fl
     std::fs::create_dir_all(dest_dir)?;
     let bin = resolve_sidecar_binary("7z");
     let out_arg = format!("-o{}", dest_dir.to_string_lossy());
-    let status = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    fluxa_media::configure_no_window(&mut cmd);
+    let output = cmd
         .args(["x", "-y", &out_arg, &archive_path.to_string_lossy()])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .status()
+        .output()
         .await
         .map_err(|e| FluxaError::Io(format!("Failed to launch 7z: {e}")))?;
 
-    if !status.success() {
-        return Err(FluxaError::Protocol("7z archive extraction failed".into()));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(FluxaError::Protocol(if detail.is_empty() {
+            "7z archive extraction failed".into()
+        } else {
+            format!("7z archive extraction failed: {detail}")
+        }));
     }
     Ok(())
 }
@@ -347,21 +374,27 @@ pub async fn execute_post_download_action(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("extracted");
-            let dest = file_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(stem);
+            let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
+            let mut dest = parent.join(stem);
+            if dest == file_path {
+                dest = parent.join(format!("{stem}_extracted"));
+            }
             extract_archive_with_7z(file_path, &dest).await?;
-            Ok(dest)
+            // Return the original archive path so OpenFile/Checksum/Delete continue referencing the file.
+            Ok(file_path.to_path_buf())
         }
         PostDownloadAction::MoveTo(target_dir) => {
             let dir = Path::new(target_dir);
             std::fs::create_dir_all(dir)?;
-            let dest = dir.join(
-                file_path
-                    .file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("download.bin")),
-            );
+            let orig_name = file_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("download.bin");
+            let dest = fluxa_engine::resolve_output_path(
+                dir,
+                orig_name,
+                fluxa_common::ConflictPolicy::Rename,
+            )?;
             fluxa_engine::move_file_cross_device(file_path, &dest)?;
             Ok(dest)
         }
@@ -371,19 +404,34 @@ pub async fn execute_post_download_action(
                 .and_then(|s| s.to_str())
                 .unwrap_or("download.bin");
             let new_name = expand_rename_template(tpl, orig_name, source_url, category_id);
-            let dest = file_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(new_name);
-            std::fs::rename(file_path, &dest)?;
+            let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
+            let target_candidate = parent.join(&new_name);
+            if target_candidate == file_path {
+                return Ok(file_path.to_path_buf());
+            }
+            let dest = fluxa_engine::resolve_output_path(
+                parent,
+                &new_name,
+                fluxa_common::ConflictPolicy::Rename,
+            )?;
+            fluxa_engine::move_file_cross_device(file_path, &dest)?;
             Ok(dest)
         }
         PostDownloadAction::RunCommand(cmd_tpl) => {
-            let cmd_line =
-                cmd_tpl.replace("{file}", &format!("\"{}\"", file_path.to_string_lossy()));
-            Command::new("cmd")
-                .args(["/C", &cmd_line])
-                .spawn()
+            let cmd_line = cmd_tpl
+                .trim()
+                .replace("{file}", &format!("\"{}\"", file_path.to_string_lossy()));
+            let mut cmd = Command::new("cmd");
+            fluxa_media::configure_no_window(&mut cmd);
+            #[cfg(windows)]
+            {
+                cmd.raw_arg(format!("/C \"{cmd_line}\""));
+            }
+            #[cfg(not(windows))]
+            {
+                cmd.args(["/C", &cmd_line]);
+            }
+            cmd.spawn()
                 .map_err(|e| FluxaError::Io(e.to_string()))?;
             Ok(file_path.to_path_buf())
         }

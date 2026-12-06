@@ -45,7 +45,7 @@ fn make_queued_req(url: &str, file_name: &str, dir: &TempDir) -> AddDownloadRequ
         ignore_tls_errors: Some(false),
         checksum_algo: None,
         expected_checksum: None,
-        conflict_policy: ConflictPolicy::Rename,
+        conflict_policy: Some(ConflictPolicy::Rename),
         start_mode: StartMode::AddToQueue, // Queued, not auto-started
         post_action: Default::default(),
         media_type: None,
@@ -1217,7 +1217,7 @@ async fn test_b4_add_download_start_now_on_stopped_queue_starts_immediately() {
         ignore_tls_errors: Some(false),
         checksum_algo: None,
         expected_checksum: None,
-        conflict_policy: ConflictPolicy::Rename,
+        conflict_policy: Some(ConflictPolicy::Rename),
         start_mode: StartMode::StartNow, // User explicitly said "Start Now"
         post_action: Default::default(),
         media_type: None,

@@ -97,10 +97,11 @@ impl TokenBucketLimiter {
     }
 }
 
-/// Combines global and per-download limiters.
+/// Combines global, optional per-queue, and per-download limiters.
 #[derive(Debug, Clone, Default)]
 pub struct HierarchicalLimiter {
     pub global: TokenBucketLimiter,
+    pub queue: Option<TokenBucketLimiter>,
     pub local: TokenBucketLimiter,
 }
 
@@ -108,12 +109,28 @@ impl HierarchicalLimiter {
     pub fn new(global: TokenBucketLimiter, local_limit_bps: Option<u64>) -> Self {
         Self {
             global,
+            queue: None,
             local: TokenBucketLimiter::new(local_limit_bps),
+        }
+    }
+
+    pub fn with_queue_and_local(
+        global: TokenBucketLimiter,
+        queue: Option<TokenBucketLimiter>,
+        local: TokenBucketLimiter,
+    ) -> Self {
+        Self {
+            global,
+            queue,
+            local,
         }
     }
 
     pub async fn acquire(&self, bytes: usize) {
         self.local.acquire(bytes).await;
+        if let Some(ref q) = self.queue {
+            q.acquire(bytes).await;
+        }
         self.global.acquire(bytes).await;
     }
 }

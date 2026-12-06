@@ -64,19 +64,28 @@ impl PowerController for WindowsPowerController {
                 Ok(())
             }
             FinishScheduleAction::Shutdown => {
-                let _ = std::process::Command::new("shutdown")
-                    .args(["/s", "/t", "5", "/c", "Fluxa scheduled queue finished"])
-                    .status();
+                let mut cmd = std::process::Command::new("shutdown");
+                cmd.args(["/s", "/t", "5", "/c", "Fluxa scheduled queue finished"]);
+                fluxa_media::configure_std_no_window(&mut cmd);
+                let _ = cmd.status();
                 Ok(())
             }
             FinishScheduleAction::RunCommand(cmd_line) => {
                 if cmd_line.trim().is_empty() {
                     return Ok(());
                 }
-                std::process::Command::new("cmd")
-                    .args(["/C", cmd_line])
-                    .spawn()
-                    .map_err(|e| FluxaError::Io(e.to_string()))?;
+                let mut cmd = std::process::Command::new("cmd");
+                fluxa_media::configure_std_no_window(&mut cmd);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.raw_arg(format!("/C \"{}\"", cmd_line.trim()));
+                }
+                #[cfg(not(windows))]
+                {
+                    cmd.args(["/C", cmd_line]);
+                }
+                cmd.spawn().map_err(|e| FluxaError::Io(e.to_string()))?;
                 Ok(())
             }
         }
@@ -84,15 +93,38 @@ impl PowerController for WindowsPowerController {
 
     fn set_prevent_sleep(&self, prevent: bool) {
         #[cfg(windows)]
-        unsafe {
+        {
+            use std::sync::{mpsc, OnceLock};
             use windows_sys::Win32::System::Power::{
                 SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
             };
-            if prevent {
-                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-            } else {
-                SetThreadExecutionState(ES_CONTINUOUS);
-            }
+
+            // `SetThreadExecutionState` is per-thread on Windows: dedicate a single long-lived
+            // OS thread so toggling `true` and `false` from arbitrary Tokio workers always
+            // applies to and clears the exact same Win32 thread.
+            static SLEEP_TX: OnceLock<mpsc::Sender<bool>> = OnceLock::new();
+            let tx = SLEEP_TX.get_or_init(|| {
+                let (sender, receiver) = mpsc::channel::<bool>();
+                let _ = std::thread::Builder::new()
+                    .name("fluxa-sleep-guard".into())
+                    .spawn(move || {
+                        while let Ok(keep_awake) = receiver.recv() {
+                            unsafe {
+                                if keep_awake {
+                                    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                                } else {
+                                    SetThreadExecutionState(ES_CONTINUOUS);
+                                }
+                            }
+                        }
+                    });
+                sender
+            });
+            let _ = tx.send(prevent);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = prevent;
         }
     }
 }

@@ -59,6 +59,9 @@ pub fn init_logging(data_dir: &Path) {
             };
 
             while let Ok(line) = rx.recv() {
+                if line.is_empty() {
+                    continue;
+                }
                 // Check daily rotation
                 let now = Local::now();
                 let today = now.day();
@@ -137,12 +140,15 @@ pub fn rotate_logs(main_log: &Path, max_rotations: usize) {
     }
 }
 
-/// Redacts sensitive credential headers (Cookie, Authorization, Bearer tokens) so they never
-/// leak into log files or stderr in plaintext.
+/// Redacts sensitive credential headers (Cookie, Authorization, Proxy-Authorization, Bearer tokens)
+/// so multi-cookie values past `;` never leak into log files or stderr in plaintext.
 pub fn redact_sensitive_headers(raw: &str) -> String {
     static REDACT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = REDACT_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)(cookie:\s*)[^\r\n,;]+|(authorization:\s*)[^\r\n,;]+|(bearer\s+)[a-zA-Z0-9_\-\.]+|(cookies:\s*Some\(\x22)[^\x22]+(\x22\))").unwrap()
+        regex::Regex::new(
+            r"(?i)((?:proxy-)?authorization:\s*)[^\r\n]+|(cookie:\s*)[^\r\n]+|(bearer\s+)[a-zA-Z0-9_\-\.]+|(cookies:\s*Some\(\x22)[^\x22]+(\x22\))",
+        )
+        .unwrap()
     });
     re.replace_all(raw, |caps: &regex::Captures| {
         if let Some(prefix) = caps.get(1) {
@@ -157,7 +163,8 @@ pub fn redact_sensitive_headers(raw: &str) -> String {
         } else {
             "[REDACTED]".to_string()
         }
-    }).into_owned()
+    })
+    .into_owned()
 }
 
 /// Formats and pushes a log line over the channel to the background thread.
@@ -170,8 +177,19 @@ pub fn log_entry(level: &str, target: &str, message: &str) {
     // Also mirror to stderr so terminal output is immediately visible
     eprintln!("{line}");
 
-    let mut txs = LOG_TXS.write();
-    txs.retain(|tx| tx.send(line.clone()).is_ok());
+    let any_disconnected = {
+        let txs = LOG_TXS.read();
+        let mut failed = false;
+        for tx in txs.iter() {
+            if tx.send(line.clone()).is_err() {
+                failed = true;
+            }
+        }
+        failed
+    };
+    if any_disconnected {
+        LOG_TXS.write().retain(|tx| tx.send(String::new()).is_ok());
+    }
 }
 
 #[macro_export]

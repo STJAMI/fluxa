@@ -357,7 +357,7 @@ pub struct AddDownloadRequest {
     pub checksum_algo: Option<ChecksumAlgo>,
     pub expected_checksum: Option<String>,
     #[serde(default)]
-    pub conflict_policy: ConflictPolicy,
+    pub conflict_policy: Option<ConflictPolicy>,
     #[serde(default)]
     pub start_mode: StartMode,
     #[serde(default)]

@@ -43,6 +43,8 @@ impl EventBatcher {
             return;
         }
         if let Some(existing) = inner.pending.get_mut(&diff.id) {
+            // Within the same batch window, a zero-speed worker byte-flush must not clobber a
+            // nonzero speed reported by the ticker, while `active_speeds` stays in sync.
             let preserved_speed = if diff.speed_bps == 0
                 && diff.status == DownloadStatus::Downloading
                 && existing.speed_bps > 0
@@ -77,12 +79,9 @@ impl EventBatcher {
             }
         } else {
             if diff.status == DownloadStatus::Downloading {
-                let tracked_speed = if diff.speed_bps == 0 {
-                    inner.active_speeds.get(&diff.id).copied().unwrap_or(0)
-                } else {
-                    diff.speed_bps
-                };
-                inner.active_speeds.insert(diff.id.clone(), tracked_speed);
+                // Keep row speed and global active_speeds synchronized; genuine 0 B/s stall ticks
+                // properly decay active_speeds instead of freezing global speed forever.
+                inner.active_speeds.insert(diff.id.clone(), diff.speed_bps);
             } else {
                 inner.active_speeds.remove(&diff.id);
             }

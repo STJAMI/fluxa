@@ -26,56 +26,81 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-/// Expands a bracketed batch pattern such as `https://example.com/img_[001-010].jpg`
-/// or `https://example.com/part_[a-d].zip` into concrete URLs (Blueprint §5 & Phase 7).
+/// Expands one or more bracketed batch patterns such as `https://example.com/s[01-02]/ep[01-05].mp4`
+/// or `https://example.com/part_[a-d].zip` into concrete URLs (Blueprint §5 & Phase 7), capped at 10,000 URLs.
 pub fn expand_batch_pattern(pattern: &str) -> FluxaResult<Vec<String>> {
+    const MAX_EXPANDED_URLS: usize = 10_000;
     let re = Regex::new(r"\[([0-9]+)-([0-9]+)\]|\[([a-zA-Z])-([a-zA-Z])\]")
         .map_err(|e| FluxaError::Protocol(e.to_string()))?;
 
-    let Some(caps) = re.captures(pattern) else {
-        return Ok(vec![pattern.trim().to_string()]);
-    };
+    let mut current = vec![pattern.trim().to_string()];
+    let mut iterations = 0usize;
 
-    let full_match = caps.get(0).unwrap();
-    let prefix = &pattern[..full_match.start()];
-    let suffix = &pattern[full_match.end()..];
+    while iterations < 16 {
+        let mut expanded_any = false;
+        let mut next = Vec::new();
+        for item in &current {
+            let Some(caps) = re.captures(item) else {
+                next.push(item.clone());
+                continue;
+            };
+            expanded_any = true;
+            let full_match = caps.get(0).unwrap();
+            let prefix = &item[..full_match.start()];
+            let suffix = &item[full_match.end()..];
 
-    let mut out = Vec::new();
-    if let (Some(start_m), Some(end_m)) = (caps.get(1), caps.get(2)) {
-        let start_s = start_m.as_str();
-        let end_s = end_m.as_str();
-        let width = start_s.len();
-        let start_n: u64 = start_s
-            .parse()
-            .map_err(|_| FluxaError::InvalidUrl("Invalid numeric range start".into()))?;
-        let end_n: u64 = end_s
-            .parse()
-            .map_err(|_| FluxaError::InvalidUrl("Invalid numeric range end".into()))?;
-        if end_n < start_n || (end_n - start_n) > 10_000 {
-            return Err(FluxaError::InvalidUrl(
-                "Numeric batch range must be ascending and <= 10,000 items".into(),
-            ));
+            if let (Some(start_m), Some(end_m)) = (caps.get(1), caps.get(2)) {
+                let start_s = start_m.as_str();
+                let end_s = end_m.as_str();
+                let width = start_s.len();
+                let start_n: u64 = start_s
+                    .parse()
+                    .map_err(|_| FluxaError::InvalidUrl("Invalid numeric range start".into()))?;
+                let end_n: u64 = end_s
+                    .parse()
+                    .map_err(|_| FluxaError::InvalidUrl("Invalid numeric range end".into()))?;
+                if end_n < start_n || (end_n - start_n) > MAX_EXPANDED_URLS as u64 {
+                    return Err(FluxaError::InvalidUrl(
+                        "Numeric batch range must be ascending and <= 10,000 items".into(),
+                    ));
+                }
+                for n in start_n..=end_n {
+                    if next.len() >= MAX_EXPANDED_URLS {
+                        return Err(FluxaError::InvalidUrl(
+                            "Expanded batch pattern exceeds 10,000 URLs limit".into(),
+                        ));
+                    }
+                    let formatted = format!("{n:0>width$}");
+                    next.push(format!("{prefix}{formatted}{suffix}"));
+                }
+            } else if let (Some(start_c), Some(end_c)) = (caps.get(3), caps.get(4)) {
+                let sc = start_c.as_str().chars().next().unwrap();
+                let ec = end_c.as_str().chars().next().unwrap();
+                let same_case = (sc.is_ascii_lowercase() && ec.is_ascii_lowercase())
+                    || (sc.is_ascii_uppercase() && ec.is_ascii_uppercase());
+                if !same_case || (ec as u32) < (sc as u32) {
+                    return Err(FluxaError::InvalidUrl(
+                        "Character batch range must be ascending and use matching case (a-z or A-Z)".into(),
+                    ));
+                }
+                for code in (sc as u8)..=(ec as u8) {
+                    if next.len() >= MAX_EXPANDED_URLS {
+                        return Err(FluxaError::InvalidUrl(
+                            "Expanded batch pattern exceeds 10,000 URLs limit".into(),
+                        ));
+                    }
+                    next.push(format!("{prefix}{}{suffix}", code as char));
+                }
+            }
         }
-        for n in start_n..=end_n {
-            let formatted = format!("{n:0>width$}");
-            out.push(format!("{prefix}{formatted}{suffix}"));
+        current = next;
+        if !expanded_any {
+            break;
         }
-    } else if let (Some(start_c), Some(end_c)) = (caps.get(3), caps.get(4)) {
-        let sc = start_c.as_str().chars().next().unwrap();
-        let ec = end_c.as_str().chars().next().unwrap();
-        let same_case = (sc.is_ascii_lowercase() && ec.is_ascii_lowercase())
-            || (sc.is_ascii_uppercase() && ec.is_ascii_uppercase());
-        if !same_case || (ec as u32) < (sc as u32) {
-            return Err(FluxaError::InvalidUrl(
-                "Character batch range must be ascending and use matching case (a-z or A-Z)".into(),
-            ));
-        }
-        for code in (sc as u8)..=(ec as u8) {
-            out.push(format!("{prefix}{}{suffix}", code as char));
-        }
+        iterations += 1;
     }
 
-    Ok(out)
+    Ok(current)
 }
 
 /// Maximum response body bytes read for `robots.txt` or HTML pages in Site Grabber (2 MiB).
@@ -386,10 +411,25 @@ pub async fn crawl_site_grabber(
             tokio::time::sleep(Duration::from_millis(req.politeness_delay_ms.min(2000))).await;
         }
 
-        let Ok(resp) = client.get(current_url.clone()).send().await else {
-            continue;
+        let resp = match client.get(current_url.clone()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if depth == 0 {
+                    return Err(FluxaError::Network(format!(
+                        "Failed to fetch start URL {}: {e}",
+                        current_url
+                    )));
+                }
+                continue;
+            }
         };
         if !resp.status().is_success() {
+            if depth == 0 {
+                return Err(FluxaError::HttpStatus {
+                    status: resp.status().as_u16(),
+                    message: format!("Start URL returned HTTP {}", resp.status()),
+                });
+            }
             continue;
         }
 
@@ -399,6 +439,57 @@ pub async fn crawl_site_grabber(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let content_len = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        if !content_type.contains("text/html") && depth > 0 {
+            let link_str = current_url.to_string();
+            let file_name = resp
+                .headers()
+                .get(reqwest::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(fluxa_engine::parse_content_disposition_filename)
+                .unwrap_or_else(|| filename_from_url(&link_str));
+            let ext = file_name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let size_ok = match content_len {
+                Some(sz) => {
+                    req.min_size_bytes.is_none_or(|min| sz >= min)
+                        && req.max_size_bytes.is_none_or(|max| sz <= max)
+                }
+                None => true,
+            };
+            if size_ok
+                && matches_grabber_filters(
+                    &link_str,
+                    &ext,
+                    &include_globs,
+                    &exclude_globs,
+                    &req.allowed_extensions,
+                )
+            {
+                let cat_id = match_category_for_extension(&ext, categories);
+                candidates.push(GrabbedFileCandidate {
+                    url: link_str,
+                    file_name,
+                    depth,
+                    content_type: if content_type.is_empty() {
+                        None
+                    } else {
+                        Some(content_type)
+                    },
+                    size: content_len,
+                    category_id: cat_id,
+                    selected: true,
+                });
+            }
+            continue;
+        }
 
         if content_type.contains("text/html") {
             let Ok(html) = read_response_text_capped(resp, MAX_GRABBER_BODY_BYTES).await else {
@@ -534,39 +625,57 @@ pub fn match_category_for_extension(ext: &str, categories: &[Category]) -> Strin
     "other".to_string()
 }
 
-/// Batch URL link checker (Blueprint §5: "Link checker and a batch URL tester to find dead links").
+/// Batch URL link checker (Blueprint §5: "Link checker and a batch URL tester to find dead links")
+/// with bounded concurrency (8 concurrent probes) and real HTTP status code reporting.
 pub async fn check_links_batch(
     urls: &[String],
     proxy: Option<&ProxyConfig>,
 ) -> Vec<LinkCheckItem> {
-    let mut out = Vec::with_capacity(urls.len());
-    for u in urls {
-        let trimmed = u.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match probe_url(trimmed, &BTreeMap::new(), None, None, None, proxy).await {
-            Ok(p) => out.push(LinkCheckItem {
-                url: trimmed.to_string(),
-                alive: true,
-                status_code: Some(200),
-                file_name: Some(p.file_name),
-                size: p.size,
-                accept_ranges: p.accept_ranges,
-                error: None,
-            }),
-            Err(err) => out.push(LinkCheckItem {
-                url: trimmed.to_string(),
-                alive: false,
-                status_code: None,
-                file_name: None,
-                size: None,
-                accept_ranges: false,
-                error: Some(err.to_string()),
-            }),
-        }
-    }
-    out
+    use futures_util::stream::{self, StreamExt};
+
+    let cleaned: Vec<String> = urls
+        .iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    let proxy_owned = proxy.cloned();
+
+    stream::iter(cleaned)
+        .map(move |u| {
+            let p_cfg = proxy_owned.clone();
+            async move {
+                match probe_url(&u, &BTreeMap::new(), None, None, None, p_cfg.as_ref()).await {
+                    Ok(p) => LinkCheckItem {
+                        url: u,
+                        alive: true,
+                        status_code: Some(200),
+                        file_name: Some(p.file_name),
+                        size: p.size,
+                        accept_ranges: p.accept_ranges,
+                        error: None,
+                    },
+                    Err(err) => {
+                        let status_code = match &err {
+                            FluxaError::HttpStatus { status, .. }
+                            | FluxaError::LinkExpired { status, .. } => Some(*status),
+                            _ => None,
+                        };
+                        LinkCheckItem {
+                            url: u,
+                            alive: false,
+                            status_code,
+                            file_name: None,
+                            size: None,
+                            accept_ranges: false,
+                            error: Some(err.to_string()),
+                        }
+                    }
+                }
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await
 }
 
 /// Parses external download lists from IDM (`.ef2`), Metalink (`.meta4`), JSON (FDM/Motrix), or plain text.

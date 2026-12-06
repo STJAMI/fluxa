@@ -51,6 +51,8 @@ pub struct InitialStateSnapshot {
     pub sniffed_media: Vec<SniffedMediaItem>,
     pub portable_mode: bool,
     pub data_dir: String,
+    #[serde(default)]
+    pub pending_captures: Vec<AddDownloadRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

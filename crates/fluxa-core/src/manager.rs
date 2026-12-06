@@ -15,16 +15,18 @@ use fluxa_common::{
     SegmentView, SniffedMediaItem, StartMode, StreamMode,
 };
 use fluxa_engine::{
-    classify_download_kind, compute_file_checksum, filename_from_url, probe_url,
-    resolve_output_path, run_http_download_job, sanitize_windows_filename, EngineJobConfig,
-    HierarchicalLimiter, JobControlHandle, TokenBucketLimiter,
+    classify_download_kind, compute_file_checksum, filename_from_url, parse_metalink_xml,
+    probe_url, resolve_output_path, run_http_download_job, sanitize_windows_filename,
+    EngineJobConfig, HierarchicalLimiter, JobControlHandle, TokenBucketLimiter,
 };
-use fluxa_media::download_hls_stream;
+use fluxa_media::{
+    download_dash_stream_with_ffmpeg, download_hls_stream_with_ffmpeg, YtDlpExtraOptions,
+};
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::db::{resolve_data_directory, StorageDb};
+use crate::db::{resolve_data_directory, DownloadExecutionExtras, StorageDb};
 use crate::event_batcher::EventBatcher;
 use crate::grabber_batch::{
     check_links_batch, crawl_site_grabber, expand_batch_pattern, match_category_for_extension,
@@ -40,6 +42,7 @@ pub struct ActiveWorker {
     pub ctrl: JobControlHandle,
     pub stopping: bool,
     pub relaunch_on_exit: bool,
+    pub local_limiter: Option<TokenBucketLimiter>,
 }
 
 type ScheduleTriggerMap = HashMap<String, (u8, u8, u8)>;
@@ -49,11 +52,14 @@ pub struct CoreManager {
     pub data_dir: PathBuf,
     pub portable_mode: bool,
     pub global_limiter: TokenBucketLimiter,
+    queue_limiters: Arc<Mutex<HashMap<String, TokenBucketLimiter>>>,
     pub batcher: EventBatcher,
     pub event_tx: broadcast::Sender<CoreEvent>,
     pub(crate) active_controls: Arc<Mutex<BTreeMap<DownloadId, ActiveWorker>>>,
     pub next_worker_generation: Arc<std::sync::atomic::AtomicU64>,
     sniffed_media: Arc<Mutex<std::collections::VecDeque<SniffedMediaItem>>>,
+    pending_captures: Arc<Mutex<std::collections::VecDeque<AddDownloadRequest>>>,
+    ui_ready: AtomicBool,
     countdown_handle: Arc<Mutex<Option<FinishCountdownHandle>>>,
     power_controller: Arc<parking_lot::RwLock<Arc<dyn PowerController>>>,
     clock: Arc<parking_lot::RwLock<Arc<dyn crate::scheduler::Clock>>>,
@@ -190,7 +196,9 @@ impl CoreManager {
     pub fn new(db: Arc<StorageDb>, data_dir: PathBuf, portable_mode: bool) -> Arc<Self> {
         crate::logging::init_logging(&data_dir);
         fluxa_media::cleanup_stale_cookie_temp_files(&data_dir);
-        let settings = db.load_settings().unwrap_or_else(|_| unreachable!());
+        let settings = db
+            .load_settings()
+            .unwrap_or_else(|_| StorageDb::default_settings());
         let initial_limit = if settings.speed_limiter_enabled {
             settings.global_speed_limit_bps
         } else {
@@ -209,11 +217,14 @@ impl CoreManager {
             data_dir: data_dir.clone(),
             portable_mode,
             global_limiter: TokenBucketLimiter::new(initial_limit),
+            queue_limiters: Arc::new(Mutex::new(HashMap::new())),
             batcher: EventBatcher::new(),
             event_tx,
             active_controls: Arc::new(Mutex::new(BTreeMap::new())),
             next_worker_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             sniffed_media: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            pending_captures: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            ui_ready: AtomicBool::new(false),
             countdown_handle: Arc::new(Mutex::new(None)),
             power_controller: Arc::new(parking_lot::RwLock::new(Arc::new(WindowsPowerController))),
             clock: Arc::new(parking_lot::RwLock::new(Arc::new(
@@ -240,6 +251,7 @@ impl CoreManager {
 
         // Reconcile interrupted/orphaned downloads on startup before any events or snapshot
         mgr.reconcile_startup_downloads();
+        mgr.refresh_effective_speed_limits();
 
         // If a Tokio runtime is already running on this thread (e.g. in tests or async tasks),
         // spawn the progress batch emitter loop automatically. Otherwise, callers outside a Tokio
@@ -425,7 +437,65 @@ impl CoreManager {
         self.event_tx.subscribe()
     }
 
+    pub fn get_or_create_queue_limiter(&self, queue_id: &str) -> TokenBucketLimiter {
+        let mut map = self.queue_limiters.lock();
+        if let Some(lim) = map.get(queue_id) {
+            return lim.clone();
+        }
+        let configured = self
+            .db
+            .list_queues()
+            .ok()
+            .and_then(|qs| qs.into_iter().find(|q| q.id == queue_id))
+            .and_then(|q| q.speed_limit_bps);
+        let lim = TokenBucketLimiter::new(configured);
+        map.insert(queue_id.to_string(), lim.clone());
+        lim
+    }
+
+    pub fn refresh_effective_speed_limits(&self) {
+        let Ok(settings) = self.db.load_settings() else {
+            return;
+        };
+        let clk = self.get_clock();
+        let effective_global = crate::scheduler::effective_global_speed_limit(
+            settings.speed_limiter_enabled,
+            settings.global_speed_limit_bps,
+            settings.time_of_day_speed_rule.as_ref(),
+            clk.as_ref(),
+        );
+        self.global_limiter.set_limit(effective_global);
+
+        if let (Ok(queues), Ok(schedules)) = (self.db.list_queues(), self.db.list_schedules()) {
+            let mut map = self.queue_limiters.lock();
+            for q in queues {
+                let sched_limit = q
+                    .schedule_id
+                    .as_deref()
+                    .and_then(|sid| schedules.iter().find(|s| s.id == sid))
+                    .filter(|s| {
+                        s.enabled && crate::scheduler::is_schedule_active(s, clk.as_ref())
+                    })
+                    .and_then(|s| s.speed_limit_during_bps);
+
+                let effective_q_limit = match (q.speed_limit_bps, sched_limit) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                if let Some(lim) = map.get(&q.id) {
+                    lim.set_limit(effective_q_limit);
+                } else if effective_q_limit.is_some() {
+                    map.insert(q.id.clone(), TokenBucketLimiter::new(effective_q_limit));
+                }
+            }
+        }
+    }
+
     pub fn check_schedules(self: &Arc<Self>) {
+        self.refresh_effective_speed_limits();
+
         let Ok(queues) = self.db.list_queues() else {
             return;
         };
@@ -435,6 +505,23 @@ impl CoreManager {
         let clk = self.get_clock();
         let day = clk.now_weekday_sun0();
         let (hour, minute) = clk.now_hh_mm();
+
+        // Prune active_schedule_windows entries for deleted, unlinked, or disabled schedules
+        let valid_window_queues: HashSet<String> = queues
+            .iter()
+            .filter(|q| {
+                q.schedule_id
+                    .as_deref()
+                    .and_then(|sid| schedules.iter().find(|s| s.id == sid))
+                    .is_some_and(|s| {
+                        s.enabled && s.stop_time.as_ref().is_some_and(|t| !t.trim().is_empty())
+                    })
+            })
+            .map(|q| q.id.clone())
+            .collect();
+        self.active_schedule_windows
+            .lock()
+            .retain(|qid| valid_window_queues.contains(qid));
 
         for q in queues {
             let Some(ref sched_id) = q.schedule_id else {
@@ -477,24 +564,32 @@ impl CoreManager {
                         q.id
                     );
                     self.stop_queue_internal(&q.id);
+                    if !sched.repeat {
+                        let mut disabled = sched.clone();
+                        disabled.enabled = false;
+                        let _ = self.db.upsert_schedule(&disabled);
+                    }
                 }
-            } else {
-                if crate::scheduler::is_schedule_active(sched, clk.as_ref()) {
-                    let mut last = self.last_triggered_schedule.lock();
-                    let key = sched.id.clone();
-                    if last.get(&key) != Some(&(day, hour, minute)) {
-                        last.insert(key, (day, hour, minute));
-                        drop(last);
-                        crate::log_info!(
-                            "Schedule '{}' triggered at {:02}:{:02} (day {}) for queue '{}'",
-                            sched.name,
-                            hour,
-                            minute,
-                            day,
-                            q.id
-                        );
-                        self.set_queue_stopped(&q.id, false);
-                        self.start_queue_internal(&q.id);
+            } else if crate::scheduler::is_schedule_active(sched, clk.as_ref()) {
+                let mut last = self.last_triggered_schedule.lock();
+                let key = format!("{}:{}", q.id, sched.id);
+                if last.get(&key) != Some(&(day, hour, minute)) {
+                    last.insert(key, (day, hour, minute));
+                    drop(last);
+                    crate::log_info!(
+                        "Schedule '{}' triggered at {:02}:{:02} (day {}) for queue '{}'",
+                        sched.name,
+                        hour,
+                        minute,
+                        day,
+                        q.id
+                    );
+                    self.set_queue_stopped(&q.id, false);
+                    self.start_queue_internal(&q.id);
+                    if !sched.repeat {
+                        let mut disabled = sched.clone();
+                        disabled.enabled = false;
+                        let _ = self.db.upsert_schedule(&disabled);
                     }
                 }
             }
@@ -509,17 +604,16 @@ impl CoreManager {
         let Some(q) = queues.into_iter().find(|q| q.id == queue_id) else {
             return;
         };
-        if let Ok(all) = self.db.list_downloads() {
+        if let Ok(all) = self.db.list_downloads_for_queue_fifo(queue_id) {
             let mut to_spawn = Vec::new();
             {
                 let mut controls = self.active_controls.lock();
                 let active_in_q = all
                     .iter()
                     .filter(|d| {
-                        d.queue_id.as_deref() == Some(queue_id)
-                            && (controls.get(&d.id).is_some_and(|w| !w.stopping)
-                                || (d.status == DownloadStatus::Downloading
-                                    && !controls.contains_key(&d.id)))
+                        controls.get(&d.id).is_some_and(|w| !w.stopping)
+                            || (d.status == DownloadStatus::Downloading
+                                && !controls.contains_key(&d.id))
                     })
                     .count();
 
@@ -527,9 +621,7 @@ impl CoreManager {
                 let mut eligible: Vec<DownloadItem> = all
                     .into_iter()
                     .filter(|d| {
-                        d.queue_id.as_deref() == Some(queue_id)
-                            && (d.status == DownloadStatus::Paused
-                                || d.status == DownloadStatus::Queued)
+                        d.status == DownloadStatus::Paused || d.status == DownloadStatus::Queued
                     })
                     .collect();
 
@@ -570,6 +662,7 @@ impl CoreManager {
                                 ctrl: ctrl.clone(),
                                 stopping: false,
                                 relaunch_on_exit: false,
+                                local_limiter: None,
                             },
                         );
                         d.status = DownloadStatus::Downloading;
@@ -597,12 +690,11 @@ impl CoreManager {
 
     pub fn stop_queue_internal(self: &Arc<Self>, queue_id: &str) {
         self.set_queue_stopped(queue_id, true);
-        let all = self.db.list_downloads().unwrap_or_default();
-        let q_ids: HashSet<DownloadId> = all
-            .iter()
-            .filter(|d| d.queue_id.as_deref() == Some(queue_id))
-            .map(|d| d.id.clone())
-            .collect();
+        let all = self
+            .db
+            .list_downloads_for_queue_fifo(queue_id)
+            .unwrap_or_default();
+        let q_ids: HashSet<DownloadId> = all.iter().map(|d| d.id.clone()).collect();
 
         {
             let mut controls = self.active_controls.lock();
@@ -714,6 +806,21 @@ impl CoreManager {
         self.focus_requests.load(Ordering::SeqCst)
     }
 
+    /// Buffers a `BrowserCaptureRequested` event during cold start (until `get_initial_state`
+    /// signals the UI is mounted and drains `pending_captures`), and always emits live to any
+    /// already-subscribed listeners.
+    pub fn enqueue_or_emit_capture(&self, req: AddDownloadRequest) {
+        const MAX_PENDING_CAPTURES: usize = 50;
+        if !self.ui_ready.load(Ordering::SeqCst) {
+            let mut q = self.pending_captures.lock();
+            while q.len() >= MAX_PENDING_CAPTURES {
+                q.pop_front();
+            }
+            q.push_back(req.clone());
+        }
+        self.emit(CoreEvent::BrowserCaptureRequested(Box::new(req)));
+    }
+
     /// Handles a `fluxa://open` / `fluxa://add?...` deep link or direct CLI URL safely:
     /// - `fluxa://open` requests main window focus without adding a download.
     /// - `fluxa://add?...` emits `BrowserCaptureRequested` (never silent `StartNow`, ignoring `?dir=`).
@@ -726,7 +833,7 @@ impl CoreManager {
             }
             crate::ipc::DeepLinkAction::CaptureDialog(req) => {
                 self.request_window_focus();
-                self.emit(CoreEvent::BrowserCaptureRequested(Box::new(req)));
+                self.enqueue_or_emit_capture(req);
                 Ok(())
             }
             crate::ipc::DeepLinkAction::DirectCliAdd(req) => {
@@ -892,11 +999,10 @@ impl CoreManager {
             return Ok(());
         }
         let mut item = item.clone();
-        if let Ok(existing) = self.db.list_downloads() {
-            if let Some(cur) = existing.into_iter().find(|d| d.id == item.id) {
-                item.queue_id = cur.queue_id;
-                item.created_at = cur.created_at;
-            }
+        if let Ok(Some((queue_id, created_at))) = self.db.get_download_queue_and_created_at(&item.id)
+        {
+            item.queue_id = queue_id;
+            item.created_at = created_at;
         }
         self.downloads.write().insert(item.id.clone(), item.clone());
         self.db.upsert_download(&item, cookies)
@@ -910,11 +1016,10 @@ impl CoreManager {
         if self.is_cancelled_or_deleted(&item.id) {
             return;
         }
-        if let Ok(existing) = self.db.list_downloads() {
-            if let Some(cur) = existing.into_iter().find(|d| d.id == item.id) {
-                item.queue_id = cur.queue_id;
-                item.created_at = cur.created_at;
-            }
+        if let Ok(Some((queue_id, created_at))) = self.db.get_download_queue_and_created_at(&item.id)
+        {
+            item.queue_id = queue_id;
+            item.created_at = created_at;
         }
         item.revision = self.next_revision(&item.id);
         self.downloads.write().insert(item.id.clone(), item.clone());
@@ -1037,6 +1142,8 @@ impl CoreManager {
         for d in &mut downloads {
             d.revision = self.get_revision(&d.id);
         }
+        self.ui_ready.store(true, Ordering::SeqCst);
+        let pending_captures = self.pending_captures.lock().drain(..).collect();
         Ok(InitialStateSnapshot {
             downloads,
             categories: self.db.list_categories()?,
@@ -1048,10 +1155,12 @@ impl CoreManager {
             sniffed_media: self.sniffed_media.lock().iter().cloned().collect(),
             portable_mode: self.portable_mode,
             data_dir: self.data_dir.to_string_lossy().into_owned(),
+            pending_captures,
         })
     }
 
     /// Applies any matching `SiteRule` for the target URL's domain (custom headers, UA, connection cap, default folder).
+    /// Matches strictly on domain boundaries (`host == pattern || host.ends_with(".{pattern}")`).
     fn apply_site_rules(&self, req: &mut AddDownloadRequest) {
         let Ok(parsed) = url::Url::parse(&req.url) else {
             return;
@@ -1064,10 +1173,7 @@ impl CoreManager {
         };
 
         for rule in rules {
-            if host
-                .to_ascii_lowercase()
-                .contains(&rule.domain_pattern.to_ascii_lowercase())
-            {
+            if domain_matches_pattern(host, &rule.domain_pattern) {
                 for (k, v) in rule.headers {
                     req.headers.entry(k).or_insert(v);
                 }
@@ -1083,6 +1189,71 @@ impl CoreManager {
                 if req.dir.is_none() {
                     req.dir = rule.default_dir;
                 }
+            }
+        }
+    }
+
+    fn resolve_output_path_with_reserved(
+        &self,
+        dir: &std::path::Path,
+        file_name: &str,
+        policy: ConflictPolicy,
+        exclude_id: Option<&str>,
+    ) -> FluxaResult<PathBuf> {
+        let sanitized = sanitize_windows_filename(file_name);
+        let dir_norm = normalize_path_for_compare(dir);
+        let reserved: HashSet<String> = self
+            .downloads
+            .read()
+            .values()
+            .filter(|d| {
+                exclude_id.is_none_or(|eid| d.id != eid)
+                    && matches!(
+                        d.status,
+                        DownloadStatus::Downloading
+                            | DownloadStatus::Queued
+                            | DownloadStatus::Probing
+                            | DownloadStatus::Merging
+                            | DownloadStatus::Verifying
+                            | DownloadStatus::Retrying
+                            | DownloadStatus::Paused
+                    )
+                    && normalize_path_for_compare(std::path::Path::new(&d.dir)) == dir_norm
+            })
+            .map(|d| d.file_name.to_ascii_lowercase())
+            .collect();
+
+        let is_taken = |cand_name: &str| {
+            let p = dir.join(cand_name);
+            p.exists() || reserved.contains(&cand_name.to_ascii_lowercase())
+        };
+
+        if !is_taken(&sanitized) {
+            return Ok(dir.join(&sanitized));
+        }
+
+        match policy {
+            ConflictPolicy::Overwrite => Ok(dir.join(&sanitized)),
+            ConflictPolicy::Ask | ConflictPolicy::Skip => Err(FluxaError::FileConflict {
+                path: dir.join(&sanitized).to_string_lossy().into_owned(),
+            }),
+            ConflictPolicy::Rename => {
+                let (stem, ext) = match sanitized.rsplit_once('.') {
+                    Some((s, e)) if !s.is_empty() => (s.to_string(), Some(e.to_string())),
+                    _ => (sanitized.clone(), None),
+                };
+                for idx in 1..10_000u32 {
+                    let numbered = match &ext {
+                        Some(e) => format!("{stem} ({idx}).{e}"),
+                        None => format!("{stem} ({idx})"),
+                    };
+                    if !is_taken(&numbered) {
+                        return Ok(dir.join(numbered));
+                    }
+                }
+                Err(FluxaError::FileConflict {
+                    path: dir.join(&sanitized).to_string_lossy().into_owned(),
+                })
             }
         }
     }
@@ -1196,9 +1367,11 @@ impl CoreManager {
                         .iter()
                         .find(|c| c.id == "cat-torrents" || c.id == "torrents")
                         .map(|c| c.id.clone())
-                        .unwrap_or_else(|| match_category_for_extension(&ext, &categories))
+                        .unwrap_or_else(|| {
+                            match_category_for_url_and_ext(&req.url, &ext, &categories)
+                        })
                 } else {
-                    match_category_for_extension(&ext, &categories)
+                    match_category_for_url_and_ext(&req.url, &ext, &categories)
                 }
             });
 
@@ -1210,21 +1383,38 @@ impl CoreManager {
                 .unwrap_or_else(|| settings.default_download_dir.clone())
         });
 
-        let resolved_path = resolve_output_path(
-            std::path::Path::new(&dir),
-            &file_name,
-            req.conflict_policy,
-        )?;
-        let final_file_name = resolved_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&file_name)
-            .to_string();
+        let effective_conflict_policy = req.conflict_policy.unwrap_or(settings.conflict_policy);
+        let (final_file_name, conflict_needs_decision) = match self
+            .resolve_output_path_with_reserved(
+                std::path::Path::new(&dir),
+                &file_name,
+                effective_conflict_policy,
+                None,
+            ) {
+            Ok(resolved_path) => {
+                let name = resolved_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+                (name, None)
+            }
+            Err(FluxaError::FileConflict { path })
+                if effective_conflict_policy == ConflictPolicy::Ask =>
+            {
+                (sanitize_windows_filename(&file_name), Some(path))
+            }
+            Err(e) => return Err(e),
+        };
 
-        let status = match req.start_mode {
-            StartMode::StartNow => DownloadStatus::Downloading,
-            StartMode::AddToQueue => DownloadStatus::Queued,
-            StartMode::SaveForLater => DownloadStatus::Paused,
+        let status = if conflict_needs_decision.is_some() {
+            DownloadStatus::NeedsDecision
+        } else {
+            match req.start_mode {
+                StartMode::StartNow => DownloadStatus::Downloading,
+                StartMode::AddToQueue => DownloadStatus::Queued,
+                StartMode::SaveForLater => DownloadStatus::Paused,
+            }
         };
 
         let size = if let Some(ref meta) = torrent_meta {
@@ -1291,7 +1481,7 @@ impl CoreManager {
             mode: probe_opt
                 .as_ref()
                 .map(|p| p.mode)
-                .unwrap_or(StreamMode::Segmented),
+                .unwrap_or(StreamMode::Single),
             category_id,
             queue_id: req.queue_id.clone(),
             max_connections: req
@@ -1311,7 +1501,9 @@ impl CoreManager {
             checksum_algo: req.checksum_algo,
             expected_checksum: req.expected_checksum.clone(),
             computed_checksum: None,
-            error: None,
+            error: conflict_needs_decision.as_ref().map(|p| {
+                format!("FILE_CONFLICT: File already exists at {p}. Rename, overwrite, or skip?")
+            }),
             segments: Vec::new(),
             post_action: req.post_action.clone(),
             tags: req.tags.clone(),
@@ -1325,43 +1517,82 @@ impl CoreManager {
             peers: None,
         };
 
+        let extras = DownloadExecutionExtras {
+            proxy: req.proxy.clone(),
+            auth: req.auth.clone(),
+            ignore_tls_errors: req.ignore_tls_errors.unwrap_or(false),
+            audio_only_format: req.audio_only_format.clone(),
+            subtitle_langs: req.subtitle_langs.clone(),
+            selected_file_indices: req.selected_file_indices.clone(),
+            sequential_torrent: req.sequential_torrent,
+        };
+
         self.unmark_cancelled_or_deleted(&item.id);
         self.batcher.unremove_download(&item.id);
         self.db.upsert_download(&item, req.cookies.as_deref())?;
-        self.emit_upserted(item.clone());
+        let _ = self.db.save_download_extras(&item.id, &extras);
+
+        if conflict_needs_decision.is_some() {
+            self.emit_upserted(item.clone());
+            return Ok(item);
+        }
 
         if req.start_mode == StartMode::StartNow {
             if let Some(ref qid) = item.queue_id {
                 // Explicit StartNow clears stopped_queues for that queue
                 self.set_queue_stopped(qid, false);
             }
-            let mut can_start = true;
-            if let Some(ref qid) = item.queue_id {
-                if let Ok(queues) = self.db.list_queues() {
-                    if let Some(q) = queues.into_iter().find(|q| &q.id == qid) {
-                        let active_ctrls = self.active_controls.lock();
-                        let active_in_q = self
-                            .db
-                            .list_downloads()?
-                            .iter()
-                            .filter(|d| {
-                                d.id != item.id
-                                    && d.queue_id.as_deref() == Some(qid.as_str())
-                                    && (active_ctrls.get(&d.id).is_some_and(|w| !w.stopping)
-                                        || (d.status == DownloadStatus::Downloading
-                                            && !active_ctrls.contains_key(&d.id)))
-                            })
-                            .count();
-                        drop(active_ctrls);
-                        if self.is_queue_stopped(qid) || active_in_q >= q.max_parallel as usize {
-                            can_start = false;
+            let reserved_worker = {
+                let mut controls = self.active_controls.lock();
+                let mut can_start = true;
+                if let Some(ref qid) = item.queue_id {
+                    if let Ok(queues) = self.db.list_queues() {
+                        if let Some(q) = queues.into_iter().find(|q| &q.id == qid) {
+                            let active_in_q = self
+                                .db
+                                .list_downloads_for_queue_fifo(qid)?
+                                .iter()
+                                .filter(|d| {
+                                    d.id != item.id
+                                        && (controls.get(&d.id).is_some_and(|w| !w.stopping)
+                                            || (d.status == DownloadStatus::Downloading
+                                                && !controls.contains_key(&d.id)))
+                                })
+                                .count();
+                            if self.is_queue_stopped(qid) || active_in_q >= q.max_parallel as usize {
+                                can_start = false;
+                            }
                         }
                     }
                 }
-            }
+                if can_start && !controls.contains_key(&item.id) {
+                    let gen = self
+                        .next_worker_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let ctrl = JobControlHandle::new();
+                    controls.insert(
+                        item.id.clone(),
+                        ActiveWorker {
+                            generation: gen,
+                            ctrl: ctrl.clone(),
+                            stopping: false,
+                            relaunch_on_exit: false,
+                            local_limiter: None,
+                        },
+                    );
+                    Some((gen, ctrl))
+                } else {
+                    None
+                }
+            };
 
-            if can_start {
-                self.spawn_download_worker(item.id.clone());
+            if let Some((gen, ctrl)) = reserved_worker {
+                self.emit_upserted(item.clone());
+                let mgr = Arc::clone(self);
+                let id_cloned = item.id.clone();
+                tokio::spawn(async move {
+                    let _ = mgr.execute_download_task(id_cloned, gen, ctrl).await;
+                });
             } else {
                 let mut queued_item = item.clone();
                 queued_item.status = DownloadStatus::Queued;
@@ -1369,39 +1600,40 @@ impl CoreManager {
                 self.emit_upserted(queued_item.clone());
                 return Ok(queued_item);
             }
+        } else {
+            self.emit_upserted(item.clone());
         }
 
         Ok(item)
     }
 
     fn cleanup_worker_on_exit(self: &Arc<Self>, id: &DownloadId, gen: u64, pump_if_freed: bool) {
-        let (was_authoritative, relaunch) = {
+        let (was_authoritative, relaunch, active_remaining) = {
             let mut controls = self.active_controls.lock();
             if let Some(entry) = controls.get(id) {
                 if entry.generation == gen {
                     let relaunch = entry.relaunch_on_exit;
                     controls.remove(id);
-                    (true, relaunch)
+                    (true, relaunch, controls.len())
                 } else {
-                    (false, false)
+                    (false, false, controls.len())
                 }
             } else {
-                (false, false)
+                (false, false, controls.len())
             }
         };
 
         if was_authoritative {
+            if active_remaining == 0 && !relaunch {
+                self.get_power_controller().set_prevent_sleep(false);
+            }
             if relaunch {
                 self.in_flight_tasks.lock().remove(id);
                 self.spawn_download_worker(id.clone());
             } else if pump_if_freed {
-                if let Ok(all) = self.db.list_downloads() {
-                    if let Some(cur) = all.into_iter().find(|d| &d.id == id) {
-                        if let Some(ref qid) = cur.queue_id {
-                            if !self.is_queue_stopped(qid) {
-                                self.pump_queue(qid);
-                            }
-                        }
+                if let Ok(Some((Some(qid), _))) = self.db.get_download_queue_and_created_at(id) {
+                    if !self.is_queue_stopped(&qid) {
+                        self.pump_queue(&qid);
                     }
                 }
             }
@@ -1425,6 +1657,7 @@ impl CoreManager {
                     ctrl: ctrl.clone(),
                     stopping: false,
                     relaunch_on_exit: false,
+                    local_limiter: None,
                 },
             );
             (gen, ctrl)
@@ -1473,7 +1706,7 @@ impl CoreManager {
                 return Ok(());
             }
 
-            let mut item = match self.db.list_downloads()?.into_iter().find(|d| d.id == id) {
+            let mut item = match self.db.get_download(&id)? {
                 Some(it) => it,
                 None => {
                     self.cleanup_worker_on_exit(&id, gen, true);
@@ -1542,8 +1775,115 @@ impl CoreManager {
                 return Ok(());
             }
 
-            let limiter =
-                HierarchicalLimiter::new(self.global_limiter.clone(), item.speed_limit_bps);
+            let extras = self.db.load_download_extras(&id).unwrap_or_default();
+            let effective_proxy = extras.proxy.as_ref().unwrap_or(&settings.proxy);
+            let ffmpeg_bin = fluxa_media::resolve_sidecar(
+                "ffmpeg",
+                settings.ffmpeg_path.as_deref(),
+                &self.data_dir,
+            );
+
+            let local_limiter = TokenBucketLimiter::new(item.speed_limit_bps);
+            {
+                let mut controls = self.active_controls.lock();
+                if let Some(worker) = controls.get_mut(&id) {
+                    if worker.generation == gen {
+                        worker.local_limiter = Some(local_limiter.clone());
+                    }
+                }
+            }
+            let queue_limiter = item
+                .queue_id
+                .as_deref()
+                .map(|qid| self.get_or_create_queue_limiter(qid));
+            let limiter = HierarchicalLimiter::with_queue_and_local(
+                self.global_limiter.clone(),
+                queue_limiter,
+                local_limiter,
+            );
+
+            // Handle Metalink (.meta4 / .metalink) by resolving XML mirrors & checksum first
+            if item.kind == DownloadKind::Metalink {
+                let client = fluxa_engine::build_http_client(
+                    Some(effective_proxy),
+                    fluxa_engine::HttpClientOptions {
+                        headers: Some(&item.headers),
+                        user_agent: item.user_agent.as_deref(),
+                        referer: item.referer.as_deref(),
+                        ignore_tls_errors: extras.ignore_tls_errors,
+                        ..fluxa_engine::HttpClientOptions::default()
+                    },
+                )?;
+                let meta_res: FluxaResult<()> = async {
+                    let resp = client
+                        .get(&item.url)
+                        .timeout(Duration::from_secs(30))
+                        .send()
+                        .await
+                        .map_err(|e| FluxaError::Network(e.to_string()))?;
+                    if !resp.status().is_success() {
+                        return Err(FluxaError::HttpStatus {
+                            status: resp.status().as_u16(),
+                            message: "Failed to fetch Metalink descriptor".into(),
+                        });
+                    }
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| FluxaError::Network(e.to_string()))?;
+                    if bytes.len() > 5 * 1024 * 1024 {
+                        return Err(FluxaError::SecurityViolation(
+                            "Metalink descriptor exceeds 5 MiB limit".into(),
+                        ));
+                    }
+                    let xml_text = String::from_utf8_lossy(&bytes);
+                    let specs = parse_metalink_xml(&xml_text)?;
+                    let first = specs.into_iter().next().ok_or_else(|| {
+                        FluxaError::Protocol("Metalink contains no downloadable files".into())
+                    })?;
+                    let primary = first.urls[0].clone();
+                    item.url = primary.clone();
+                    item.final_url = Some(primary.clone());
+                    item.mirrors = first.urls.into_iter().skip(1).collect();
+                    let target_path = self.resolve_output_path_with_reserved(
+                        std::path::Path::new(&item.dir),
+                        &first.file_name,
+                        settings.conflict_policy,
+                        Some(&item.id),
+                    )?;
+                    if let Some(name) = target_path.file_name().and_then(|s| s.to_str()) {
+                        item.file_name = name.to_string();
+                    }
+                    if let Some(sz) = first.size {
+                        item.size = Some(sz);
+                    }
+                    if let Some((algo, hex_hash)) = first.checksum {
+                        item.checksum_algo = Some(algo);
+                        item.expected_checksum = Some(hex_hash);
+                    }
+                    item.kind = classify_download_kind(&primary, None);
+                    item.mode = if item.size.is_some() {
+                        StreamMode::Segmented
+                    } else {
+                        StreamMode::Single
+                    };
+                    self.safe_upsert_download(&item, None)?;
+                    self.emit_upserted(item.clone());
+                    Ok(())
+                }
+                .await;
+
+                match meta_res {
+                    Ok(()) => {
+                        attempt = 0;
+                        continue;
+                    }
+                    Err(e) => {
+                        self.cleanup_worker_on_exit(&id, gen, false);
+                        return self.finalize_item_after_run(item, Err(e)).await;
+                    }
+                }
+            }
 
             let outcome_res = if item.kind == DownloadKind::Hls {
                 let out_path = PathBuf::from(&item.dir).join(&item.file_name);
@@ -1558,12 +1898,14 @@ impl CoreManager {
                     item.downloaded,
                 )));
 
-                let res = download_hls_stream(
+                let res = download_hls_stream_with_ffmpeg(
                     &item.url,
                     item.media_format_id.as_deref(),
                     &item.headers,
                     cookies.as_deref(),
-                    Some(&settings.proxy),
+                    Some(effective_proxy),
+                    extras.ignore_tls_errors,
+                    ffmpeg_bin.as_deref(),
                     &out_path,
                     &limiter,
                     {
@@ -1594,6 +1936,20 @@ impl CoreManager {
                             u.downloaded = bytes;
                             u.speed_bps = speed_bps;
                             u.eta_secs = eta_secs;
+                            if let Some(et) = est_total {
+                                u.size = Some(et);
+                            }
+                        }
+                        {
+                            let mut d_map = mgr_hls.downloads.write();
+                            if let Some(d) = d_map.get_mut(&id_for_prog) {
+                                d.downloaded = bytes;
+                                d.speed_bps = speed_bps;
+                                d.eta_secs = eta_secs;
+                                if let Some(et) = est_total {
+                                    d.size = Some(et);
+                                }
+                            }
                         }
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
@@ -1645,12 +2001,14 @@ impl CoreManager {
                     item.downloaded,
                 )));
 
-                let res = fluxa_media::download_dash_stream(
+                let res = download_dash_stream_with_ffmpeg(
                     &item.url,
                     item.media_format_id.as_deref(),
                     &item.headers,
                     cookies.as_deref(),
-                    Some(&settings.proxy),
+                    Some(effective_proxy),
+                    extras.ignore_tls_errors,
+                    ffmpeg_bin.as_deref(),
                     &out_path,
                     &limiter,
                     {
@@ -1681,6 +2039,20 @@ impl CoreManager {
                             u.downloaded = bytes;
                             u.speed_bps = speed_bps;
                             u.eta_secs = eta_secs;
+                            if let Some(et) = est_total {
+                                u.size = Some(et);
+                            }
+                        }
+                        {
+                            let mut d_map = mgr_dash.downloads.write();
+                            if let Some(d) = d_map.get_mut(&id_for_prog) {
+                                d.downloaded = bytes;
+                                d.speed_bps = speed_bps;
+                                d.eta_secs = eta_secs;
+                                if let Some(et) = est_total {
+                                    d.size = Some(et);
+                                }
+                            }
                         }
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
@@ -1744,11 +2116,14 @@ impl CoreManager {
                 let initial_size = item.size;
                 let item_for_upsert = Arc::new(parking_lot::Mutex::new(item.clone()));
                 let item_upsert_cb = Arc::clone(&item_for_upsert);
+                let pending_resolved_name = Arc::new(parking_lot::Mutex::new(None::<String>));
+                let pending_resolved_cb = Arc::clone(&pending_resolved_name);
 
-                let res = fluxa_torrent::run_supervised_torrent_download(
+                let res = fluxa_torrent::run_supervised_torrent_download_with_files(
                     &self.torrent_mgr,
                     &item.url,
                     &out_dir,
+                    extras.selected_file_indices.clone(),
                     {
                         let c = ctrl_tor.clone();
                         let m = mgr_tor.clone();
@@ -1765,19 +2140,12 @@ impl CoreManager {
                         if ctrl_tor.is_paused() || ctrl_tor.is_cancelled() {
                             return;
                         }
+                        // Defer renaming magnet directory until completion so resume/OpenFolder
+                        // never desyncs from the directory librqbit is actively writing into.
                         if let Some(ref r_name) = stats.resolved_name {
                             let clean = sanitize_windows_filename(r_name.trim());
-                            let cur_name = item_upsert_cb.lock().file_name.clone();
-                            if !clean.is_empty()
-                                && (cur_name.starts_with("torrent-") || cur_name == "magnet-download")
-                                && clean != cur_name
-                            {
-                                let mut u = item_upsert_cb.lock();
-                                u.file_name = clean.clone();
-                                let db_item = u.clone();
-                                drop(u);
-                                let _ = mgr_tor.safe_upsert_download(&db_item, None);
-                                mgr_tor.emit_upserted(db_item);
+                            if !clean.is_empty() {
+                                *pending_resolved_cb.lock() = Some(clean);
                             }
                         }
                         let effective_downloaded = if stats.downloaded_bytes == 0 && initial_downloaded > 0 {
@@ -1835,6 +2203,29 @@ impl CoreManager {
                     Ok(total_bytes) => {
                         let u = item_for_upsert.lock();
                         item.file_name = u.file_name.clone();
+                        drop(u);
+                        if !is_single_file_torrent
+                            && (item.file_name.starts_with("torrent-")
+                                || item.file_name == "magnet-download")
+                        {
+                            if let Some(clean) = pending_resolved_name.lock().take() {
+                                if clean != item.file_name {
+                                    if let Ok(target_dir) = resolve_output_path(
+                                        std::path::Path::new(&item.dir),
+                                        &clean,
+                                        ConflictPolicy::Rename,
+                                    ) {
+                                        if std::fs::rename(&out_dir, &target_dir).is_ok() {
+                                            if let Some(new_name) =
+                                                target_dir.file_name().and_then(|s| s.to_str())
+                                            {
+                                                item.file_name = new_name.to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         item.size = Some(total_bytes);
                         item.downloaded = total_bytes;
                         item.status = DownloadStatus::Completed;
@@ -1858,11 +2249,9 @@ impl CoreManager {
                 || item.media_type.as_deref() == Some("ytdlp")
                 || item.media_format_id.is_some()
             {
-                let settings = self.db.load_settings().unwrap_or_default();
                 match fluxa_media::resolve_sidecar("yt-dlp", settings.yt_dlp_path.as_deref(), &self.data_dir) {
                     None => Err(FluxaError::NotFound("yt-dlp not found — install yt-dlp or set its path in Settings -> Media Tools".into())),
                     Some(ytdlp_bin) => {
-                        let ffmpeg_bin = fluxa_media::resolve_sidecar("ffmpeg", settings.ffmpeg_path.as_deref(), &self.data_dir);
                         let cookies = self.db.load_decrypted_cookies(&id);
                         let id_for_prog = id.clone();
                         let mgr_ytdlp = Arc::clone(self);
@@ -1872,7 +2261,24 @@ impl CoreManager {
                         let item_total_cb = Arc::clone(&item_total);
                         let item_upsert_cb = Arc::clone(&item_for_upsert);
 
-                        let res = fluxa_media::run_supervised_ytdlp_download(
+                        let effective_rate = match (
+                            item.speed_limit_bps,
+                            self.global_limiter.limit(),
+                        ) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        let ytdlp_extra = YtDlpExtraOptions {
+                            proxy: Some(effective_proxy.clone()),
+                            limit_rate_bps: effective_rate,
+                            audio_only_format: extras.audio_only_format.clone(),
+                            subtitle_langs: extras.subtitle_langs.clone(),
+                            ignore_tls_errors: extras.ignore_tls_errors,
+                        };
+
+                        let res = fluxa_media::run_supervised_ytdlp_download_with_opts(
                             &ytdlp_bin,
                             ffmpeg_bin.as_deref(),
                             &item.url,
@@ -1882,6 +2288,7 @@ impl CoreManager {
                             cookies.as_deref(),
                             item.referer.as_deref(),
                             item.user_agent.as_deref(),
+                            &ytdlp_extra,
                             {
                                 let c = ctrl_ytdlp.clone();
                                 let m = mgr_ytdlp.clone();
@@ -1966,6 +2373,19 @@ impl CoreManager {
                                 }
                             }
                         }
+                        {
+                            let mut d_map = mgr_ftp.downloads.write();
+                            if let Some(d) = d_map.get_mut(&id_for_prog) {
+                                d.downloaded = bytes;
+                                d.speed_bps = speed_bps;
+                                d.eta_secs = eta_secs;
+                                if let Some(tot) = total_size_opt {
+                                    if d.size.is_none() || d.size == Some(0) {
+                                        d.size = Some(tot);
+                                    }
+                                }
+                            }
+                        }
                         batcher.record_diff(ProgressDiff {
                             id: id_for_prog.clone(),
                             revision: mgr_ftp.next_revision(&id_for_prog),
@@ -2020,9 +2440,9 @@ impl CoreManager {
                     cookies,
                     referer: item.referer.clone(),
                     user_agent: item.user_agent.clone(),
-                    auth: None,
-                    proxy: Some(settings.proxy.clone()),
-                    ignore_tls_errors: false,
+                    auth: extras.auth.clone(),
+                    proxy: Some(effective_proxy.clone()),
+                    ignore_tls_errors: extras.ignore_tls_errors,
                     etag: item.etag.clone(),
                     last_modified: item.last_modified.clone(),
                     checksum_algo: item.checksum_algo,
@@ -2120,11 +2540,10 @@ impl CoreManager {
                 res.map(|o| (o.total_bytes, o.verified_checksum))
             };
 
-            if let Ok(all) = self.db.list_downloads() {
-                if let Some(cur) = all.into_iter().find(|d| d.id == id) {
-                    item.queue_id = cur.queue_id;
-                    item.created_at = cur.created_at;
-                }
+            if let Ok(Some((queue_id, created_at))) = self.db.get_download_queue_and_created_at(&id)
+            {
+                item.queue_id = queue_id;
+                item.created_at = created_at;
             }
 
             if self.is_cancelled_or_deleted(&id)
@@ -2147,9 +2566,9 @@ impl CoreManager {
                 }
                 let current_status = self
                     .db
-                    .list_downloads()
+                    .get_download(&id)
                     .ok()
-                    .and_then(|all| all.into_iter().find(|d| d.id == id))
+                    .flatten()
                     .map(|d| d.status)
                     .unwrap_or(DownloadStatus::Paused);
                 let target_status = if current_status == DownloadStatus::Queued {
@@ -2326,11 +2745,39 @@ impl CoreManager {
                                 return Ok(());
                             }
                             let segs = self.db.load_segments(&id).unwrap_or_default();
-                            item.downloaded = segs.iter().map(|s| s.downloaded).sum();
-                            item.status = DownloadStatus::Paused;
+                            if !segs.is_empty() {
+                                item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                            }
+                            let current_status = self
+                                .db
+                                .get_download(&id)
+                                .ok()
+                                .flatten()
+                                .map(|d| d.status)
+                                .unwrap_or(DownloadStatus::Paused);
+                            item.status = if current_status == DownloadStatus::Queued {
+                                DownloadStatus::Queued
+                            } else {
+                                DownloadStatus::Paused
+                            };
+                            item.error = None;
                             item.speed_bps = 0;
+                            item.eta_secs = None;
                             self.safe_upsert_download(&item, None)?;
-                            self.emit_upserted(item);
+                            self.emit_upserted(item.clone());
+                            self.batcher.record_diff(ProgressDiff {
+                                id: id.clone(),
+                                revision: self.next_revision(&id),
+                                downloaded: item.downloaded,
+                                size: item.size,
+                                speed_bps: 0,
+                                eta_secs: None,
+                                status: item.status,
+                                error: None,
+                                segments: Vec::new(),
+                                upload_speed_bps: None,
+                                peers: None,
+                            });
                             self.cleanup_worker_on_exit(&id, gen, true);
                             return Ok(());
                         }
@@ -2351,11 +2798,39 @@ impl CoreManager {
                                     return Ok(());
                                 }
                                 let segs = self.db.load_segments(&id).unwrap_or_default();
-                                item.downloaded = segs.iter().map(|s| s.downloaded).sum();
-                                item.status = DownloadStatus::Paused;
+                                if !segs.is_empty() {
+                                    item.downloaded = segs.iter().map(|s| s.downloaded).sum();
+                                }
+                                let current_status = self
+                                    .db
+                                    .get_download(&id)
+                                    .ok()
+                                    .flatten()
+                                    .map(|d| d.status)
+                                    .unwrap_or(DownloadStatus::Paused);
+                                item.status = if current_status == DownloadStatus::Queued {
+                                    DownloadStatus::Queued
+                                } else {
+                                    DownloadStatus::Paused
+                                };
+                                item.error = None;
                                 item.speed_bps = 0;
+                                item.eta_secs = None;
                                 self.safe_upsert_download(&item, None)?;
-                                self.emit_upserted(item);
+                                self.emit_upserted(item.clone());
+                                self.batcher.record_diff(ProgressDiff {
+                                    id: id.clone(),
+                                    revision: self.next_revision(&id),
+                                    downloaded: item.downloaded,
+                                    size: item.size,
+                                    speed_bps: 0,
+                                    eta_secs: None,
+                                    status: item.status,
+                                    error: None,
+                                    segments: Vec::new(),
+                                    upload_speed_bps: None,
+                                    peers: None,
+                                });
                                 self.cleanup_worker_on_exit(&id, gen, true);
                                 return Ok(());
                             }
@@ -2374,11 +2849,11 @@ impl CoreManager {
         if self.is_cancelled_or_deleted(&item.id) {
             return Ok(());
         }
-        if let Ok(all) = self.db.list_downloads() {
-            if let Some(cur) = all.into_iter().find(|d| d.id == item.id) {
-                item.queue_id = cur.queue_id;
-                item.created_at = cur.created_at;
-            }
+        if let Ok(Some((queue_id, created_at))) =
+            self.db.get_download_queue_and_created_at(&item.id)
+        {
+            item.queue_id = queue_id;
+            item.created_at = created_at;
         }
         let settings = self.db.load_settings()?;
 
@@ -2401,10 +2876,31 @@ impl CoreManager {
                             item.id,
                             item.file_name
                         );
+                        let _ = self.db.delete_segments(&item.id);
+                        item.segments.clear();
+                        item.downloaded = 0;
                         item.status = DownloadStatus::Failed;
                         item.error = Some(av_err.to_string());
+                        item.speed_bps = 0;
+                        item.eta_secs = None;
                         self.safe_upsert_download(&item, None)?;
-                        self.emit_upserted(item);
+                        self.emit_upserted(item.clone());
+                        self.batcher.record_diff(ProgressDiff {
+                            id: item.id.clone(),
+                            revision: self.next_revision(&item.id),
+                            downloaded: 0,
+                            size: item.size,
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::Failed,
+                            error: item.error.clone(),
+                            segments: Vec::new(),
+                            upload_speed_bps: None,
+                            peers: None,
+                        });
+                        if let Some(ref qid) = item.queue_id {
+                            self.pump_queue(qid);
+                        }
                         return Err(av_err);
                     }
                 }
@@ -2590,6 +3086,13 @@ impl CoreManager {
                     item.id,
                     item.file_name
                 );
+                if matches!(err, FluxaError::ChecksumMismatch { .. }) {
+                    // Clear completed segments and partial artifact so Retry starts clean
+                    let _ = self.db.delete_segments(&item.id);
+                    self.cleanup_partial_artifacts(&item);
+                    item.segments.clear();
+                    item.downloaded = 0;
+                }
                 item.status = DownloadStatus::Failed;
                 item.error = Some(err.to_string());
                 item.speed_bps = 0;
@@ -2639,7 +3142,7 @@ impl CoreManager {
                 }
             }
         }
-        let Ok(all) = self.db.list_downloads() else {
+        let Ok(all) = self.db.list_downloads_for_queue_fifo(queue_id) else {
             return;
         };
 
@@ -2649,10 +3152,9 @@ impl CoreManager {
             let active_in_q = all
                 .iter()
                 .filter(|d| {
-                    d.queue_id.as_deref() == Some(queue_id)
-                        && (controls.get(&d.id).is_some_and(|w| !w.stopping || w.relaunch_on_exit)
-                            || (d.status == DownloadStatus::Downloading
-                                && !controls.contains_key(&d.id)))
+                    controls.get(&d.id).is_some_and(|w| !w.stopping || w.relaunch_on_exit)
+                        || (d.status == DownloadStatus::Downloading
+                            && !controls.contains_key(&d.id))
                 })
                 .count();
 
@@ -2662,9 +3164,10 @@ impl CoreManager {
             }
 
             let mut filled = 0;
-            for mut d in all.into_iter().filter(|d| {
-                d.queue_id.as_deref() == Some(queue_id) && d.status == DownloadStatus::Queued
-            }) {
+            for mut d in all
+                .into_iter()
+                .filter(|d| d.status == DownloadStatus::Queued)
+            {
                 if filled >= slots {
                     break;
                 }
@@ -2688,6 +3191,7 @@ impl CoreManager {
                             ctrl: ctrl.clone(),
                             stopping: false,
                             relaunch_on_exit: false,
+                            local_limiter: None,
                         },
                     );
                     d.status = DownloadStatus::Downloading;
@@ -2714,26 +3218,35 @@ impl CoreManager {
         let Some(q) = queues.into_iter().find(|q| q.id == queue_id) else {
             return;
         };
-        let Some(ref sched_id) = q.schedule_id else {
-            return;
-        };
-        let Ok(schedules) = self.db.list_schedules() else {
-            return;
-        };
-        let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) else {
-            return;
-        };
-        if !sched.enabled || matches!(sched.action_on_finish, FinishScheduleAction::None) {
+
+        let mut finish_action = FinishScheduleAction::None;
+        if let Some(ref sched_id) = q.schedule_id {
+            if let Ok(schedules) = self.db.list_schedules() {
+                if let Some(sched) = schedules.into_iter().find(|s| &s.id == sched_id) {
+                    if sched.enabled && !matches!(sched.action_on_finish, FinishScheduleAction::None)
+                    {
+                        finish_action = sched.action_on_finish;
+                    }
+                }
+            }
+        }
+        if matches!(finish_action, FinishScheduleAction::None) {
+            if let Ok(settings) = self.db.load_settings() {
+                if !matches!(
+                    settings.default_post_queue_action,
+                    FinishScheduleAction::None
+                ) {
+                    finish_action = settings.default_post_queue_action;
+                }
+            }
+        }
+        if matches!(finish_action, FinishScheduleAction::None) {
             return;
         }
 
-        let Ok(all) = self.db.list_downloads() else {
+        let Ok(in_queue) = self.db.list_downloads_for_queue_fifo(queue_id) else {
             return;
         };
-        let in_queue: Vec<_> = all
-            .into_iter()
-            .filter(|d| d.queue_id.as_deref() == Some(queue_id))
-            .collect();
         if in_queue.is_empty() {
             return;
         }
@@ -2741,6 +3254,7 @@ impl CoreManager {
         let remaining_in_queue = in_queue.iter().any(|d| {
             d.status == DownloadStatus::Queued
                 || d.status == DownloadStatus::Downloading
+                || d.status == DownloadStatus::Retrying
                 || active_ctrls.contains_key(&d.id)
         });
         if !remaining_in_queue {
@@ -2750,7 +3264,7 @@ impl CoreManager {
                 .is_some_and(|h| !h.is_cancelled());
             if !already_active {
                 drop(handle_guard);
-                self.start_finish_action_countdown(sched.action_on_finish, 60);
+                self.start_finish_action_countdown(finish_action, 60);
             }
         }
     }
@@ -2768,7 +3282,7 @@ impl CoreManager {
             }
         }
         let in_memory = self.downloads.read().get(id).cloned();
-        let db_item = self.db.list_downloads().ok().and_then(|all| all.into_iter().find(|d| &d.id == id));
+        let db_item = self.db.get_download(id).ok().flatten();
         let mut item = match (in_memory, db_item) {
             (Some(mut mem), Some(db)) => {
                 mem.downloaded = mem.downloaded.max(db.downloaded);
@@ -2843,7 +3357,7 @@ impl CoreManager {
             }
         }
         let in_memory = self.downloads.read().get(id).cloned();
-        let db_item = self.db.list_downloads().ok().and_then(|all| all.into_iter().find(|d| &d.id == id));
+        let db_item = self.db.get_download(id).ok().flatten();
         let mut item = match (in_memory, db_item) {
             (Some(mut mem), Some(db)) => {
                 mem.downloaded = mem.downloaded.max(db.downloaded);
@@ -2907,7 +3421,7 @@ impl CoreManager {
         if self.is_cancelled_or_deleted(id) {
             return Ok(());
         }
-        let Some(mut item) = self.db.list_downloads()?.into_iter().find(|d| &d.id == id) else {
+        let Some(mut item) = self.db.get_download(id)? else {
             return Ok(());
         };
 
@@ -2961,11 +3475,10 @@ impl CoreManager {
                 if let Some(q) = queues.into_iter().find(|q| &q.id == qid) {
                     let active_in_q = self
                         .db
-                        .list_downloads()?
+                        .list_downloads_for_queue_fifo(qid)?
                         .iter()
                         .filter(|d| {
                             &d.id != id
-                                && d.queue_id.as_deref() == Some(qid.as_str())
                                 && (controls.get(&d.id).is_some_and(|w| !w.stopping)
                                     || (d.status == DownloadStatus::Downloading
                                         && !controls.contains_key(&d.id)))
@@ -3007,6 +3520,7 @@ impl CoreManager {
                     ctrl: ctrl.clone(),
                     stopping: false,
                     relaunch_on_exit: false,
+                    local_limiter: None,
                 },
             );
             item.status = DownloadStatus::Downloading;
@@ -3035,7 +3549,7 @@ impl CoreManager {
         } else {
             PathBuf::from(&item.dir).join(&item.file_name)
         };
-        if final_path.exists() {
+        if item.status == DownloadStatus::Completed && final_path.exists() {
             return true;
         }
 
@@ -3107,15 +3621,26 @@ impl CoreManager {
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&item.file_name);
+            let url_video_id = extract_ytdlp_url_id(&item.url);
+            let is_generic_name = matches!(
+                stem.to_ascii_lowercase().as_str(),
+                "watch" | "download" | "video" | "index"
+            );
             for search_dir in [std::path::Path::new(&item.dir), temp_dir.as_path()] {
                 if search_dir.is_dir() {
                     if let Ok(entries) = std::fs::read_dir(search_dir) {
                         for entry in entries.flatten() {
                             let name = entry.file_name().to_string_lossy().to_string();
+                            let is_partial = name.contains(".part") || name.ends_with(".ytdl");
+                            if !is_partial {
+                                continue;
+                            }
                             let matches_prefix =
                                 name.starts_with(&item.file_name) || name.starts_with(stem);
-                            let is_partial = name.contains(".part") || name.ends_with(".ytdl");
-                            if matches_prefix && is_partial {
+                            let matches_url_id = url_video_id
+                                .as_deref()
+                                .is_some_and(|vid| name.contains(vid));
+                            if matches_prefix || (is_generic_name && matches_url_id) {
                                 return true;
                             }
                         }
@@ -3195,15 +3720,26 @@ impl CoreManager {
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&d.file_name);
+                let url_video_id = extract_ytdlp_url_id(&d.url);
+                let is_generic_name = matches!(
+                    stem.to_ascii_lowercase().as_str(),
+                    "watch" | "download" | "video" | "index"
+                );
                 let dir = std::path::Path::new(&d.dir);
                 if dir.is_dir() {
                     if let Ok(entries) = std::fs::read_dir(dir) {
                         for entry in entries.flatten() {
                             let name = entry.file_name().to_string_lossy().to_string();
+                            let is_partial = name.contains(".part") || name.ends_with(".ytdl");
+                            if !is_partial {
+                                continue;
+                            }
                             let matches_prefix =
                                 name.starts_with(&d.file_name) || name.starts_with(stem);
-                            let is_partial = name.contains(".part") || name.ends_with(".ytdl");
-                            if matches_prefix && is_partial {
+                            let matches_url_id = url_video_id
+                                .as_deref()
+                                .is_some_and(|vid| name.contains(vid));
+                            if matches_prefix || (is_generic_name && matches_url_id) {
                                 let _ = std::fs::remove_file(entry.path());
                             }
                         }
@@ -3230,7 +3766,7 @@ impl CoreManager {
     pub async fn restart_download(self: &Arc<Self>, id: &DownloadId) -> FluxaResult<()> {
         self.stop_and_await_worker(id).await;
 
-        let mut item = match self.db.list_downloads()?.into_iter().find(|d| &d.id == id) {
+        let mut item = match self.db.get_download(id)? {
             Some(it) => it,
             None => return Err(FluxaError::NotFound(id.clone())),
         };
@@ -3308,7 +3844,7 @@ impl CoreManager {
         self.mark_cancelled_or_deleted(id);
         self.stop_and_await_worker(id).await;
         self.batcher.remove_download(id);
-        if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| &x.id == id) {
+        if let Some(d) = self.db.get_download(id)? {
             let safe_name = Self::is_safe_single_filename(&d.file_name);
             let dir_path = PathBuf::from(&d.dir);
             if d.kind == DownloadKind::Torrent || d.kind == DownloadKind::Magnet {
@@ -3328,8 +3864,11 @@ impl CoreManager {
                             }
                         }
                     }
-                    let _ = std::fs::remove_file(self.data_dir.join("torrents").join(format!("{id}.torrent")));
                 }
+                // Always clean up internal cached .torrent metadata copy
+                let _ = std::fs::remove_file(
+                    self.data_dir.join("torrents").join(format!("{id}.torrent")),
+                );
             } else {
                 self.cleanup_partial_artifacts(&d);
                 if delete_file_on_disk && safe_name {
@@ -3377,7 +3916,7 @@ impl CoreManager {
                     .rsplit_once('.')
                     .map(|(_, e)| e.to_ascii_lowercase())
                     .unwrap_or_default();
-                res.suggested_category_id = match_category_for_extension(&ext, &cats);
+                res.suggested_category_id = match_category_for_url_and_ext(&url, &ext, &cats);
                 res.suggested_dir = cats
                     .iter()
                     .find(|c| c.id == res.suggested_category_id)
@@ -3509,6 +4048,7 @@ impl CoreManager {
                                             ctrl: ctrl.clone(),
                                             stopping: false,
                                             relaunch_on_exit: false,
+                                            local_limiter: None,
                                         },
                                     );
                                     d.status = DownloadStatus::Downloading;
@@ -3542,6 +4082,7 @@ impl CoreManager {
                                     ctrl: ctrl.clone(),
                                     stopping: false,
                                     relaunch_on_exit: false,
+                                    local_limiter: None,
                                 },
                             );
                             d.status = DownloadStatus::Downloading;
@@ -3567,7 +4108,7 @@ impl CoreManager {
                 self.mark_cancelled_or_deleted(&id);
                 self.stop_and_await_worker(&id).await;
                 self.batcher.remove_download(&id);
-                if let Some(d) = self.db.list_downloads()?.into_iter().find(|x| x.id == id) {
+                if let Some(d) = self.db.get_download(&id)? {
                     if d.kind == DownloadKind::Torrent || d.kind == DownloadKind::Magnet {
                         if let Ok(spec) = fluxa_torrent::parse_magnet_uri(&d.url) {
                             let _ = self.torrent_mgr.delete_torrent_by_hash(&spec.info_hash_hex, delete_partial_file).await;
@@ -3586,8 +4127,10 @@ impl CoreManager {
                                     }
                                 }
                             }
-                            let _ = std::fs::remove_file(self.data_dir.join("torrents").join(format!("{id}.torrent")));
                         }
+                        let _ = std::fs::remove_file(
+                            self.data_dir.join("torrents").join(format!("{id}.torrent")),
+                        );
                     } else if delete_partial_file {
                         self.cleanup_partial_artifacts(&d);
                     }
@@ -3605,7 +4148,20 @@ impl CoreManager {
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::RetryDownload { id } => {
-                self.spawn_download_worker(id);
+                if let Some(item) = self.db.get_download(&id)? {
+                    let segs = self.db.load_segments(&id).unwrap_or_default();
+                    let all_segs_done =
+                        !segs.is_empty() && segs.iter().all(|s| s.is_complete());
+                    if all_segs_done
+                        || (item.downloaded > 0 && !self.check_partial_file_exists(&item))
+                    {
+                        self.restart_download(&id).await?;
+                    } else {
+                        self.resume_download(&id)?;
+                    }
+                } else {
+                    self.spawn_download_worker(id);
+                }
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::RestartDownload { id } => {
@@ -3618,16 +4174,16 @@ impl CoreManager {
                 cookies,
                 headers,
             } => {
-                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
-                {
+                if let Some(mut item) = self.db.get_download(&id)? {
                     item.url = new_url.clone();
                     item.final_url = Some(new_url);
                     for (k, v) in headers {
                         item.headers.insert(k, v);
                     }
                     item.error = None;
-                    self.db.upsert_download(&item, cookies.as_deref())?;
-                    self.spawn_download_worker(id);
+                    self.safe_upsert_download(&item, cookies.as_deref())?;
+                    self.emit_upserted(item);
+                    self.resume_download(&id)?;
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -3635,22 +4191,86 @@ impl CoreManager {
                 id,
                 restart_from_scratch,
             } => {
-                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
-                {
+                if let Some(mut item) = self.db.get_download(&id)? {
                     if restart_from_scratch {
-                        self.db.save_segments(&id, &[])?;
+                        self.stop_and_await_worker(&id).await;
+                        self.cleanup_partial_artifacts(&item);
+                        let _ = self.db.delete_segments(&id);
                         item.downloaded = 0;
+                        item.segments.clear();
+                        let settings = self.db.load_settings().unwrap_or_default();
+                        let extras = self.db.load_download_extras(&id).unwrap_or_default();
+                        let eff_proxy = extras.proxy.as_ref().unwrap_or(&settings.proxy);
+                        let cookies = self.db.load_decrypted_cookies(&id);
+                        if let Ok(pr) = probe_url(
+                            &item.url,
+                            &item.headers,
+                            cookies.as_deref(),
+                            item.user_agent.as_deref(),
+                            item.referer.as_deref(),
+                            Some(eff_proxy),
+                        )
+                        .await
+                        {
+                            item.size = pr.size.or(item.size);
+                            item.etag = pr.etag;
+                            item.last_modified = pr.last_modified;
+                            item.mode = pr.mode;
+                        } else {
+                            item.etag = None;
+                            item.last_modified = None;
+                        }
+                    } else {
+                        item.etag = None;
+                        item.last_modified = None;
                     }
-                    item.etag = None;
                     item.error = None;
-                    self.db.upsert_download(&item, None)?;
-                    self.spawn_download_worker(id);
+                    item.status = DownloadStatus::Queued;
+                    self.safe_upsert_download(&item, None)?;
+                    self.emit_upserted(item);
+                    self.resume_download(&id)?;
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::ResolveConflict { id, policy } => {
-                if policy != ConflictPolicy::Skip {
-                    self.spawn_download_worker(id);
+                if let Some(mut item) = self.db.get_download(&id)? {
+                    match policy {
+                        ConflictPolicy::Rename => {
+                            let resolved = self.resolve_output_path_with_reserved(
+                                std::path::Path::new(&item.dir),
+                                &item.file_name,
+                                ConflictPolicy::Rename,
+                                Some(&item.id),
+                            )?;
+                            if let Some(new_name) =
+                                resolved.file_name().and_then(|s| s.to_str())
+                            {
+                                item.file_name = new_name.to_string();
+                            }
+                            item.error = None;
+                            item.status = DownloadStatus::Queued;
+                            self.safe_upsert_download(&item, None)?;
+                            self.emit_upserted(item);
+                            self.resume_download(&id)?;
+                        }
+                        ConflictPolicy::Overwrite => {
+                            item.error = None;
+                            item.status = DownloadStatus::Queued;
+                            self.safe_upsert_download(&item, None)?;
+                            self.emit_upserted(item);
+                            self.resume_download(&id)?;
+                        }
+                        ConflictPolicy::Skip => {
+                            item.status = DownloadStatus::Paused;
+                            item.error =
+                                Some("Skipped: file already exists on disk".to_string());
+                            item.speed_bps = 0;
+                            item.eta_secs = None;
+                            self.safe_upsert_download(&item, None)?;
+                            self.emit_upserted(item);
+                        }
+                        ConflictPolicy::Ask => {}
+                    }
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -3659,16 +4279,19 @@ impl CoreManager {
                 settings.global_speed_limit_bps = limit_bps;
                 settings.speed_limiter_enabled = enabled;
                 self.db.save_settings(&settings)?;
-                self.global_limiter
-                    .set_limit(if enabled { limit_bps } else { None });
+                self.refresh_effective_speed_limits();
                 self.emit(CoreEvent::SettingsUpdated(Box::new(settings)));
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::SetDownloadSpeedLimit { id, limit_bps } => {
-                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
-                {
+                if let Some(mut item) = self.db.get_download(&id)? {
                     item.speed_limit_bps = limit_bps;
-                    self.db.upsert_download(&item, None)?;
+                    self.safe_upsert_download(&item, None)?;
+                    if let Some(worker) = self.active_controls.lock().get(&id) {
+                        if let Some(ref lim) = worker.local_limiter {
+                            lim.set_limit(limit_bps);
+                        }
+                    }
                     self.emit_upserted(item);
                 }
                 Ok(serde_json::json!({ "ok": true }))
@@ -3677,10 +4300,9 @@ impl CoreManager {
                 id,
                 max_connections,
             } => {
-                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
-                {
+                if let Some(mut item) = self.db.get_download(&id)? {
                     item.max_connections = max_connections.clamp(1, 32);
-                    self.db.upsert_download(&item, None)?;
+                    self.safe_upsert_download(&item, None)?;
                     self.emit_upserted(item);
                 }
                 Ok(serde_json::json!({ "ok": true }))
@@ -3692,15 +4314,14 @@ impl CoreManager {
                 notes,
                 post_action,
             } => {
-                if let Some(mut item) = self.db.list_downloads()?.into_iter().find(|x| x.id == id)
-                {
+                if let Some(mut item) = self.db.get_download(&id)? {
                     item.tags = tags;
                     item.rating = rating.min(5);
                     item.notes = notes;
                     if let Some(pa) = post_action {
                         item.post_action = pa;
                     }
-                    self.db.upsert_download(&item, None)?;
+                    self.safe_upsert_download(&item, None)?;
                     self.emit_upserted(item);
                 }
                 Ok(serde_json::json!({ "ok": true }))
@@ -3715,21 +4336,20 @@ impl CoreManager {
             }
             CoreCommand::UpsertQueue(q) => {
                 self.db.upsert_queue(&q)?;
-                let all = self.db.list_downloads()?;
+                self.refresh_effective_speed_limits();
+                let all = self.db.list_downloads_for_queue_fifo(&q.id)?;
                 let target_limit = q.max_parallel as usize;
 
                 let (active_count, to_requeue) = {
                     let mut controls = self.active_controls.lock();
                     let mut q_active_ids = Vec::new();
                     for d in &all {
-                        if d.queue_id.as_deref() == Some(q.id.as_str()) {
-                            if let Some(worker) = controls.get_mut(&d.id) {
-                                if !worker.stopping || worker.relaunch_on_exit {
-                                    q_active_ids.push(d.id.clone());
-                                }
-                            } else if d.status == DownloadStatus::Downloading {
+                        if let Some(worker) = controls.get_mut(&d.id) {
+                            if !worker.stopping || worker.relaunch_on_exit {
                                 q_active_ids.push(d.id.clone());
                             }
+                        } else if d.status == DownloadStatus::Downloading {
+                            q_active_ids.push(d.id.clone());
                         }
                     }
                     let count = q_active_ids.len();
@@ -3769,16 +4389,15 @@ impl CoreManager {
                     return Err(FluxaError::Protocol("Main Queue cannot be deleted".into()));
                 }
                 self.set_queue_stopped(&id, false);
+                self.queue_limiters.lock().remove(&id);
                 self.db.delete_queue(&id)?;
-                let all = self.db.list_downloads()?;
+                let main_items = self.db.list_downloads_for_queue_fifo("main")?;
                 let mut transferred_active = false;
-                for d in &all {
-                    if d.queue_id.as_deref() == Some("main") {
-                        if d.status == DownloadStatus::Downloading {
-                            transferred_active = true;
-                        }
-                        self.emit_upserted(d.clone());
+                for d in &main_items {
+                    if d.status == DownloadStatus::Downloading {
+                        transferred_active = true;
                     }
+                    self.emit_upserted(d.clone());
                 }
                 if transferred_active {
                     self.set_queue_stopped("main", false);
@@ -3791,24 +4410,21 @@ impl CoreManager {
             CoreCommand::MoveDownloadToQueue { id, queue_id } => {
                 let old_queue_id = self
                     .db
-                    .list_downloads()?
-                    .into_iter()
-                    .find(|d| d.id == id)
-                    .and_then(|d| d.queue_id);
+                    .get_download_queue_and_created_at(&id)?
+                    .and_then(|(qid, _)| qid);
 
                 self.db.move_download_to_queue(&id, &queue_id)?;
-                if let Some(item) = self.db.list_downloads()?.into_iter().find(|d| d.id == id) {
+                if let Some(item) = self.db.get_download(&id)? {
                     if item.status == DownloadStatus::Downloading {
                         let queues = self.db.list_queues()?;
                         if let Some(target_q) = queues.into_iter().find(|q| q.id == queue_id) {
                             let active_ctrls = self.active_controls.lock();
                             let active_in_target = self
                                 .db
-                                .list_downloads()?
+                                .list_downloads_for_queue_fifo(&queue_id)?
                                 .iter()
                                 .filter(|d| {
                                     d.id != id
-                                        && d.queue_id.as_deref() == Some(queue_id.as_str())
                                         && (active_ctrls.get(&d.id).is_some_and(|w| !w.stopping)
                                             || (d.status == DownloadStatus::Downloading
                                                 && !active_ctrls.contains_key(&d.id)))
@@ -3847,6 +4463,11 @@ impl CoreManager {
                 ordered_download_ids,
             } => {
                 self.db.reorder_queue(&queue_id, &ordered_download_ids)?;
+                if let Ok(reordered) = self.db.list_downloads_for_queue_fifo(&queue_id) {
+                    for d in reordered {
+                        self.emit_upserted(d);
+                    }
+                }
                 Ok(serde_json::json!({ "ok": true }))
             }
             CoreCommand::StartQueue { queue_id } => {
@@ -3859,10 +4480,12 @@ impl CoreManager {
             }
             CoreCommand::UpsertSchedule(s) => {
                 self.db.upsert_schedule(&s)?;
+                self.refresh_effective_speed_limits();
                 Ok(serde_json::to_value(self.db.list_schedules()?).unwrap())
             }
             CoreCommand::DeleteSchedule { id } => {
                 self.db.delete_schedule(&id)?;
+                self.refresh_effective_speed_limits();
                 Ok(serde_json::to_value(self.db.list_schedules()?).unwrap())
             }
             CoreCommand::CancelFinishActionCountdown => {
@@ -3892,11 +4515,10 @@ impl CoreManager {
                 settings.max_network_retries = settings.max_network_retries.min(20);
                 *self.max_network_retries_override.write() = Some(settings.max_network_retries);
                 self.db.save_settings(&settings)?;
-                self.global_limiter.set_limit(if settings.speed_limiter_enabled {
-                    settings.global_speed_limit_bps
-                } else {
-                    None
-                });
+                if !settings.prevent_sleep_while_downloading {
+                    self.get_power_controller().set_prevent_sleep(false);
+                }
+                self.refresh_effective_speed_limits();
                 self.emit(CoreEvent::SettingsUpdated(settings.clone()));
                 Ok(serde_json::to_value(*settings).unwrap())
             }
@@ -3920,9 +4542,7 @@ impl CoreManager {
             CoreCommand::ComputeFileChecksum { id, algo } => {
                 let d = self
                     .db
-                    .list_downloads()?
-                    .into_iter()
-                    .find(|x| x.id == id)
+                    .get_download(&id)?
                     .or_else(|| self.downloads.read().get(&id).cloned())
                     .ok_or(FluxaError::NotFound(id))?;
                 if d.status != DownloadStatus::Completed {
@@ -3951,9 +4571,7 @@ impl CoreManager {
             CoreCommand::VerifyChecksum { id, algo, expected } => {
                 let initial = self
                     .db
-                    .list_downloads()?
-                    .into_iter()
-                    .find(|x| x.id == id)
+                    .get_download(&id)?
                     .or_else(|| self.downloads.read().get(&id).cloned())
                     .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
                 if initial.status != DownloadStatus::Completed {
@@ -3985,9 +4603,7 @@ impl CoreManager {
 
                 let mut d = self
                     .db
-                    .list_downloads()?
-                    .into_iter()
-                    .find(|x| x.id == id)
+                    .get_download(&id)?
                     .or_else(|| self.downloads.read().get(&id).cloned())
                     .ok_or_else(|| FluxaError::NotFound(id.clone()))?;
 
@@ -4071,18 +4687,23 @@ impl CoreManager {
             }
             CoreCommand::ImportBackup { source_path } => {
                 let mut archive = read_backup_file(std::path::Path::new(&source_path))?;
-                // Sanitize imported command-execution settings & actions to prevent untrusted
-                // backup archives from persisting arbitrary shell commands.
+                // Sanitize imported command/executable settings & actions to prevent untrusted
+                // backup archives from persisting arbitrary executables or shell commands.
                 if !archive.settings.antivirus_command.trim().is_empty() {
                     archive.settings.antivirus_command.clear();
                     archive.settings.antivirus_enabled = false;
                 }
+                archive.settings.yt_dlp_path = None;
+                archive.settings.ffmpeg_path = None;
                 if matches!(
                     archive.settings.default_post_queue_action,
                     FinishScheduleAction::RunCommand(_)
                 ) {
                     archive.settings.default_post_queue_action = FinishScheduleAction::None;
                 }
+                archive.settings.max_network_retries = archive.settings.max_network_retries.min(20);
+                *self.max_network_retries_override.write() =
+                    Some(archive.settings.max_network_retries);
                 self.db.save_settings(&archive.settings)?;
                 for cat in archive.categories {
                     self.db.upsert_category(&cat)?;
@@ -4098,6 +4719,9 @@ impl CoreManager {
                 }
                 for r in archive.site_rules {
                     self.db.upsert_site_rule(&r)?;
+                }
+                for stat in archive.stats_daily {
+                    let _ = self.db.upsert_daily_stats(&stat);
                 }
                 for mut d in archive.downloads {
                     d.file_name = fluxa_engine::sanitize_windows_filename(&d.file_name);
@@ -4127,6 +4751,11 @@ impl CoreManager {
                         map.insert(item.id.clone(), item);
                     }
                 }
+                if !archive.settings.prevent_sleep_while_downloading {
+                    self.get_power_controller().set_prevent_sleep(false);
+                }
+                self.refresh_effective_speed_limits();
+                self.emit(CoreEvent::SettingsUpdated(Box::new(archive.settings)));
                 Ok(serde_json::to_value(self.get_initial_state()?).unwrap())
             }
             CoreCommand::ImportExternalUrls { format, content } => {
@@ -4139,72 +4768,71 @@ impl CoreManager {
             }
             CoreCommand::CheckWeeklyRelease => {
                 let settings = self.db.load_settings()?;
-                if settings.weekly_update_check {
-                    if let Some((latest_version, release_url)) =
-                        check_github_release_if_newer(None, Some(&settings.proxy)).await
-                    {
-                        self.emit(CoreEvent::UpdateNotice {
-                            latest_version: latest_version.clone(),
-                            release_url: release_url.clone(),
-                        });
-                        return Ok(serde_json::json!({
-                            "update_available": true,
-                            "latest_version": latest_version,
-                            "release_url": release_url
-                        }));
-                    }
+                if let Some((latest_version, release_url)) =
+                    check_github_release_if_newer(None, Some(&settings.proxy)).await?
+                {
+                    self.emit(CoreEvent::UpdateNotice {
+                        latest_version: latest_version.clone(),
+                        release_url: release_url.clone(),
+                    });
+                    return Ok(serde_json::json!({
+                        "update_available": true,
+                        "latest_version": latest_version,
+                        "release_url": release_url
+                    }));
                 }
                 Ok(serde_json::json!({ "update_available": false }))
             }
-            CoreCommand::UpdateYtDlpBinary => {
-                Ok(serde_json::json!({ "status": "up_to_date" }))
-            }
+            CoreCommand::UpdateYtDlpBinary => Err(FluxaError::Protocol(
+                "Automatic yt-dlp self-update is not built into Fluxa yet. Please update yt-dlp via winget/scoop or select a custom executable path in Settings -> Media Tools."
+                    .into(),
+            )),
             CoreCommand::OpenFolder { path, download_id } => {
                 let p = std::path::PathBuf::from(&path);
-                let matching_item = if let Ok(downloads) = self.db.list_downloads() {
-                    if let Some(ref did) = download_id {
-                        downloads.into_iter().find(|d| &d.id == did)
-                    } else {
-                        let mut fallback = None;
-                        let mut completed_match = None;
-                        for d in downloads {
-                            if matches_download_target_path(&d, &p) {
-                                if d.status == DownloadStatus::Completed {
-                                    completed_match = Some(d);
-                                    break;
-                                } else if fallback.is_none() {
-                                    fallback = Some(d);
-                                }
+                let matching_item = if let Some(ref did) = download_id {
+                    self.db.get_download(did).ok().flatten()
+                } else if let Ok(downloads) = self.db.list_downloads() {
+                    let mut fallback = None;
+                    let mut completed_match = None;
+                    for d in downloads {
+                        if matches_download_target_path(&d, &p) {
+                            if d.status == DownloadStatus::Completed {
+                                completed_match = Some(d);
+                                break;
+                            } else if fallback.is_none() {
+                                fallback = Some(d);
                             }
                         }
-                        completed_match.or(fallback)
                     }
+                    completed_match.or(fallback)
                 } else {
                     None
                 };
 
                 let target_to_open = if let Some(mut item) = matching_item {
                     if item.status == DownloadStatus::Completed {
-                        if !p.exists() {
+                        let check_path = if download_id.is_some()
+                            && !item.dir.trim().is_empty()
+                            && !item.file_name.trim().is_empty()
+                        {
+                            std::path::PathBuf::from(&item.dir).join(&item.file_name)
+                        } else {
+                            p.clone()
+                        };
+                        if !check_path.exists() {
                             let err_msg =
                                 "File not found on disk — it may have been moved or deleted"
                                     .to_string();
                             crate::log_error!(
                                 "OpenFolder: Completed download file missing on disk: {}",
-                                path
+                                check_path.display()
                             );
                             item.error = Some(err_msg.clone());
-                            {
-                                let mut d_map = self.downloads.write();
-                                if let Some(d) = d_map.get_mut(&item.id) {
-                                    d.error = Some(err_msg.clone());
-                                }
-                            }
-                            let _ = self.db.upsert_download(&item, None);
-                            self.emit(CoreEvent::DownloadUpserted(Box::new(item)));
+                            let _ = self.safe_upsert_download(&item, None);
+                            self.emit_upserted(item);
                             return Err(FluxaError::Io(err_msg));
                         }
-                        p.clone()
+                        check_path
                     } else {
                         let mem_downloaded = self
                             .downloads
@@ -4293,9 +4921,7 @@ impl CoreManager {
 
                 let matching_item = self
                     .db
-                    .list_downloads()?
-                    .into_iter()
-                    .find(|d| d.id == did)
+                    .get_download(&did.to_string())?
                     .or_else(|| self.downloads.read().get(did).cloned());
 
                 let Some(mut item) = matching_item else {
@@ -4577,7 +5203,8 @@ impl CoreManager {
                 };
 
                 if open_dialog {
-                    self.emit(CoreEvent::BrowserCaptureRequested(Box::new(req)));
+                    self.request_window_focus();
+                    self.enqueue_or_emit_capture(req);
                     HostToExtensionMessage::DownloadAccepted {
                         ok: true,
                         download_id: "dialog".into(),
@@ -4619,12 +5246,19 @@ impl CoreManager {
                 queue_id,
                 auto_start,
             }) => {
+                self.request_window_focus();
                 let start_mode = if auto_start.unwrap_or(false) {
                     StartMode::StartNow
                 } else {
                     StartMode::AddToQueue
                 };
+                let cookie_source_url = page_url.as_deref().or(referer.as_deref());
                 for u in urls {
+                    // Never leak first-party page cookies onto cross-site / third-party URLs
+                    let safe_cookies = match (cookie_source_url, cookies.as_ref()) {
+                        (Some(src), Some(c)) if is_same_site_domain(src, &u) => Some(c.clone()),
+                        _ => None,
+                    };
                     let req = AddDownloadRequest {
                         url: u,
                         mirrors: Vec::new(),
@@ -4637,7 +5271,7 @@ impl CoreManager {
                         referer: referer.clone(),
                         user_agent: None,
                         headers: Default::default(),
-                        cookies: cookies.clone(),
+                        cookies: safe_cookies,
                         auth: None,
                         proxy: None,
                         ignore_tls_errors: None,
@@ -4715,6 +5349,105 @@ impl CoreManager {
     }
 }
 
+fn domain_matches_pattern(host: &str, raw_pattern: &str) -> bool {
+    let host_norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host_norm.is_empty() {
+        return false;
+    }
+    let trimmed = raw_pattern.trim();
+    let extracted = url::Url::parse(trimmed)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string));
+    let pat_src = extracted.as_deref().unwrap_or(trimmed);
+    let pat = pat_src
+        .split('/')
+        .next()
+        .unwrap_or(pat_src)
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    host_norm == pat || host_norm.ends_with(&format!(".{pat}"))
+}
+
+fn match_category_for_url_and_ext(
+    url_str: &str,
+    ext: &str,
+    categories: &[fluxa_common::Category],
+) -> String {
+    if let Ok(parsed) = url::Url::parse(url_str) {
+        if let Some(host) = parsed.host_str() {
+            for cat in categories {
+                if cat
+                    .domain_rules
+                    .iter()
+                    .any(|rule| domain_matches_pattern(host, rule))
+                {
+                    return cat.id.clone();
+                }
+            }
+        }
+    }
+    match_category_for_extension(ext, categories)
+}
+
+fn registrable_site(host: &str) -> String {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty()
+        || h == "localhost"
+        || h.parse::<std::net::IpAddr>().is_ok()
+        || !h.contains('.')
+    {
+        return h;
+    }
+    const MULTI_PART_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp",
+        "ne.jp", "or.jp", "com.br", "com.mx", "com.cn", "com.tw", "com.hk", "com.sg", "co.in",
+        "co.kr", "co.za", "com.tr", "com.ua", "com.ar", "com.pl", "com.es", "co.id",
+    ];
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() >= 3 {
+        let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if MULTI_PART_SUFFIXES.contains(&last2.as_str()) {
+            return format!("{}.{}", parts[parts.len() - 3], last2);
+        }
+    }
+    if parts.len() >= 2 {
+        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        h
+    }
+}
+
+fn is_same_site_domain(source_url: &str, target_url: &str) -> bool {
+    let (Ok(src), Ok(dst)) = (url::Url::parse(source_url), url::Url::parse(target_url)) else {
+        return false;
+    };
+    let (Some(sh), Some(dh)) = (src.host_str(), dst.host_str()) else {
+        return false;
+    };
+    let s1 = registrable_site(sh);
+    let s2 = registrable_site(dh);
+    !s1.is_empty() && s1 == s2
+}
+
+fn extract_ytdlp_url_id(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "v" && v.len() >= 6 && v.len() <= 32 {
+            return Some(v.into_owned());
+        }
+    }
+    parsed
+        .path_segments()
+        .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+        .filter(|s| s.len() >= 6 && s.len() <= 64 && !matches!(*s, "watch" | "video" | "videos"))
+        .map(str::to_string)
+}
+
 pub fn matches_download_target_path(item: &DownloadItem, target: &std::path::Path) -> bool {
     let item_path = if item.dir.is_empty() {
         std::path::PathBuf::from(&item.file_name)
@@ -4725,9 +5458,16 @@ pub fn matches_download_target_path(item: &DownloadItem, target: &std::path::Pat
 }
 
 fn normalize_path_for_compare(p: &std::path::Path) -> String {
-    let s = p.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let mut s = s.replace('/', "\\");
+    let raw = p.to_string_lossy();
+    let mut s = if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    };
+    s = s.replace('/', "\\");
     while s.ends_with('\\') && s.len() > 3 {
         s.pop();
     }
