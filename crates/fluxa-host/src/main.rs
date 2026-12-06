@@ -46,11 +46,21 @@ async fn main() {
             Ok(Some(msg)) => {
                 let reply = match forward_to_core_over_pipe(&msg).await {
                     Ok(ack) => ack,
-                    Err(err) => HostToExtensionMessage::Error {
-                        ok: false,
-                        error: "fluxa_not_running".into(),
-                        message: err.to_string(),
-                    },
+                    Err(err) => {
+                        let error_code = match &err {
+                            fluxa_common::FluxaError::SecurityViolation(_) => "access_denied",
+                            fluxa_common::FluxaError::Protocol(_) => "protocol_error",
+                            fluxa_common::FluxaError::Io(msg) if msg.starts_with("pipe_timeout:") => {
+                                "pipe_timeout"
+                            }
+                            _ => "fluxa_not_running",
+                        };
+                        HostToExtensionMessage::Error {
+                            ok: false,
+                            error: error_code.into(),
+                            message: err.to_string(),
+                        }
+                    }
                 };
                 if write_native_frame(&mut stdout, &reply).is_err() {
                     break;

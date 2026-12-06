@@ -1536,7 +1536,10 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "tracing",
+ "url",
  "window-vibrancy",
+ "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]

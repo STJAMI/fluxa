@@ -4,8 +4,9 @@
 .DESCRIPTION
     Builds the production UI bundle (with VITE_PREVIEW cleared), fluxa-host.exe (release),
     and fluxa.exe (release with custom-protocol), stages a clean portable directory containing
-    portable.flag, install-firefox-host.ps1, and README-PORTABLE.txt, and writes
-    dist/Fluxa-1.0.0-win64-portable.zip with its size and SHA-256 checksum.
+    portable.flag, install-firefox-host.ps1, and README-PORTABLE.txt inside a top-level
+    Fluxa-<version>-portable\ folder, and writes dist/Fluxa-<version>-win64-portable.zip
+    with its size and SHA-256 checksum.
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +18,7 @@ $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
-Set-Location $repoRoot
+Set-Location -LiteralPath $repoRoot
 
 # Ensure VITE_PREVIEW is never set for production portable builds
 Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
@@ -41,25 +42,25 @@ $hostExe = Join-Path $repoRoot "target\release\fluxa-host.exe"
 $installScript = Join-Path $repoRoot "scripts\install-firefox-host.ps1"
 
 foreach ($f in @($fluxaExe, $hostExe, $installScript)) {
-    if (-not (Test-Path $f)) {
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
         throw "Required build artifact missing: $f"
     }
 }
 
 $distDir = Join-Path $repoRoot "dist"
-if (-not (Test-Path $distDir)) {
+if (-not (Test-Path -LiteralPath $distDir)) {
     New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 }
 
-$stageDir = Join-Path $distDir "staging-portable-$Version"
-if (Test-Path $stageDir) {
-    Remove-Item -Recurse -Force $stageDir
+$stageDir = Join-Path $distDir "Fluxa-$Version-portable"
+if (Test-Path -LiteralPath $stageDir) {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
-Copy-Item -Path $fluxaExe -Destination (Join-Path $stageDir "fluxa.exe") -Force
-Copy-Item -Path $hostExe -Destination (Join-Path $stageDir "fluxa-host.exe") -Force
-Copy-Item -Path $installScript -Destination (Join-Path $stageDir "install-firefox-host.ps1") -Force
+Copy-Item -LiteralPath $fluxaExe -Destination (Join-Path $stageDir "fluxa.exe") -Force
+Copy-Item -LiteralPath $hostExe -Destination (Join-Path $stageDir "fluxa-host.exe") -Force
+Copy-Item -LiteralPath $installScript -Destination (Join-Path $stageDir "install-firefox-host.ps1") -Force
 
 # Marker file enabling portable mode (all runtime data stored in .\data\)
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -75,8 +76,9 @@ Fluxa Download Manager v$Version — Portable Edition (Windows x64)
    folder instead of %APPDATA%\Fluxa:
      - .\data\fluxa.db        (download history, queues, schedules, settings)
      - .\data\logs\           (rotating diagnostic logs)
-     - .\data\temp\           (active .fluxa.part partial files)
+     - .\data\temp\           (active .fluxa-part partial files)
      - .\data\torrents\       (BitTorrent session state)
+     - .\data\webview2\       (isolated WebView2 user profile)
      - .\data\cookies-tmp\    (ephemeral cookie files, cleaned on startup)
 
 2. Optional Firefox Extension Integration
@@ -85,15 +87,19 @@ Fluxa Download Manager v$Version — Portable Edition (Windows x64)
 
      powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1
 
+   To unregister later:
+
+     powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1 -Uninstall
+
 3. Moving or Backing Up
-   Close Fluxa completely (Quit from the system tray), then copy this entire
-   folder to a USB drive or another PC.
+   Close Fluxa completely ("Exit Fluxa" from the system tray), then copy this
+   entire folder to a USB drive or another PC.
 "@
 [System.IO.File]::WriteAllText((Join-Path $stageDir "README-PORTABLE.txt"), $readmePortable, $utf8NoBom)
 
 $zipPath = Join-Path $distDir "Fluxa-$Version-win64-portable.zip"
-if (Test-Path $zipPath) {
-    Remove-Item -Force $zipPath
+if (Test-Path -LiteralPath $zipPath) {
+    Remove-Item -LiteralPath $zipPath -Force
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -101,14 +107,14 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     $stageDir,
     $zipPath,
     [System.IO.Compression.CompressionLevel]::Optimal,
-    $false
+    $true
 )
 
-Remove-Item -Recurse -Force $stageDir
+Remove-Item -LiteralPath $stageDir -Recurse -Force
 
-$zipInfo = Get-Item $zipPath
+$zipInfo = Get-Item -LiteralPath $zipPath
 $sizeMiB = [Math]::Round($zipInfo.Length / 1MB, 2)
-$hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 Write-Host ""
 Write-Host "Portable ZIP built successfully:"

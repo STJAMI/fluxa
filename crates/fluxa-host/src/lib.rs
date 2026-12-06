@@ -7,6 +7,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use fluxa_common::{
@@ -85,6 +86,12 @@ pub fn write_native_frame<W: Write>(
 ) -> FluxaResult<()> {
     let json =
         serde_json::to_vec(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
+    if json.len() > MAX_NATIVE_MESSAGE_BYTES {
+        return Err(FluxaError::SecurityViolation(format!(
+            "Outgoing Native Messaging frame exceeds maximum size ({} > {MAX_NATIVE_MESSAGE_BYTES})",
+            json.len()
+        )));
+    }
     let len = json.len() as u32;
     writer.write_all(&len.to_le_bytes())?;
     writer.write_all(&json)?;
@@ -93,7 +100,38 @@ pub fn write_native_frame<W: Write>(
 }
 
 const ERROR_FILE_NOT_FOUND_CODE: i32 = 2;
+const ERROR_ACCESS_DENIED_CODE: i32 = 5;
 const ERROR_PIPE_BUSY_CODE: i32 = 231;
+const PIPE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn roundtrip_over_pipe(
+    mut client: tokio::net::windows::named_pipe::NamedPipeClient,
+    msg: &ExtensionToHostMessage,
+) -> FluxaResult<HostToExtensionMessage> {
+    let mut line = serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
+    line.push('\n');
+    tokio::time::timeout(PIPE_IO_TIMEOUT, async {
+        client.write_all(line.as_bytes()).await?;
+        client.flush().await?;
+        let mut reader = BufReader::new(client);
+        let mut resp_line = String::new();
+        let n = reader.read_line(&mut resp_line).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Core IPC pipe closed before sending reply",
+            ));
+        }
+        Ok::<String, std::io::Error>(resp_line)
+    })
+    .await
+    .map_err(|_| FluxaError::Io("pipe_timeout: Timed out waiting for Fluxa core IPC reply".into()))?
+    .map_err(|e| FluxaError::Io(e.to_string()))
+    .and_then(|resp_line| {
+        serde_json::from_str::<HostToExtensionMessage>(resp_line.trim())
+            .map_err(|e| FluxaError::Protocol(format!("Invalid reply from core pipe: {e}")))
+    })
+}
 
 /// Opens the Fluxa IPC named pipe client, retrying on `ERROR_PIPE_BUSY` (OS error 231)
 /// with short exponential backoff up to ~2 seconds before failing.
@@ -132,17 +170,9 @@ pub async fn forward_to_core_over_pipe_path(
     pipe_path: &str,
 ) -> FluxaResult<HostToExtensionMessage> {
     if let ExtensionToHostMessage::Ping = msg {
-        if let Ok(mut client) = open_pipe_with_busy_retry(pipe_path).await {
-            let mut line = serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
-            line.push('\n');
-            if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
-                let mut reader = BufReader::new(client);
-                let mut resp_line = String::new();
-                if reader.read_line(&mut resp_line).await.is_ok() {
-                    if let Ok(reply) = serde_json::from_str::<HostToExtensionMessage>(resp_line.trim()) {
-                        return Ok(reply);
-                    }
-                }
+        if let Ok(client) = open_pipe_with_busy_retry(pipe_path).await {
+            if let Ok(reply) = roundtrip_over_pipe(client, msg).await {
+                return Ok(reply);
             }
         }
         return Ok(HostToExtensionMessage::StatusAck {
@@ -155,24 +185,10 @@ pub async fn forward_to_core_over_pipe_path(
     }
 
     if let ExtensionToHostMessage::Handshake { .. } = msg {
-        if let Ok(mut client) = open_pipe_with_busy_retry(pipe_path).await {
-            let mut line = serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
-            line.push('\n');
-            if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
-                let mut reader = BufReader::new(client);
-                let mut resp_line = String::new();
-                if reader.read_line(&mut resp_line).await.is_ok() {
-                    if let Ok(reply) = serde_json::from_str::<HostToExtensionMessage>(resp_line.trim()) {
-                        return Ok(reply);
-                    }
-                }
+        if let Ok(client) = open_pipe_with_busy_retry(pipe_path).await {
+            if let Ok(reply) = roundtrip_over_pipe(client, msg).await {
+                return Ok(reply);
             }
-            return Ok(HostToExtensionMessage::HandshakeAck {
-                ok: true,
-                app_name: APP_NAME.to_string(),
-                host_version: APP_VERSION.to_string(),
-                core_running: true,
-            });
         }
         return Ok(HostToExtensionMessage::HandshakeAck {
             ok: true,
@@ -185,20 +201,9 @@ pub async fn forward_to_core_over_pipe_path(
     // Passive background notifications (`SniffedMedia`, `GetTabMedia`) must NEVER auto-launch
     // `fluxa.exe` when the desktop app is not running.
     if matches!(msg, ExtensionToHostMessage::SniffedMedia(_)) {
-        if let Ok(mut client) = open_pipe_with_busy_retry(pipe_path).await {
-            let mut line =
-                serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
-            line.push('\n');
-            if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
-                let mut reader = BufReader::new(client);
-                let mut resp_line = String::new();
-                if reader.read_line(&mut resp_line).await.is_ok() {
-                    if let Ok(reply) =
-                        serde_json::from_str::<HostToExtensionMessage>(resp_line.trim())
-                    {
-                        return Ok(reply);
-                    }
-                }
+        if let Ok(client) = open_pipe_with_busy_retry(pipe_path).await {
+            if let Ok(reply) = roundtrip_over_pipe(client, msg).await {
+                return Ok(reply);
             }
         }
         return Ok(HostToExtensionMessage::DownloadAccepted {
@@ -208,20 +213,9 @@ pub async fn forward_to_core_over_pipe_path(
     }
 
     if let ExtensionToHostMessage::GetTabMedia { tab_id } = msg {
-        if let Ok(mut client) = open_pipe_with_busy_retry(pipe_path).await {
-            let mut line =
-                serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
-            line.push('\n');
-            if client.write_all(line.as_bytes()).await.is_ok() && client.flush().await.is_ok() {
-                let mut reader = BufReader::new(client);
-                let mut resp_line = String::new();
-                if reader.read_line(&mut resp_line).await.is_ok() {
-                    if let Ok(reply) =
-                        serde_json::from_str::<HostToExtensionMessage>(resp_line.trim())
-                    {
-                        return Ok(reply);
-                    }
-                }
+        if let Ok(client) = open_pipe_with_busy_retry(pipe_path).await {
+            if let Ok(reply) = roundtrip_over_pipe(client, msg).await {
+                return Ok(reply);
             }
         }
         return Ok(HostToExtensionMessage::TabMediaList {
@@ -232,20 +226,30 @@ pub async fn forward_to_core_over_pipe_path(
     }
 
     let spawn_in_background = !matches!(msg, ExtensionToHostMessage::OpenApp);
-    let mut pipe = match open_pipe_with_busy_retry(pipe_path).await {
+    let pipe = match open_pipe_with_busy_retry(pipe_path).await {
         Ok(client) => client,
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED_CODE) => {
+            return Err(FluxaError::SecurityViolation(format!(
+                "Access denied opening Fluxa core named pipe: {e}"
+            )));
+        }
         Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND_CODE) => {
-            try_spawn_core(spawn_in_background);
+            try_spawn_core(spawn_in_background).map_err(|reason| {
+                FluxaError::Io(format!("Could not connect to Fluxa core named pipe: {reason}"))
+            })?;
             let mut connected = None;
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            // Poll up to ~8 seconds for cold-start fluxa.exe to bind its named pipe
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 if let Ok(c) = open_pipe_with_busy_retry(pipe_path).await {
                     connected = Some(c);
                     break;
                 }
             }
             connected.ok_or_else(|| {
-                FluxaError::Io("Could not connect to Fluxa core named pipe".into())
+                FluxaError::Io(
+                    "pipe_timeout: Launched Fluxa but timed out waiting for core named pipe".into(),
+                )
             })?
         }
         Err(e) => {
@@ -255,35 +259,60 @@ pub async fn forward_to_core_over_pipe_path(
         }
     };
 
-    let mut line = serde_json::to_string(msg).map_err(|e| FluxaError::Protocol(e.to_string()))?;
-    line.push('\n');
-    pipe.write_all(line.as_bytes()).await?;
-    pipe.flush().await?;
-
-    let mut reader = BufReader::new(pipe);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await?;
-    let reply: HostToExtensionMessage = serde_json::from_str(resp_line.trim())
-        .map_err(|e| FluxaError::Protocol(format!("Invalid reply from core pipe: {e}")))?;
-    Ok(reply)
+    roundtrip_over_pipe(pipe, msg).await
 }
 
-fn try_spawn_core(background: bool) {
-    if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(dir) = cur_exe.parent() {
-            // Avoid spawning stale binary if running inside test target directory `deps`
-            if dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
-                return;
-            }
-            let core_exe = dir.join("fluxa.exe");
-            if core_exe.exists() {
-                let mut cmd = std::process::Command::new(core_exe);
-                if background {
-                    cmd.arg("--background");
-                }
-                let _ = cmd.spawn();
-            }
+fn try_spawn_core(background: bool) -> Result<(), String> {
+    let cur_exe = std::env::current_exe()
+        .map_err(|e| format!("failed to locate fluxa-host.exe: {e}"))?;
+    let dir = cur_exe
+        .parent()
+        .ok_or_else(|| "fluxa-host.exe has no parent directory".to_string())?;
+    // Avoid spawning stale binary if running inside test target directory `deps`
+    if dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
+        return Err("fluxa.exe auto-spawn is disabled in test runner directory".into());
+    }
+    let core_exe = dir.join("fluxa.exe");
+    if !core_exe.is_file() {
+        return Err(format!("fluxa.exe not found at {}", core_exe.display()));
+    }
+
+    let build_cmd = |flags: u32| {
+        let mut cmd = std::process::Command::new(&core_exe);
+        if background {
+            cmd.arg("--background");
         }
+        // Detach completely from Firefox Native Messaging stdio pipes
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = flags;
+        }
+        cmd
+    };
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    match build_cmd(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED_CODE) => {
+            build_cmd(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| format!("failed to spawn fluxa.exe: {err}"))
+        }
+        Err(e) => Err(format!("failed to spawn fluxa.exe: {e}")),
     }
 }
 

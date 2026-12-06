@@ -32,3 +32,8 @@ serde_json.workspace = true
 clap.workspace = true
 tracing.workspace = true
 rfd = { version = "0.15", default-features = false }
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true
+windows-sys.workspace = true

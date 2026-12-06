@@ -1,26 +1,37 @@
 ; Fluxa Download Manager — Tauri 2 NSIS Installer Hooks
-; Delegates Firefox Native Messaging host registration (UTF-8 without BOM) to
-; `fluxa-host.exe --register-native-host` / `--unregister-native-host` under
-; HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host.
+; - Registers/unregisters the Firefox Native Messaging host (UTF-8 without BOM) via
+;   `fluxa-host.exe --register-native-host` / `--unregister-native-host`.
+; - Registers/unregisters the per-user `fluxa://` custom URI protocol handler under
+;   HKCU\Software\Classes\fluxa.
 
 !include "LogicLib.nsh"
 
 !macro NSIS_HOOK_POSTINSTALL
-  nsExec::ExecToLog '"$INSTDIR\fluxa-host.exe" --register-native-host'
+  ${If} ${FileExists} "$INSTDIR\fluxa-host.exe"
+    nsExec::ExecToLog '"$INSTDIR\fluxa-host.exe" --register-native-host'
+    Pop $0
+  ${EndIf}
+
+  ; Register fluxa:// protocol handler for the current user
+  WriteRegStr HKCU "Software\Classes\fluxa" "" "URL:Fluxa Protocol"
+  WriteRegStr HKCU "Software\Classes\fluxa" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\fluxa\DefaultIcon" "" '"$INSTDIR\fluxa.exe",0'
+  WriteRegStr HKCU "Software\Classes\fluxa\shell\open\command" "" '"$INSTDIR\fluxa.exe" "%1"'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  ${If} $UpdateMode <> 1
-    IfFileExists "$INSTDIR\fluxa-host.exe" 0 +2
-      nsExec::ExecToLog '"$INSTDIR\fluxa-host.exe" --unregister-native-host'
-  ${EndIf}
+  ; Do not mutate registry or native-host manifest before the user confirms uninstall.
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
-    IfFileExists "$INSTDIR\fluxa-host.exe" 0 +2
+    ${If} ${FileExists} "$INSTDIR\fluxa-host.exe"
       nsExec::ExecToLog '"$INSTDIR\fluxa-host.exe" --unregister-native-host'
+      Pop $0
+    ${EndIf}
     DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.fluxa.host"
+    DeleteRegKey HKCU "Software\Classes\fluxa"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Fluxa"
     Delete "$APPDATA\Fluxa\native-messaging\com.fluxa.host.json"
     RMDir "$APPDATA\Fluxa\native-messaging"
     ${If} $DeleteAppDataCheckboxState = 1
