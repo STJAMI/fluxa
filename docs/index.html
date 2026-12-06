@@ -10,13 +10,13 @@
   <link rel="icon" type="image/png" href="assets/logo.png" />
   <link rel="apple-touch-icon" href="assets/logo.png" />
   <meta property="og:title" content="Fluxa — Fast, Offline-First Windows 11 Download Manager" />
-  <meta property="og:description" content="Built with Rust, Tauri 2 &amp; React — strictly GPL-free. 7.36x segmented speedup, 9.51 MiB installer, zero telemetry." />
+  <meta property="og:description" content="Built with Rust, Tauri 2 &amp; React — strictly GPL-free. 7.36x segmented speedup, 9.52 MiB installer, zero telemetry." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://stjami.github.io/fluxa/" />
   <meta property="og:image" content="https://stjami.github.io/fluxa/assets/hero-dark.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Fluxa — Fast, Offline-First Windows 11 Download Manager" />
-  <meta name="twitter:description" content="Built with Rust, Tauri 2 &amp; React — strictly GPL-free. 7.36x segmented speedup, 9.51 MiB installer, zero telemetry." />
+  <meta name="twitter:description" content="Built with Rust, Tauri 2 &amp; React — strictly GPL-free. 7.36x segmented speedup, 9.52 MiB installer, zero telemetry." />
   <meta name="twitter:image" content="https://stjami.github.io/fluxa/assets/hero-dark.png" />
   <script>
     (function () {
@@ -719,6 +719,31 @@
       filter: brightness(1.04);
     }
 
+    .dl-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .dl-action-subtle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px 12px;
+      border-radius: 9px;
+      font-size: 0.82rem;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-secondary);
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .dl-action-subtle:hover {
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
     /* Footer */
     .site-footer {
       border-top: 1px solid var(--border);
@@ -859,11 +884,14 @@
           <div class="cta-row">
             <a class="btn-primary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x64-setup.exe">
               <span>Download Windows Installer</span>
-              <span class="btn-size">9.51 MiB</span>
+              <span class="btn-size">9.52 MiB</span>
             </a>
             <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win64-portable.zip">
               <span>Portable ZIP</span>
-              <span class="btn-size">13.44 MiB</span>
+              <span class="btn-size">13.45 MiB</span>
+            </a>
+            <a class="btn-secondary" href="https://addons.mozilla.org/firefox/addon/fluxa-integration/" rel="noopener">
+              <span>Firefox Add-ons (AMO)</span>
             </a>
             <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi">
               <span>Firefox MV2 .xpi</span>
@@ -966,14 +994,14 @@
             <div class="metric-detail">0 dropped frames across 5 Playwright passes with 20 active downloads, 4-segment canvases, and 8 Hz diffs.</div>
           </div>
           <div class="metric-cell">
-            <div class="metric-value">9.51 MiB</div>
+            <div class="metric-value">9.52 MiB</div>
             <div class="metric-label">Native NSIS installer</div>
             <div class="metric-detail">Built on Tauri 2 and system WebView2 with no bundled Chromium. Split vendor chunks with zero large-bundle warnings.</div>
           </div>
           <div class="metric-cell">
-            <div class="metric-value" id="metric-tests">363</div>
+            <div class="metric-value" id="metric-tests">364</div>
             <div class="metric-label">Automated tests passing</div>
-            <div class="metric-detail">186 Rust workspace tests, 162 Vitest UI &amp; extension tests, 15 Playwright E2E + axe-core checks, and 0 Clippy warnings.</div>
+            <div class="metric-detail">186 Rust workspace tests, 163 Vitest UI &amp; extension tests, 15 Playwright E2E + axe-core checks, and 0 Clippy warnings.</div>
           </div>
         </div>
 
@@ -1095,7 +1123,7 @@
           <div class="dl-card recommended">
             <div>
               <h3>Windows 11 x64 Installer</h3>
-              <p class="dl-file">Fluxa_1.0.0_x64-setup.exe (9.51 MiB)</p>
+              <p class="dl-file">Fluxa_1.0.0_x64-setup.exe (9.52 MiB)</p>
               <p>Per-user NSIS installer with no UAC prompt. Installs <code>fluxa.exe</code> and auto-registers <code>fluxa-host.exe</code> for Firefox.</p>
             </div>
             <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x64-setup.exe">Download Installer</a>
@@ -1104,7 +1132,7 @@
           <div class="dl-card">
             <div>
               <h3>Portable ZIP</h3>
-              <p class="dl-file">Fluxa-1.0.0-win64-portable.zip (13.44 MiB)</p>
+              <p class="dl-file">Fluxa-1.0.0-win64-portable.zip (13.45 MiB)</p>
               <p>Ships with <code>portable.flag</code> so SQLite, temp files, WebView2 data, and native-host config stay inside <code>.\data\</code>.</p>
             </div>
             <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win64-portable.zip">Download Portable ZIP</a>
@@ -1113,10 +1141,13 @@
           <div class="dl-card">
             <div>
               <h3>Firefox MV2 Extension</h3>
-              <p class="dl-file">fluxa-firefox-ext-1.0.0.xpi (42 KiB)</p>
-              <p>Auto-capture downloadable files, hold Alt to bypass, and sniff HLS/DASH media streams straight into Fluxa.</p>
+              <p class="dl-file">Official AMO listing &middot; fluxa-firefox-ext-1.0.0.xpi (42 KiB)</p>
+              <p>Install the signed add-on from Mozilla Add-ons or download the release <code>.xpi</code> to auto-capture files, hold Alt to bypass, and sniff HLS/DASH streams.</p>
             </div>
-            <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi">Download .xpi</a>
+            <div class="dl-actions">
+              <a class="dl-action" href="https://addons.mozilla.org/firefox/addon/fluxa-integration/" rel="noopener">Install from Firefox Add-ons (AMO)</a>
+              <a class="dl-action-subtle" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi">Direct GitHub Release .xpi (42 KiB)</a>
+            </div>
           </div>
         </div>
       </div>
@@ -1129,6 +1160,7 @@
       <nav class="footer-links" aria-label="Footer">
         <a href="https://github.com/STJAMI/fluxa" rel="noopener">GitHub</a>
         <a href="https://github.com/STJAMI/fluxa/releases/latest" rel="noopener">Releases</a>
+        <a href="https://addons.mozilla.org/firefox/addon/fluxa-integration/" rel="noopener">Firefox Add-ons</a>
         <a href="https://github.com/STJAMI/fluxa/releases/latest/download/SHA256SUMS.txt" rel="noopener">SHA256SUMS.txt</a>
         <a href="https://github.com/STJAMI/fluxa/blob/master/LICENSE" rel="noopener">MIT License</a>
       </nav>
