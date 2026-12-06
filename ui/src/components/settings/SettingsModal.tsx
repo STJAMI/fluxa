@@ -14,11 +14,14 @@ import {
   Globe,
   Film,
   AlertCircle,
+  ExternalLink,
 } from 'lucide-react';
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
 import { AppSettings, ConflictPolicy, NativeHostStatus, SidecarsStatus, ThemeMode } from '../../lib/types.gen';
 import { APP_NAME, APP_VERSION } from '../../lib/brand.gen';
+
+const FIREFOX_AMO_URL = 'https://addons.mozilla.org/firefox/addon/fluxa-integration/';
 
 export const SettingsModal: React.FC = () => {
   const settings = useFluxaStore((s) => s.settings);
@@ -217,7 +220,7 @@ export const SettingsModal: React.FC = () => {
       id: 'browser',
       label: 'Browser Integration',
       icon: Globe,
-      keywords: ['firefox', 'extension', 'native', 'host', 'capture', 'auto', 'browser'],
+      keywords: ['firefox', 'extension', 'amo', 'addons', 'native', 'host', 'capture', 'auto', 'browser'],
     },
     {
       id: 'media',
@@ -774,19 +777,40 @@ export const SettingsModal: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="glass-card p-4 space-y-2">
-                  <h4 className="text-xs font-semibold text-content-primary">Firefox Extension Setup</h4>
-                  <ol className="text-xs text-content-secondary space-y-1.5 list-decimal list-inside">
-                    <li>
-                      In Firefox, open a new tab and navigate to <code className="font-mono text-accent-primary bg-surface/80 px-1 py-0.5 rounded">about:debugging</code>
-                    </li>
-                    <li>Click <strong>"This Firefox"</strong> in the left sidebar.</li>
-                    <li>Click <strong>"Load Temporary Add-on..."</strong> button.</li>
-                    <li>Select the <code className="font-mono text-content-primary">manifest.json</code> inside the <code className="font-mono text-content-primary">extension/firefox/</code> folder.</li>
-                  </ol>
-                  <p className="text-[11px] text-content-muted pt-1">
-                    Once loaded, the Fluxa icon appears in the Firefox toolbar, enabling auto-capture, context menus, and video sniffing.
-                  </p>
+                <div className="glass-card p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-semibold text-content-primary">Firefox Extension Setup</h4>
+                      <p className="text-[11px] text-content-secondary mt-0.5">
+                        Install the official signed add-on from Mozilla Add-ons (recommended).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => window.open(FIREFOX_AMO_URL, '_blank', 'noopener,noreferrer')}
+                      className="gradient-btn h-8 px-4 text-xs font-semibold rounded-control inline-flex items-center gap-1.5 shrink-0"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Install Firefox Extension (AMO)</span>
+                    </button>
+                  </div>
+
+                  <div className="pt-2 border-t border-border space-y-2">
+                    <p className="text-[11px] font-medium text-content-muted">
+                      Manual / Developer Load (Temporary Add-on)
+                    </p>
+                    <ol className="text-xs text-content-secondary space-y-1.5 list-decimal list-inside">
+                      <li>
+                        In Firefox, open a new tab and navigate to <code className="font-mono text-accent-primary bg-surface/80 px-1 py-0.5 rounded">about:debugging</code>
+                      </li>
+                      <li>Click <strong>"This Firefox"</strong> in the left sidebar.</li>
+                      <li>Click <strong>"Load Temporary Add-on..."</strong> button.</li>
+                      <li>Select the <code className="font-mono text-content-primary">manifest.json</code> inside the <code className="font-mono text-content-primary">extension/firefox/</code> folder.</li>
+                    </ol>
+                    <p className="text-[11px] text-content-muted pt-1">
+                      Once loaded, the Fluxa icon appears in the Firefox toolbar, enabling auto-capture, context menus, and video sniffing.
+                    </p>
+                  </div>
                 </div>
               </div>
             )}

@@ -149,6 +149,37 @@ describe('SettingsModal', () => {
     dispatchSpy.mockRestore();
   });
 
+  it('renders Install Firefox Extension (AMO) button and opens the official AMO listing', async () => {
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockResolvedValue({
+      registered: true,
+      manifest_path: 'C:\\Users\\user\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.json',
+      host_exe_path: 'C:\\dev\\fluxa\\target\\release\\fluxa-host.exe',
+      host_exists: true,
+      valid: true,
+    } as any);
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    render(<SettingsModal />);
+
+    const browserNav = screen.getByRole('button', { name: /Browser Integration/i });
+    await act(async () => {
+      fireEvent.click(browserNav);
+    });
+
+    const amoBtn = screen.getByRole('button', { name: /Install Firefox Extension \(AMO\)/i });
+    expect(amoBtn).toBeInTheDocument();
+    fireEvent.click(amoBtn);
+
+    expect(openSpy).toHaveBeenCalledWith(
+      'https://addons.mozilla.org/firefox/addon/fluxa-integration/',
+      '_blank',
+      'noopener,noreferrer'
+    );
+
+    openSpy.mockRestore();
+    dispatchSpy.mockRestore();
+  });
+
   it('renders Media Tools section with sidecar status badges, versions, and saves custom paths', async () => {
     const mockSidecars = {
       yt_dlp: {
