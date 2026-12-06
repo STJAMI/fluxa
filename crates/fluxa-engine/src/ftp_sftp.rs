@@ -68,10 +68,11 @@ where
         parsed.username()
     };
     let raw_pass = parsed.password().unwrap_or("anonymous@fluxa.local");
-    let remote_path = parsed.path();
+    let raw_remote_path = parsed.path();
 
     let user = percent_encoding::percent_decode_str(raw_user).decode_utf8_lossy();
     let pass = percent_encoding::percent_decode_str(raw_pass).decode_utf8_lossy();
+    let remote_path = percent_encoding::percent_decode_str(raw_remote_path).decode_utf8_lossy();
 
     // Prevent FTP CRLF command injection in credentials or path (raw or percent-encoded)
     for (field, val) in [
@@ -79,7 +80,8 @@ where
         ("username", user.as_ref()),
         ("password", raw_pass),
         ("password", pass.as_ref()),
-        ("path", remote_path),
+        ("path", raw_remote_path),
+        ("path", remote_path.as_ref()),
     ] {
         let lower = val.to_ascii_lowercase();
         if val.contains('\r')
@@ -95,13 +97,15 @@ where
         }
     }
 
-    let stream = tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect((host, port)),
-    )
-    .await
-    .map_err(|_| FluxaError::Network("FTP connect timeout".into()))?
-    .map_err(|e| FluxaError::Network(e.to_string()))?;
+    let stream = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port))) => {
+            res.map_err(|_| FluxaError::Network("FTP connect timeout".into()))?
+                .map_err(|e| FluxaError::Network(e.to_string()))?
+        }
+        _ = wait_optional_stop(ctrl) => {
+            return Err(FluxaError::Cancelled);
+        }
+    };
 
     let ctrl_peer_ip = stream
         .peer_addr()
@@ -112,13 +116,15 @@ where
     let mut reader = BufReader::new(read_half);
 
     // Initial server greeting (can be multi-line RFC 959 banner)
-    read_ftp_response(&mut reader).await?;
-    send_ftp_cmd(&mut write_half, &mut reader, &format!("USER {user}")).await?;
-    let _ = send_ftp_cmd(&mut write_half, &mut reader, &format!("PASS {pass}")).await?;
-    send_ftp_cmd(&mut write_half, &mut reader, "TYPE I").await?;
+    read_ftp_response_cancellable(&mut reader, ctrl).await?;
+    let (user_code, _) = send_ftp_cmd_cancellable(&mut write_half, &mut reader, &format!("USER {user}"), ctrl).await?;
+    if user_code == 331 {
+        send_ftp_cmd_cancellable(&mut write_half, &mut reader, &format!("PASS {pass}"), ctrl).await?;
+    }
+    send_ftp_cmd_cancellable(&mut write_half, &mut reader, "TYPE I", ctrl).await?;
 
     // Query remote file size via SIZE command
-    let size_reply = send_ftp_cmd(&mut write_half, &mut reader, &format!("SIZE {remote_path}")).await;
+    let size_reply = send_ftp_cmd_cancellable(&mut write_half, &mut reader, &format!("SIZE {remote_path}"), ctrl).await;
     let remote_size = match size_reply {
         Ok((213, ref reply)) => {
             reply
@@ -129,7 +135,7 @@ where
         _ => None,
     };
 
-    let (_pasv_code, pasv_reply) = send_ftp_cmd(&mut write_half, &mut reader, "PASV").await?;
+    let (_pasv_code, pasv_reply) = send_ftp_cmd_cancellable(&mut write_half, &mut reader, "PASV", ctrl).await?;
     // Ignore arbitrary server-supplied IPv4 addresses (prevent FTP PASV bounce / SSRF):
     // always pin the data connection to the control socket's peer IP + parsed PASV port.
     let pasv_addr = parse_pasv_addr(&pasv_reply, host)?;
@@ -138,21 +144,15 @@ where
         .and_then(|(_, p)| p.parse::<u16>().ok())
         .ok_or_else(|| FluxaError::Protocol("Failed to parse PASV port".into()))?;
 
-    let mut data_stream = tokio::time::timeout(
-        Duration::from_secs(30),
-        TcpStream::connect((ctrl_peer_ip, pasv_port)),
-    )
-    .await
-    .map_err(|_| FluxaError::Network("FTP PASV data connect timeout".into()))?
-    .map_err(|e| FluxaError::Network(format!("FTP PASV connect failed: {e}")))?;
-
-    if resume_offset > 0 {
-        let (rest_code, rest_reply) = send_ftp_cmd(&mut write_half, &mut reader, &format!("REST {resume_offset}")).await?;
-        if (400..=599).contains(&rest_code) {
-            return Err(FluxaError::Protocol(format!("FTP REST failed: {}", rest_reply.trim())));
+    let mut data_stream = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect((ctrl_peer_ip, pasv_port))) => {
+            res.map_err(|_| FluxaError::Network("FTP PASV data connect timeout".into()))?
+                .map_err(|e| FluxaError::Network(format!("FTP PASV connect failed: {e}")))?
         }
-    }
-    send_ftp_cmd(&mut write_half, &mut reader, &format!("RETR {remote_path}")).await?;
+        _ = wait_optional_stop(ctrl) => {
+            return Err(FluxaError::Cancelled);
+        }
+    };
 
     let part_path = if let Some(t) = temp_part_path {
         if t.exists() {
@@ -165,8 +165,25 @@ where
     } else {
         part_file_path(final_path)
     };
-    let writer = PositionalFileWriter::open_or_create(&part_path, None)?;
-    let mut offset = resume_offset;
+
+    // Validate resume offset against actual on-disk part length so we never leave a zero hole
+    let actual_part_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    let effective_resume = if resume_offset > 0 && actual_part_len >= resume_offset {
+        resume_offset
+    } else {
+        0
+    };
+
+    if effective_resume > 0 {
+        let (rest_code, rest_reply) = send_ftp_cmd_cancellable(&mut write_half, &mut reader, &format!("REST {effective_resume}"), ctrl).await?;
+        if (400..=599).contains(&rest_code) {
+            return Err(FluxaError::Protocol(format!("FTP REST failed: {}", rest_reply.trim())));
+        }
+    }
+    send_ftp_cmd_cancellable(&mut write_half, &mut reader, &format!("RETR {remote_path}"), ctrl).await?;
+
+    let writer = PositionalFileWriter::open_or_create(&part_path, remote_size)?;
+    let mut offset = effective_resume;
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
@@ -184,15 +201,7 @@ where
                     .map_err(|_| FluxaError::Network("FTP data read timeout".into()))?
                     .map_err(|e| FluxaError::Network(format!("FTP data read error: {e}")))?
             }
-            _ = async {
-                if let Some(c) = ctrl {
-                    while !c.is_paused() && !c.is_cancelled() {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                } else {
-                    futures_util::future::pending::<()>().await;
-                }
-            } => {
+            _ = wait_optional_stop(ctrl) => {
                 writer.sync_all()?;
                 drop(writer);
                 return Err(FluxaError::Cancelled);
@@ -202,16 +211,97 @@ where
         if n == 0 {
             break;
         }
-        limiter.acquire(n).await;
+        tokio::select! {
+            _ = limiter.acquire(n) => {}
+            _ = wait_optional_stop(ctrl) => {
+                writer.sync_all()?;
+                drop(writer);
+                return Err(FluxaError::Cancelled);
+            }
+        }
         writer.write_all_at(offset, &buf[..n])?;
         offset += n as u64;
         on_progress(offset, remote_size);
     }
 
+    drop(data_stream);
+
+    // Verify transfer completeness BEFORE finalizing so premature data-socket EOF never corrupts final_path
+    if let Some(expected) = remote_size {
+        if offset < expected {
+            writer.sync_all()?;
+            drop(writer);
+            return Err(FluxaError::Network(format!(
+                "FTP transfer truncated: received {offset} of {expected} bytes"
+            )));
+        }
+    }
+
+    // Verify FTP control channel reports completion (226 / 250) when readable
+    match read_ftp_response_cancellable(&mut reader, ctrl).await {
+        Ok((code, reply)) if code == 226 || code == 250 || (200..=299).contains(&code) => {
+            let _ = reply;
+        }
+        Ok((code, reply)) => {
+            writer.sync_all()?;
+            drop(writer);
+            return Err(FluxaError::Protocol(format!(
+                "FTP transfer did not complete cleanly (code {code}): {}",
+                reply.trim()
+            )));
+        }
+        Err(e) => {
+            // If remote_size was known and exact bytes arrived, tolerate servers closing control early;
+            // otherwise surface the transfer error.
+            if remote_size != Some(offset) {
+                writer.sync_all()?;
+                drop(writer);
+                return Err(e);
+            }
+        }
+    }
+
+    writer.set_len(offset)?;
     writer.finalize_to(final_path)?;
-    let _ = read_ftp_response(&mut reader).await;
-    let _ = send_ftp_cmd(&mut write_half, &mut reader, "QUIT").await;
+    let _ = send_ftp_cmd_cancellable(&mut write_half, &mut reader, "QUIT", ctrl).await;
     Ok(offset)
+}
+
+async fn wait_optional_stop(ctrl: Option<&JobControlHandle>) {
+    if let Some(c) = ctrl {
+        c.wait_for_stop().await;
+    } else {
+        futures_util::future::pending::<()>().await;
+    }
+}
+
+async fn read_ftp_response_cancellable<R>(
+    reader: &mut R,
+    ctrl: Option<&JobControlHandle>,
+) -> FluxaResult<(u16, String)>
+where
+    R: AsyncBufReadExt + Unpin,
+{
+    tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30), read_ftp_response(reader)) => {
+            res.map_err(|_| FluxaError::Network("FTP control response timeout".into()))?
+        }
+        _ = wait_optional_stop(ctrl) => Err(FluxaError::Cancelled),
+    }
+}
+
+async fn send_ftp_cmd_cancellable(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    cmd: &str,
+    ctrl: Option<&JobControlHandle>,
+) -> FluxaResult<(u16, String)> {
+    tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30), send_ftp_cmd(writer, reader, cmd)) => {
+            res.map_err(|_| FluxaError::Network("FTP control command timeout".into()))?
+        }
+        _ = wait_optional_stop(ctrl) => Err(FluxaError::Cancelled),
+    }
 }
 
 /// Reads a complete FTP response according to RFC 959, including multi-line responses.
@@ -231,13 +321,12 @@ where
     }
 
     let trimmed = line.trim_end_matches(['\r', '\n']);
-    if trimmed.len() < 3 {
-        return Err(FluxaError::Protocol(format!(
-            "Malformed FTP response: {line:?}"
-        )));
-    }
-
-    let code_digits = &trimmed[..3];
+    let code_bytes = trimmed
+        .as_bytes()
+        .get(..3)
+        .ok_or_else(|| FluxaError::Protocol(format!("Malformed FTP response: {line:?}")))?;
+    let code_digits = std::str::from_utf8(code_bytes)
+        .map_err(|_| FluxaError::Protocol(format!("Invalid FTP status code: {line:?}")))?;
     let code: u16 = code_digits
         .parse()
         .map_err(|_| FluxaError::Protocol(format!("Invalid FTP status code: {line:?}")))?;
@@ -245,7 +334,7 @@ where
     let mut full_text = line.clone();
 
     // Check if this is the start of an RFC 959 multi-line response (e.g. "220-...")
-    if trimmed.len() >= 4 && trimmed.as_bytes()[3] == b'-' {
+    if trimmed.as_bytes().get(3) == Some(&b'-') {
         loop {
             let mut next_line = String::new();
             let bytes_read = reader.read_line(&mut next_line).await?;
@@ -257,10 +346,10 @@ where
             full_text.push_str(&next_line);
             let next_trimmed = next_line.trim_end_matches(['\r', '\n']);
             // The multiline response terminates ONLY when a line begins with the same 3-digit code
-            // followed by a space ' ' (or end of line).
-            if next_trimmed.len() >= 3
-                && &next_trimmed[..3] == code_digits
-                && (next_trimmed.len() == 3 || next_trimmed.as_bytes()[3] == b' ')
+            // followed by a space ' ' (or end of line). Use byte slicing so multi-byte UTF-8 never panics.
+            let next_bytes = next_trimmed.as_bytes();
+            if next_bytes.get(..3) == Some(code_bytes)
+                && (next_bytes.len() == 3 || next_bytes.get(3) == Some(&b' '))
             {
                 break;
             }
@@ -330,7 +419,7 @@ pub fn parse_pasv_addr(pasv_line: &str, fallback_host: &str) -> FluxaResult<Stri
         }
     }
 
-    if parts.len() != 6 {
+    if parts.len() != 6 || parts.iter().any(|&p| p > 255) {
         return Err(FluxaError::Protocol("Invalid PASV response".into()));
     }
 
@@ -340,7 +429,7 @@ pub fn parse_pasv_addr(pasv_line: &str, fallback_host: &str) -> FluxaResult<Stri
     } else {
         ip.as_str()
     };
-    let port = parts[4] * 256 + parts[5];
+    let port = parts[4].saturating_mul(256).saturating_add(parts[5]);
     Ok(format!("{host}:{port}"))
 }
 

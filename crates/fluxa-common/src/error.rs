@@ -82,12 +82,17 @@ impl FluxaError {
     pub fn is_non_retryable(&self) -> bool {
         match self {
             Self::LinkExpired { status, .. } if *status == 403 || *status == 410 => true,
-            Self::HttpStatus { status, .. } if *status == 403 || *status == 410 => true,
+            Self::HttpStatus { status, .. }
+                if (400..=499).contains(status) && !matches!(*status, 408 | 429) =>
+            {
+                true
+            }
             Self::RemoteFileChanged { .. } => true,
             Self::Cancelled => true,
             Self::InsufficientDiskSpace { .. } => true,
             Self::FileConflict { .. } => true,
             Self::SecurityViolation { .. } => true,
+            Self::ChecksumMismatch { .. } => true,
             other if other.is_certificate_error() => true,
             _ => false,
         }

@@ -39,6 +39,7 @@ pub struct HlsMediaPlaylist {
     pub key: Option<HlsEncryptionKey>,
     pub media_sequence: u64,
     pub segments: Vec<String>,
+    pub segment_keys: Vec<Option<HlsEncryptionKey>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +51,14 @@ pub enum ParsedHlsManifest {
 /// Parses an HLS `.m3u8` manifest (master or media playlist) and resolves relative URLs against `base_url`.
 pub fn parse_hls_manifest(base_url: &str, text: &str) -> FluxaResult<ParsedHlsManifest> {
     let base = Url::parse(base_url).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
-    let lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
+    let trimmed_bom = text.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = trimmed_bom.lines().map(|l| l.trim()).collect();
+
+    if !lines.iter().any(|l| l.starts_with("#EXTM3U")) {
+        return Err(FluxaError::Protocol(
+            "Invalid HLS manifest: missing #EXTM3U header".into(),
+        ));
+    }
 
     if lines
         .iter()
@@ -87,9 +95,11 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> FluxaResult<ParsedHlsMa
     }
 
     let mut init_map_uri = None;
-    let mut key = None;
+    let mut first_key = None;
+    let mut current_key: Option<HlsEncryptionKey> = None;
     let mut media_sequence = 0u64;
     let mut segments = Vec::new();
+    let mut segment_keys = Vec::new();
 
     for line in lines {
         if line.is_empty() {
@@ -103,29 +113,37 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> FluxaResult<ParsedHlsMa
             }
         } else if let Some(key_attrs) = line.strip_prefix("#EXT-X-KEY:") {
             let method = extract_m3u8_attr(key_attrs, "METHOD").unwrap_or_default();
-            if method.eq_ignore_ascii_case("AES-128") {
+            if method.eq_ignore_ascii_case("NONE") {
+                current_key = None;
+            } else if method.eq_ignore_ascii_case("AES-128") {
                 if let Some(u) = extract_m3u8_attr(key_attrs, "URI") {
                     let iv = extract_m3u8_attr(key_attrs, "IV").and_then(|iv_s| {
                         let clean = iv_s.trim_start_matches("0x").trim_start_matches("0X");
                         let bytes = hex::decode(clean).ok()?;
                         bytes.try_into().ok()
                     });
-                    key = Some(HlsEncryptionKey {
+                    let parsed_key = HlsEncryptionKey {
                         uri: resolve_url(&base, &u)?,
                         iv,
-                    });
+                    };
+                    if first_key.is_none() {
+                        first_key = Some(parsed_key.clone());
+                    }
+                    current_key = Some(parsed_key);
                 }
             }
         } else if !line.starts_with('#') {
             segments.push(resolve_url(&base, line)?);
+            segment_keys.push(current_key.clone());
         }
     }
 
     Ok(ParsedHlsManifest::Media(HlsMediaPlaylist {
         init_map_uri,
-        key,
+        key: first_key,
         media_sequence,
         segments,
+        segment_keys,
     }))
 }
 
@@ -136,7 +154,23 @@ fn resolve_url(base: &Url, rel: &str) -> FluxaResult<String> {
 }
 
 fn extract_m3u8_attr(attrs: &str, key: &str) -> Option<String> {
-    for part in attrs.split(',') {
+    // Quote-aware comma splitting so URI="a,b" or NAME="1080p, High" are never truncated.
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, ch) in attrs.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(&attrs[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&attrs[start..]);
+
+    for part in parts {
         let part = part.trim();
         if let Some((k, v)) = part.split_once('=') {
             if k.trim().eq_ignore_ascii_case(key) {
@@ -296,19 +330,6 @@ pub fn parse_dash_manifest_segments(
         .map_err(|e| FluxaError::Protocol(format!("Invalid DASH MPD XML: {e}")))?;
     let base = Url::parse(mpd_url).map_err(|e| FluxaError::InvalidUrl(e.to_string()))?;
 
-    let doc_base_url = doc
-        .descendants()
-        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("BaseURL"))
-        .and_then(|n| n.text())
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty());
-
-    let effective_base = if let Some(b) = doc_base_url {
-        base.join(b).unwrap_or_else(|_| base.clone())
-    } else {
-        base.clone()
-    };
-
     let all_reps: Vec<_> = doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("Representation"))
@@ -328,7 +349,59 @@ pub fn parse_dash_manifest_segments(
         all_reps[0]
     };
 
+    // Resolve hierarchical <BaseURL> from MPD -> Period -> AdaptationSet -> Representation
+    let mut ancestors = Vec::new();
+    let mut cur = Some(rep);
+    while let Some(node) = cur {
+        ancestors.push(node);
+        cur = node.parent();
+    }
+    ancestors.reverse();
+    let mut effective_base = base.clone();
+    for anc in ancestors {
+        if let Some(base_text) = anc
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("BaseURL"))
+            .and_then(|n| n.text())
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+        {
+            if let Ok(joined) = effective_base.join(base_text) {
+                effective_base = joined;
+            }
+        }
+    }
+
     let rep_id = rep.attribute("id").unwrap_or("default");
+
+    let expand_dash_template = |tmpl: &str, num: u64, time: u64| -> String {
+        let mut out = tmpl.replace("$RepresentationID$", rep_id);
+        out = out.replace("$Number$", &num.to_string());
+        out = out.replace("$Time$", &time.to_string());
+        // Support printf-style width specifiers like `$Number%05d$` and `$Time%06d$`
+        for (prefix, val) in [("$Number%", num), ("$Time%", time)] {
+            while let Some(start) = out.find(prefix) {
+                let rest = &out[start + prefix.len()..];
+                let Some(end_rel) = rest.find('$') else {
+                    break;
+                };
+                let fmt_spec = &rest[..end_rel];
+                let width: usize = fmt_spec
+                    .trim_end_matches(['d', 'u', 'i', 'x', 'X'])
+                    .trim_start_matches('0')
+                    .parse()
+                    .unwrap_or(0);
+                let formatted = if fmt_spec.starts_with('0') && width > 0 {
+                    format!("{val:0width$}")
+                } else {
+                    val.to_string()
+                };
+                let end = start + prefix.len() + end_rel + 1;
+                out.replace_range(start..end, &formatted);
+            }
+        }
+        out.replace("$$", "$")
+    };
 
     // Check for SegmentList in rep or parent AdaptationSet
     let seg_list_node = rep
@@ -389,57 +462,82 @@ pub fn parse_dash_manifest_segments(
             .attribute("startNumber")
             .and_then(|s| s.parse().ok())
             .unwrap_or(1);
+        let timescale: f64 = st
+            .attribute("timescale")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1.0)
+            .max(1.0);
+        let total_dur_sec_opt = doc
+            .root_element()
+            .attribute("mediaPresentationDuration")
+            .and_then(parse_iso8601_duration);
 
         let init_url = init_tmpl.and_then(|tmpl| {
-            let expanded = tmpl.replace("$RepresentationID$", rep_id);
+            let expanded = expand_dash_template(tmpl, start_number, 0);
             effective_base.join(&expanded).ok().map(|u| u.to_string())
         });
 
+        const MAX_DASH_SEGMENTS: usize = 50_000;
         let mut segment_urls = Vec::new();
         if let Some(timeline) = st.descendants().find(|n| {
             n.is_element() && n.tag_name().name().eq_ignore_ascii_case("SegmentTimeline")
         }) {
             let mut num = start_number;
-            for s in timeline
+            let mut current_time: u64 = 0;
+            let s_nodes: Vec<_> = timeline
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("S"))
-            {
-                let r: u64 = s.attribute("r").and_then(|v| v.parse().ok()).unwrap_or(0);
-                for _ in 0..=r {
-                    let expanded = media_tmpl
-                        .replace("$RepresentationID$", rep_id)
-                        .replace("$Number$", &num.to_string());
+                .collect();
+            for (i, s) in s_nodes.iter().enumerate() {
+                if let Some(t) = s.attribute("t").and_then(|v| v.parse::<u64>().ok()) {
+                    current_time = t;
+                }
+                let d: u64 = s.attribute("d").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let r_raw: i64 = s.attribute("r").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let repeats: u64 = if r_raw < 0 {
+                    let target_end_time: u64 = s_nodes
+                        .get(i + 1)
+                        .and_then(|next| next.attribute("t").and_then(|v| v.parse::<u64>().ok()))
+                        .or_else(|| total_dur_sec_opt.map(|sec| (sec * timescale).ceil() as u64))
+                        .unwrap_or(current_time.saturating_add(d));
+                    if d > 0 && target_end_time > current_time {
+                        let total_count = (target_end_time - current_time).div_ceil(d);
+                        total_count.saturating_sub(1)
+                    } else {
+                        0
+                    }
+                } else {
+                    r_raw as u64
+                };
+
+                for _ in 0..=repeats {
+                    if segment_urls.len() >= MAX_DASH_SEGMENTS {
+                        break;
+                    }
+                    let expanded = expand_dash_template(media_tmpl, num, current_time);
                     if let Ok(u) = effective_base.join(&expanded) {
                         segment_urls.push(u.to_string());
                     }
-                    num += 1;
+                    num = num.saturating_add(1);
+                    current_time = current_time.saturating_add(d);
                 }
             }
         } else {
             let duration: f64 = st.attribute("duration").and_then(|s| s.parse().ok()).unwrap_or(1.0);
-            let timescale: f64 = st
-                .attribute("timescale")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1.0);
             let seg_dur_sec = duration / timescale;
 
-            let total_dur_sec = doc
-                .root_element()
-                .attribute("mediaPresentationDuration")
-                .and_then(parse_iso8601_duration)
-                .unwrap_or(seg_dur_sec * 5.0);
+            let total_dur_sec = total_dur_sec_opt.unwrap_or(seg_dur_sec * 5.0);
 
-            let count = if seg_dur_sec > 0.0 {
-                (total_dur_sec / seg_dur_sec).ceil() as u64
+            let count = if seg_dur_sec > 0.0 && seg_dur_sec.is_finite() {
+                ((total_dur_sec / seg_dur_sec).ceil() as u64).min(MAX_DASH_SEGMENTS as u64)
             } else {
                 1
             };
 
+            let d_units = duration.max(0.0) as u64;
             for idx in 0..count {
                 let num = start_number + idx;
-                let expanded = media_tmpl
-                    .replace("$RepresentationID$", rep_id)
-                    .replace("$Number$", &num.to_string());
+                let expanded = expand_dash_template(media_tmpl, num, idx.saturating_mul(d_units));
                 if let Ok(u) = effective_base.join(&expanded) {
                     segment_urls.push(u.to_string());
                 }
@@ -457,6 +555,37 @@ pub fn parse_dash_manifest_segments(
     ))
 }
 
+async fn fetch_checked_response(client: &reqwest::Client, url: &str) -> FluxaResult<reqwest::Response> {
+    let mut attempts = 0u8;
+    loop {
+        let resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| FluxaError::Network(e.to_string()))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
+            return Err(FluxaError::LinkExpired {
+                status: status.as_u16(),
+                url: url.to_string(),
+            });
+        }
+        let code = status.as_u16();
+        if matches!(code, 429 | 500 | 502 | 503 | 504) && attempts < 2 {
+            attempts += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempts))).await;
+            continue;
+        }
+        return Err(FluxaError::HttpStatus {
+            status: code,
+            message: format!("Stream fetch HTTP {status} for {url}"),
+        });
+    }
+}
+
 /// Downloads an HLS stream (handling master playlist selection and AES-128 decryption)
 /// with segment-level pause & resume and writes/muxes the output file.
 #[allow(clippy::too_many_arguments)]
@@ -466,6 +595,44 @@ pub async fn download_hls_stream<F1, F2, F3>(
     headers: &BTreeMap<String, String>,
     cookies: Option<&str>,
     proxy: Option<&ProxyConfig>,
+    output_path: &Path,
+    limiter: &HierarchicalLimiter,
+    is_paused: F1,
+    is_cancelled: F2,
+    on_progress: F3,
+) -> FluxaResult<u64>
+where
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(u64, usize, usize) + Send,
+{
+    download_hls_stream_with_ffmpeg(
+        manifest_url,
+        preferred_variant_id,
+        headers,
+        cookies,
+        proxy,
+        false,
+        None,
+        output_path,
+        limiter,
+        is_paused,
+        is_cancelled,
+        on_progress,
+    )
+    .await
+}
+
+/// Downloads an HLS stream using an optional resolved `ffmpeg` binary path and TLS setting.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hls_stream_with_ffmpeg<F1, F2, F3>(
+    manifest_url: &str,
+    preferred_variant_id: Option<&str>,
+    headers: &BTreeMap<String, String>,
+    cookies: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+    ignore_tls_errors: bool,
+    ffmpeg_bin: Option<&Path>,
     output_path: &Path,
     limiter: &HierarchicalLimiter,
     is_paused: F1,
@@ -482,15 +649,13 @@ where
         HttpClientOptions {
             headers: Some(headers),
             cookies,
+            ignore_tls_errors,
             ..HttpClientOptions::default()
         },
     )?;
 
-    let initial_text = client
-        .get(manifest_url)
-        .send()
-        .await
-        .map_err(|e| FluxaError::Network(e.to_string()))?
+    let initial_text = fetch_checked_response(&client, manifest_url)
+        .await?
         .text()
         .await
         .map_err(|e| FluxaError::Network(e.to_string()))?;
@@ -507,11 +672,8 @@ where
                 .or_else(|| variants.first())
                 .ok_or_else(|| FluxaError::Protocol("Empty HLS master playlist".into()))?;
 
-            let sub_text = client
-                .get(&chosen.uri)
-                .send()
-                .await
-                .map_err(|e| FluxaError::Network(e.to_string()))?
+            let sub_text = fetch_checked_response(&client, &chosen.uri)
+                .await?
                 .text()
                 .await
                 .map_err(|e| FluxaError::Network(e.to_string()))?;
@@ -524,23 +686,7 @@ where
         }
     };
 
-    let aes_key: Option<([u8; 16], Option<[u8; 16]>)> = if let Some(ref k) = playlist.key {
-        let key_bytes = client
-            .get(&k.uri)
-            .send()
-            .await
-            .map_err(|e| FluxaError::Network(e.to_string()))?
-            .bytes()
-            .await
-            .map_err(|e| FluxaError::Network(e.to_string()))?;
-        let arr: [u8; 16] = key_bytes
-            .as_ref()
-            .try_into()
-            .map_err(|_| FluxaError::Protocol("HLS AES-128 key must be 16 bytes".into()))?;
-        Some((arr, k.iv))
-    } else {
-        None
-    };
+    let mut key_cache: BTreeMap<String, [u8; 16]> = BTreeMap::new();
 
     let meta_path = output_path.with_extension("fluxa-hls.meta");
     let ts_temp = output_path.with_extension("fluxa-hls.ts");
@@ -574,11 +720,8 @@ where
             if is_paused() || is_cancelled() {
                 return Err(FluxaError::Cancelled);
             }
-            let init_bytes = client
-                .get(init_uri)
-                .send()
-                .await
-                .map_err(|e| FluxaError::Network(e.to_string()))?
+            let init_bytes = fetch_checked_response(&client, init_uri)
+                .await?
                 .bytes()
                 .await
                 .map_err(|e| FluxaError::Network(e.to_string()))?;
@@ -601,24 +744,42 @@ where
             return Err(FluxaError::Cancelled);
         }
 
-        let raw = client
-            .get(seg_url)
-            .send()
-            .await
-            .map_err(|e| FluxaError::Network(e.to_string()))?
+        let raw = fetch_checked_response(&client, seg_url)
+            .await?
             .bytes()
             .await
             .map_err(|e| FluxaError::Network(e.to_string()))?;
         limiter.acquire(raw.len()).await;
 
-        let payload = if let Some((ref key_arr, ref explicit_iv)) = aes_key {
-            let iv = explicit_iv.unwrap_or_else(|| {
+        let seg_key = playlist
+            .segment_keys
+            .get(idx)
+            .and_then(|k| k.as_ref())
+            .or(playlist.key.as_ref());
+
+        let payload = if let Some(k) = seg_key {
+            let key_arr = if let Some(cached) = key_cache.get(&k.uri) {
+                *cached
+            } else {
+                let key_bytes = fetch_checked_response(&client, &k.uri)
+                    .await?
+                    .bytes()
+                    .await
+                    .map_err(|e| FluxaError::Network(e.to_string()))?;
+                let arr: [u8; 16] = key_bytes
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| FluxaError::Protocol("HLS AES-128 key must be 16 bytes".into()))?;
+                key_cache.insert(k.uri.clone(), arr);
+                arr
+            };
+            let iv = k.iv.unwrap_or_else(|| {
                 let seq = playlist.media_sequence + idx as u64;
                 let mut iv_bytes = [0u8; 16];
                 iv_bytes[8..16].copy_from_slice(&seq.to_be_bytes());
                 iv_bytes
             });
-            decrypt_aes128_cbc_segment(&raw, key_arr, &iv)?
+            decrypt_aes128_cbc_segment(&raw, &key_arr, &iv)?
         } else {
             raw.to_vec()
         };
@@ -647,7 +808,11 @@ where
         .and_then(|e| e.to_str())
         .unwrap_or("ts")
         .to_ascii_lowercase();
-    if (ext == "mp4" || ext == "mkv") && mux_with_ffmpeg(&ts_temp, output_path).await.is_ok() {
+    if (ext == "mp4" || ext == "mkv")
+        && mux_with_ffmpeg_bin(&ts_temp, output_path, ffmpeg_bin)
+            .await
+            .is_ok()
+    {
         let _ = std::fs::remove_file(&ts_temp);
     } else {
         if output_path.exists() {
@@ -675,6 +840,44 @@ pub async fn download_dash_stream<F1, F2, F3>(
     limiter: &HierarchicalLimiter,
     is_paused: F1,
     is_cancelled: F2,
+    on_progress: F3,
+) -> FluxaResult<u64>
+where
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(u64, usize, usize) + Send,
+{
+    download_dash_stream_with_ffmpeg(
+        manifest_url,
+        preferred_representation_id,
+        headers,
+        cookies,
+        proxy,
+        false,
+        None,
+        output_path,
+        limiter,
+        is_paused,
+        is_cancelled,
+        on_progress,
+    )
+    .await
+}
+
+/// Downloads a DASH stream using an optional resolved `ffmpeg` binary path and TLS setting.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_dash_stream_with_ffmpeg<F1, F2, F3>(
+    manifest_url: &str,
+    preferred_representation_id: Option<&str>,
+    headers: &BTreeMap<String, String>,
+    cookies: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+    ignore_tls_errors: bool,
+    ffmpeg_bin: Option<&Path>,
+    output_path: &Path,
+    limiter: &HierarchicalLimiter,
+    is_paused: F1,
+    is_cancelled: F2,
     mut on_progress: F3,
 ) -> FluxaResult<u64>
 where
@@ -687,15 +890,13 @@ where
         HttpClientOptions {
             headers: Some(headers),
             cookies,
+            ignore_tls_errors,
             ..HttpClientOptions::default()
         },
     )?;
 
-    let xml_text = client
-        .get(manifest_url)
-        .send()
-        .await
-        .map_err(|e| FluxaError::Network(e.to_string()))?
+    let xml_text = fetch_checked_response(&client, manifest_url)
+        .await?
         .text()
         .await
         .map_err(|e| FluxaError::Network(e.to_string()))?;
@@ -734,11 +935,8 @@ where
             if is_paused() || is_cancelled() {
                 return Err(FluxaError::Cancelled);
             }
-            let init_bytes = client
-                .get(init_url)
-                .send()
-                .await
-                .map_err(|e| FluxaError::Network(e.to_string()))?
+            let init_bytes = fetch_checked_response(&client, init_url)
+                .await?
                 .bytes()
                 .await
                 .map_err(|e| FluxaError::Network(e.to_string()))?;
@@ -761,11 +959,8 @@ where
             return Err(FluxaError::Cancelled);
         }
 
-        let raw = client
-            .get(seg_url)
-            .send()
-            .await
-            .map_err(|e| FluxaError::Network(e.to_string()))?
+        let raw = fetch_checked_response(&client, seg_url)
+            .await?
             .bytes()
             .await
             .map_err(|e| FluxaError::Network(e.to_string()))?;
@@ -789,7 +984,10 @@ where
     drop(out_file);
     let _ = std::fs::remove_file(&meta_path);
 
-    if mux_with_ffmpeg(&m4s_temp, output_path).await.is_ok() {
+    if mux_with_ffmpeg_bin(&m4s_temp, output_path, ffmpeg_bin)
+        .await
+        .is_ok()
+    {
         let _ = std::fs::remove_file(&m4s_temp);
     } else {
         if output_path.exists() {
@@ -844,8 +1042,20 @@ pub async fn merge_video_audio_ffmpeg(
 
 /// Remuxes an input media stream into `output_path` using `ffmpeg -y -i <in> -c copy <out>`.
 pub async fn mux_with_ffmpeg(input_path: &Path, output_path: &Path) -> FluxaResult<()> {
-    let ffmpeg_bin = resolve_sidecar_binary("ffmpeg");
-    let mut cmd = Command::new(ffmpeg_bin);
+    mux_with_ffmpeg_bin(input_path, output_path, None).await
+}
+
+/// Remuxes an input media stream using a specific `ffmpeg` path if resolved, falling back to PATH.
+pub async fn mux_with_ffmpeg_bin(
+    input_path: &Path,
+    output_path: &Path,
+    ffmpeg_bin: Option<&Path>,
+) -> FluxaResult<()> {
+    let bin_owned = match ffmpeg_bin {
+        Some(p) => p.to_path_buf(),
+        None => resolve_sidecar_binary("ffmpeg"),
+    };
+    let mut cmd = Command::new(bin_owned);
     cmd.args([
         "-y",
         "-loglevel",
@@ -1120,10 +1330,21 @@ pub fn create_netscape_cookie_file(
         .map(|u| u.scheme() == "https")
         .unwrap_or(true);
 
-    let domain = if host.starts_with('.') || host == "localhost" {
-        host.to_string()
+    let host_lower = host.trim().to_ascii_lowercase();
+    let is_ip = host_lower.parse::<std::net::IpAddr>().is_ok()
+        || (host_lower.starts_with('[') && host_lower.ends_with(']'));
+    let domain = if host_lower.starts_with('.') || host_lower == "localhost" || is_ip {
+        host_lower
+    } else if host_lower == "youtu.be"
+        || host_lower.ends_with(".youtu.be")
+        || host_lower == "youtube.com"
+        || host_lower.ends_with(".youtube.com")
+    {
+        ".youtube.com".to_string()
+    } else if let Some(stripped) = host_lower.strip_prefix("www.").or_else(|| host_lower.strip_prefix("m.")) {
+        format!(".{stripped}")
     } else {
-        format!(".{host}")
+        format!(".{host_lower}")
     };
 
     let secure_flag = if is_secure { "TRUE" } else { "FALSE" };
@@ -1370,12 +1591,15 @@ pub async fn probe_media_url(
         has_cookies
     };
 
+    let proxy_url_opt = format_ytdlp_proxy_arg(Some(&settings.proxy));
+
     let run_probe = |with_cookies: bool| {
         let bin = bin.clone();
         let url = url.to_string();
         let referrer = referrer.map(|s| s.to_string());
         let user_agent = user_agent.map(|s| s.to_string());
         let raw_cookies = cookies.map(|s| s.to_string());
+        let proxy_url_opt = proxy_url_opt.clone();
 
         async move {
             let cookie_guard = if with_cookies {
@@ -1391,6 +1615,9 @@ pub async fn probe_media_url(
             let mut cmd = Command::new(&bin);
             cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
 
+            if let Some(ref p) = proxy_url_opt {
+                cmd.arg("--proxy").arg(p);
+            }
             if let Some(ref guard) = cookie_guard {
                 cmd.arg("--cookies").arg(guard.as_os_str());
             }
@@ -1409,10 +1636,23 @@ pub async fn probe_media_url(
                 .spawn()
                 .map_err(|e| FluxaError::Io(format!("Failed to execute yt-dlp: {e}")))?;
             assign_child_to_job(&child);
-            let output = child
-                .wait_with_output()
-                .await
-                .map_err(|e| FluxaError::Io(format!("Failed to wait for yt-dlp: {e}")))?;
+            let pid = child.id();
+            let output = match tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                child.wait_with_output(),
+            )
+            .await
+            {
+                Ok(res) => res.map_err(|e| FluxaError::Io(format!("Failed to wait for yt-dlp: {e}")))?,
+                Err(_) => {
+                    if let Some(pid) = pid {
+                        kill_process_tree(pid).await;
+                    }
+                    return Err(FluxaError::Network(
+                        "yt-dlp media probe timed out after 45 seconds".into(),
+                    ));
+                }
+            };
 
             Ok::<_, FluxaError>(output)
         }
@@ -1514,14 +1754,14 @@ pub fn configure_std_no_window(cmd: &mut std::process::Command) {
     }
 }
 
-/// Terminates an entire process tree given a root PID.
+/// Terminates an entire process tree given a root PID asynchronously (never blocks Tokio worker).
 pub async fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("taskkill");
+        let mut cmd = tokio::process::Command::new("taskkill");
         cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
-        configure_std_no_window(&mut cmd);
-        let _ = cmd.output();
+        configure_no_window(&mut cmd);
+        let _ = cmd.output().await;
     }
     #[cfg(not(windows))]
     {
@@ -1866,7 +2106,7 @@ fn sanitize_cmd_args_for_logging(args: &[String]) -> String {
             skip_next = false;
             continue;
         }
-        if arg == "--cookies" {
+        if arg == "--cookies" || arg == "--proxy" {
             sanitized.push(arg.clone());
             skip_next = true;
             continue;
@@ -1874,6 +2114,52 @@ fn sanitize_cmd_args_for_logging(args: &[String]) -> String {
         sanitized.push(arg.clone());
     }
     sanitized.join(" ")
+}
+
+#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Default)]
+pub struct YtDlpExtraOptions {
+    pub proxy: Option<ProxyConfig>,
+    pub limit_rate_bps: Option<u64>,
+    pub audio_only_format: Option<String>,
+    pub subtitle_langs: Option<Vec<String>>,
+    pub ignore_tls_errors: bool,
+}
+
+fn format_ytdlp_proxy_arg(proxy: Option<&ProxyConfig>) -> Option<String> {
+    let cfg = proxy?;
+    match cfg.kind {
+        fluxa_common::ProxyKind::System => None,
+        fluxa_common::ProxyKind::None => Some(String::new()),
+        fluxa_common::ProxyKind::Http
+        | fluxa_common::ProxyKind::Https
+        | fluxa_common::ProxyKind::Socks5 => {
+            let raw = cfg.url.as_deref()?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            if let (Some(u), Some(p)) = (&cfg.username, &cfg.password) {
+                if !u.is_empty() {
+                    if let Ok(mut parsed) = Url::parse(raw) {
+                        let _ = parsed.set_username(u);
+                        let _ = parsed.set_password(Some(p));
+                        return Some(parsed.to_string());
+                    }
+                }
+            }
+            Some(raw.to_string())
+        }
+    }
+}
+
+fn has_known_media_extension(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    [
+        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".ts", ".m4v", ".m4a", ".mp3", ".opus",
+        ".ogg", ".flac", ".wav", ".aac", ".mka",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1886,6 +2172,7 @@ async fn run_single_supervised_ytdlp_attempt<F1, F2, F3>(
     cookie_path: Option<&Path>,
     referrer: Option<&str>,
     user_agent: Option<&str>,
+    extra: &YtDlpExtraOptions,
     is_paused: &F1,
     is_cancelled: &F2,
     on_progress: &mut F3,
@@ -1895,7 +2182,7 @@ where
     F2: Fn() -> bool + Send + 'static,
     F3: FnMut(YtDlpProgress) + Send,
 {
-    let cmd_args = build_ytdlp_download_args(
+    let mut cmd_args = build_ytdlp_download_args(
         url,
         format_id,
         &out_template.to_string_lossy(),
@@ -1904,6 +2191,47 @@ where
         user_agent,
         ffmpeg_bin,
     )?;
+
+    // Inject optional proxy, speed limit, audio extraction, subtitle, and TLS flags before `-- <url>`
+    let insert_pos = cmd_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(cmd_args.len());
+    let mut extra_flags: Vec<String> = Vec::new();
+    if let Some(proxy_str) = format_ytdlp_proxy_arg(extra.proxy.as_ref()) {
+        extra_flags.push("--proxy".to_string());
+        extra_flags.push(proxy_str);
+    }
+    if let Some(bps) = extra.limit_rate_bps.filter(|&v| v > 0) {
+        extra_flags.push("--limit-rate".to_string());
+        extra_flags.push(format!("{bps}B"));
+    }
+    if let Some(audio_fmt) = extra.audio_only_format.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean = audio_fmt.trim();
+        if clean.chars().all(|c| c.is_ascii_alphanumeric()) {
+            extra_flags.push("-x".to_string());
+            extra_flags.push("--audio-format".to_string());
+            extra_flags.push(clean.to_string());
+        }
+    }
+    if let Some(ref langs) = extra.subtitle_langs {
+        let clean_langs: Vec<String> = langs
+            .iter()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '*')))
+            .collect();
+        if !clean_langs.is_empty() {
+            extra_flags.push("--write-subs".to_string());
+            extra_flags.push("--sub-langs".to_string());
+            extra_flags.push(clean_langs.join(","));
+        }
+    }
+    if extra.ignore_tls_errors {
+        extra_flags.push("--no-check-certificates".to_string());
+    }
+    if !extra_flags.is_empty() {
+        cmd_args.splice(insert_pos..insert_pos, extra_flags);
+    }
 
     let sanitized_args = sanitize_cmd_args_for_logging(&cmd_args);
     tracing::info!("[yt-dlp] Spawning: {} {}", ytdlp_bin.display(), sanitized_args);
@@ -1936,13 +2264,25 @@ where
     let mut last_dl_bytes = 0u64;
     let mut captured_filepath: Option<PathBuf> = None;
     let mut last_error: Option<String> = None;
+    let mut last_stderr_line: Option<String> = None;
+    let mut stop_poll = tokio::time::interval(std::time::Duration::from_millis(100));
+    stop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        if is_paused() || is_cancelled() {
+            if let Some(pid) = child.id() {
+                kill_process_tree(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(FluxaError::Cancelled);
+        }
         if stdout_done && stderr_done {
             break;
         }
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            biased;
+            _ = stop_poll.tick() => {
                 if is_paused() || is_cancelled() {
                     if let Some(pid) = child.id() {
                         kill_process_tree(pid).await;
@@ -1976,6 +2316,10 @@ where
             res = reader_stderr.next_line(), if !stderr_done => {
                 match res {
                     Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with("FLUXA_PROG|") {
+                            last_stderr_line = Some(trimmed.to_string());
+                        }
                         let maybe_path = process_ytdlp_stream_line(
                             true,
                             &line,
@@ -2003,7 +2347,9 @@ where
         if is_paused() || is_cancelled() {
             return Err(FluxaError::Cancelled);
         }
-        let err_detail = last_error.unwrap_or_else(|| "yt-dlp download failed".into());
+        let err_detail = last_error
+            .or(last_stderr_line)
+            .unwrap_or_else(|| "yt-dlp download failed".into());
         return Err(FluxaError::Protocol(format!("yt-dlp error: {err_detail}")));
     }
 
@@ -2031,6 +2377,46 @@ pub async fn run_supervised_ytdlp_download<F1, F2, F3>(
     user_agent: Option<&str>,
     is_paused: F1,
     is_cancelled: F2,
+    on_progress: F3,
+) -> FluxaResult<(u64, Option<PathBuf>)>
+where
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(YtDlpProgress) + Send,
+{
+    run_supervised_ytdlp_download_with_opts(
+        ytdlp_bin,
+        ffmpeg_bin,
+        url,
+        format_id,
+        output_dir,
+        file_name,
+        cookies,
+        referrer,
+        user_agent,
+        &YtDlpExtraOptions::default(),
+        is_paused,
+        is_cancelled,
+        on_progress,
+    )
+    .await
+}
+
+/// Runs a supervised `yt-dlp` download with proxy, rate limit, subtitle, and audio-only options.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_supervised_ytdlp_download_with_opts<F1, F2, F3>(
+    ytdlp_bin: &Path,
+    ffmpeg_bin: Option<&Path>,
+    url: &str,
+    format_id: Option<&str>,
+    output_dir: &Path,
+    file_name: &str,
+    cookies: Option<&str>,
+    referrer: Option<&str>,
+    user_agent: Option<&str>,
+    extra: &YtDlpExtraOptions,
+    is_paused: F1,
+    is_cancelled: F2,
     mut on_progress: F3,
 ) -> FluxaResult<(u64, Option<PathBuf>)>
 where
@@ -2048,10 +2434,14 @@ where
         || file_name.eq_ignore_ascii_case("download")
     {
         output_dir.join("%(title)s [%(id)s].%(ext)s")
-    } else if file_name.contains('.') {
-        output_dir.join(file_name)
     } else {
-        output_dir.join(format!("{file_name}.%(ext)s"))
+        // Escape `%` as `%%` so literal `%` in titles (e.g. "100% Tutorial") never triggers yt-dlp template errors
+        let escaped_name = file_name.replace('%', "%%");
+        if has_known_media_extension(file_name) {
+            output_dir.join(escaped_name)
+        } else {
+            output_dir.join(format!("{escaped_name}.%(ext)s"))
+        }
     };
 
     let has_cookies = cookies.filter(|s| !s.trim().is_empty()).is_some();
@@ -2082,6 +2472,7 @@ where
         cookie_guard.as_deref(),
         referrer,
         user_agent,
+        extra,
         &is_paused,
         &is_cancelled,
         &mut on_progress,
@@ -2103,6 +2494,7 @@ where
                 cookie_guard.as_deref(),
                 referrer,
                 user_agent,
+                extra,
                 &is_paused,
                 &is_cancelled,
                 &mut on_progress,
@@ -2122,6 +2514,7 @@ where
                 None,
                 referrer,
                 user_agent,
+                extra,
                 &is_paused,
                 &is_cancelled,
                 &mut on_progress,

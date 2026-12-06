@@ -35,6 +35,7 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
         .split('.')
         .next()
         .unwrap_or(&candidate)
+        .trim_end()
         .to_ascii_uppercase();
     let is_reserved = matches!(
         stem.as_str(),
@@ -68,15 +69,46 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
         candidate
     };
 
-    // Cap filename length to 220 chars so `.fluxa-part` fits comfortably in standard paths.
-    if result.len() > 220 {
-        if let Some((base, ext)) = result.rsplit_once('.') {
-            let max_base = 215usize.saturating_sub(ext.len());
-            let truncated: String = base.chars().take(max_base).collect();
-            result = format!("{truncated}.{ext}");
-        } else {
-            result = result.chars().take(220).collect();
+    // Cap filename length to 220 UTF-16 code units so `.fluxa-part` fits Windows 255-unit component limit.
+    let utf16_len = |s: &str| s.encode_utf16().count();
+    let truncate_utf16 = |s: &str, max_units: usize| -> String {
+        let mut out = String::new();
+        let mut units = 0usize;
+        for ch in s.chars() {
+            let u = ch.len_utf16();
+            if units + u > max_units {
+                break;
+            }
+            out.push(ch);
+            units += u;
         }
+        out
+    };
+
+    if utf16_len(&result) > 220 {
+        if let Some((base, ext)) = result.rsplit_once('.') {
+            let ext_units = utf16_len(ext);
+            if !base.is_empty() && ext_units > 0 && ext_units <= 32 {
+                let max_base = 219usize.saturating_sub(ext_units);
+                let truncated = truncate_utf16(base, max_base);
+                let truncated = truncated.trim_end_matches(['.', ' ']);
+                result = if truncated.is_empty() {
+                    format!("file.{ext}")
+                } else {
+                    format!("{truncated}.{ext}")
+                };
+            } else {
+                result = truncate_utf16(&result, 220);
+            }
+        } else {
+            result = truncate_utf16(&result, 220);
+        }
+        let cleaned_tail = result.trim_end_matches(['.', ' ']).to_string();
+        result = if cleaned_tail.is_empty() {
+            "download.bin".to_string()
+        } else {
+            cleaned_tail
+        };
     }
 
     result
@@ -181,10 +213,14 @@ pub struct PositionalFileWriter {
 
 impl PositionalFileWriter {
     pub fn open_or_create(part_path: &Path, preallocate_size: Option<u64>) -> FluxaResult<Self> {
+        let existing_len = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
         if let Some(parent) = part_path.parent() {
             std::fs::create_dir_all(parent)?;
             if let Some(size) = preallocate_size {
-                ensure_disk_space(parent, size)?;
+                let needed = size.saturating_sub(existing_len);
+                if needed > 0 {
+                    ensure_disk_space(parent, needed)?;
+                }
             }
         }
 
@@ -211,6 +247,11 @@ impl PositionalFileWriter {
             file: Arc::new(file),
             part_path: part_path.to_path_buf(),
         })
+    }
+
+    pub fn set_len(&self, size: u64) -> FluxaResult<()> {
+        self.file.set_len(size)?;
+        Ok(())
     }
 
     pub fn write_all_at(&self, mut offset: u64, mut buf: &[u8]) -> FluxaResult<()> {

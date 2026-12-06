@@ -117,6 +117,17 @@ impl JobControlHandle {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
+
+    /// Resolves immediately once the job is paused or cancelled (race-free against concurrent notify).
+    pub async fn wait_for_stop(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_paused() || self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +200,7 @@ pub struct HttpClientOptions<'a> {
     pub timeout: Option<Duration>,
     pub redirect_limit: Option<usize>,
     pub ignore_tls_errors: bool,
+    pub no_gzip: bool,
 }
 
 /// Shared HTTP client builder used across downloader, prober, HLS/media, torrent web-seeds, and site grabber.
@@ -243,6 +255,9 @@ pub fn build_http_client_with_redirect_policy(
     if opts.http1_only {
         builder = builder.http1_only();
     }
+    if opts.no_gzip {
+        builder = builder.no_gzip();
+    }
     if let Some(idle) = opts.max_idle_per_host {
         builder = builder.pool_max_idle_per_host(idle);
     }
@@ -290,6 +305,7 @@ fn build_job_http_client(cfg: &EngineJobConfig) -> FluxaResult<reqwest::Client> 
             max_idle_per_host: Some(cfg.max_connections.max(8) as usize),
             connect_timeout: Some(Duration::from_secs(15)),
             ignore_tls_errors: cfg.ignore_tls_errors,
+            no_gzip: true,
             ..HttpClientOptions::default()
         },
     )
@@ -331,10 +347,11 @@ where
     let progress_cb: ProgressCb = Arc::new(Mutex::new(Box::new(on_progress)));
 
     let total_size = cfg.total_size.unwrap();
+    let part_existed_before_open = part_path.exists();
     let writer = PositionalFileWriter::open_or_create(&part_path, Some(total_size))?;
 
     let initial_segments = match existing_segments {
-        Some(segs) if !segs.is_empty() => segs,
+        Some(segs) if !segs.is_empty() && part_existed_before_open => segs,
         _ => plan_initial_segments(&cfg.id, total_size, cfg.max_connections),
     };
     (persist_cb.lock())(&initial_segments);
@@ -374,7 +391,10 @@ where
             && !ctrl_for_ticker.is_paused()
             && !ctrl_for_ticker.is_cancelled()
         {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = ctrl_for_ticker.wait_for_stop() => break,
+            }
             let now = Instant::now();
             let delta = bytes_for_ticker.swap(0, Ordering::SeqCst);
 
@@ -493,17 +513,21 @@ where
         ));
     }
 
-    writer.finalize_to(&final_path)?;
+    // Sync & verify checksum on `.fluxa-part` BEFORE finalizing to `final_path`
+    // so a checksum mismatch never leaves a corrupt file at `final_path`.
+    writer.sync_all()?;
 
     let verified_checksum = if let Some(algo) = cfg.checksum_algo {
         if let Some(ref expected) = cfg.expected_checksum {
-            Some(verify_file_checksum(&final_path, algo, expected)?)
+            Some(verify_file_checksum(&part_path, algo, expected)?)
         } else {
-            Some(crate::checksum::compute_file_checksum(&final_path, algo)?)
+            Some(crate::checksum::compute_file_checksum(&part_path, algo)?)
         }
     } else {
         None
     };
+
+    writer.finalize_to(&final_path)?;
 
     if cfg.write_motw {
         let _ = write_mark_of_the_web(&final_path, &cfg.url, cfg.referer.as_deref());
@@ -530,8 +554,15 @@ async fn worker_loop(
     persist_cb: PersistCb,
     progress_cb: ProgressCb,
 ) {
-    let Ok(client) = build_job_http_client(&cfg) else {
-        return;
+    let client = match build_job_http_client(&cfg) {
+        Ok(c) => c,
+        Err(err) => {
+            let mut guard = state.lock();
+            if guard.fatal_error.is_none() {
+                guard.fatal_error = Some(err);
+            }
+            return;
+        }
     };
 
     let mut mirror_cursor = worker_id % urls.len();
@@ -617,6 +648,16 @@ async fn worker_loop(
                     return;
                 }
                 Err(err) if err.is_non_retryable() => {
+                    // If alternate mirrors are configured and this is an HTTP status error on one mirror,
+                    // try the remaining mirrors before failing permanently.
+                    let can_try_mirror = matches!(err, FluxaError::HttpStatus { .. })
+                        && urls.len() > 1
+                        && (retries as usize) + 1 < urls.len();
+                    if can_try_mirror {
+                        retries += 1;
+                        mirror_cursor = mirror_cursor.wrapping_add(1);
+                        continue;
+                    }
                     let mut guard = state.lock();
                     guard.active_by_idx.remove(&seg_idx);
                     if guard.fatal_error.is_none() {
@@ -635,10 +676,16 @@ async fn worker_loop(
                         }
                         return;
                     }
-                    // Exponential backoff with jitter (Blueprint §4.4)
+                    // Exponential backoff with jitter (Blueprint §4.4), interruptible by pause/cancel
                     let base_ms = 60u64.saturating_mul(1u64 << retries.min(5));
                     let jitter_ms = fastrand::u64(0..=40);
-                    tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)) => {}
+                        _ = control.wait_for_stop() => {
+                            state.lock().active_by_idx.remove(&seg_idx);
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -673,17 +720,31 @@ async fn download_segment_attempt(
     if let Some(ref auth) = cfg.auth {
         req = req.basic_auth(&auth.username, Some(&auth.password));
     }
+    let mut sent_if_range = false;
     if initial_offset > 0 {
         if let Some(ref etag) = cfg.etag {
             req = req.header(reqwest::header::IF_RANGE, etag);
+            sent_if_range = true;
         } else if let Some(ref lm) = cfg.last_modified {
             req = req.header(reqwest::header::IF_RANGE, lm);
+            sent_if_range = true;
         }
     }
 
-    let resp = req.send().await.map_err(|e| {
-        FluxaError::Network(format!("{e} (source: {:?})", std::error::Error::source(&e)))
-    })?;
+    let response_timeout = cfg.chunk_stall_timeout.unwrap_or(Duration::from_secs(30));
+    let resp = tokio::select! {
+        res = tokio::time::timeout(response_timeout, req.send()) => {
+            res.map_err(|_| FluxaError::Network(format!("Segment {seg_idx} timed out waiting for HTTP headers")))?
+                .map_err(|e| FluxaError::Network(format!("{e} (source: {:?})", std::error::Error::source(&e))))?
+        }
+        _ = control.wait_for_stop() => {
+            return if control.is_cancelled() {
+                Err(FluxaError::Cancelled)
+            } else {
+                Ok(())
+            };
+        }
+    };
 
     let status = resp.status();
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
@@ -703,6 +764,58 @@ async fn download_segment_attempt(
             expected: cfg.etag.clone().unwrap_or_default(),
             actual,
         });
+    }
+    if status == reqwest::StatusCode::OK && initial_offset > 0 {
+        // RFC 9110 §13.1.5: A server returning 200 OK to a non-zero Range request is sending
+        // bytes starting from 0, NOT `initial_offset`. Writing them at `initial_offset` would
+        // silently corrupt the file.
+        if sent_if_range {
+            let actual = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .or_else(|| resp.headers().get(reqwest::header::LAST_MODIFIED))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("200 OK (If-Range mismatch)")
+                .to_string();
+            return Err(FluxaError::RemoteFileChanged {
+                expected: cfg
+                    .etag
+                    .clone()
+                    .or_else(|| cfg.last_modified.clone())
+                    .unwrap_or_default(),
+                actual,
+            });
+        }
+        return Err(FluxaError::HttpStatus {
+            status: 416,
+            message: format!(
+                "Server ignored Range header (returned 200 OK for byte offset {initial_offset})"
+            ),
+        });
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        if let Some(cr) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(start_str) = cr
+                .strip_prefix("bytes ")
+                .or_else(|| cr.strip_prefix("BYTES "))
+                .and_then(|rest| rest.split('-').next())
+            {
+                if let Ok(actual_start) = start_str.trim().parse::<u64>() {
+                    if actual_start != initial_offset {
+                        return Err(FluxaError::HttpStatus {
+                            status: 416,
+                            message: format!(
+                                "Segment {seg_idx} Content-Range start mismatch: expected {initial_offset}, got {actual_start}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
     }
     if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
         return Err(FluxaError::HttpStatus {
@@ -749,15 +862,46 @@ async fn download_segment_attempt(
     let mut window_bytes = 0u64;
     let stall_timeout = cfg.chunk_stall_timeout.unwrap_or(Duration::from_secs(30));
 
-    loop {
-        let chunk_res = match tokio::time::timeout(stall_timeout, stream.next()).await {
-            Ok(Some(res)) => res,
-            Ok(None) => break,
-            Err(_) => {
-                return Err(FluxaError::Network(format!(
-                    "Segment {seg_idx} stalled: no data received for {:?}",
-                    stall_timeout
-                )));
+    'stream: loop {
+        let chunk_res = tokio::select! {
+            next_res = tokio::time::timeout(stall_timeout, stream.next()) => {
+                match next_res {
+                    Ok(Some(res)) => res,
+                    Ok(None) => break 'stream,
+                    Err(_) => {
+                        write_buf.flush()?;
+                        sync_flushed_progress(
+                            state,
+                            persist_cb,
+                            progress_cb,
+                            seg_idx,
+                            write_buf.flushed_offset(),
+                            None,
+                            true,
+                        );
+                        return Err(FluxaError::Network(format!(
+                            "Segment {seg_idx} stalled: no data received for {:?}",
+                            stall_timeout
+                        )));
+                    }
+                }
+            }
+            _ = control.wait_for_stop() => {
+                write_buf.flush()?;
+                sync_flushed_progress(
+                    state,
+                    persist_cb,
+                    progress_cb,
+                    seg_idx,
+                    write_buf.flushed_offset(),
+                    None,
+                    true,
+                );
+                return if control.is_cancelled() {
+                    Err(FluxaError::Cancelled)
+                } else {
+                    Ok(())
+                };
             }
         };
 
@@ -770,6 +914,7 @@ async fn download_segment_attempt(
                 seg_idx,
                 write_buf.flushed_offset(),
                 None,
+                true,
             );
             return Err(FluxaError::Cancelled);
         }
@@ -782,6 +927,7 @@ async fn download_segment_attempt(
                 seg_idx,
                 write_buf.flushed_offset(),
                 None,
+                true,
             );
             return Ok(());
         }
@@ -801,6 +947,7 @@ async fn download_segment_attempt(
                     seg_idx,
                     write_buf.flushed_offset(),
                     None,
+                    true,
                 );
                 return Err(FluxaError::Cancelled);
             }
@@ -813,6 +960,7 @@ async fn download_segment_attempt(
                     seg_idx,
                     write_buf.flushed_offset(),
                     None,
+                    true,
                 );
                 return Ok(());
             }
@@ -829,16 +977,39 @@ async fn download_segment_attempt(
             };
 
             if cursor > current_end {
-                break;
+                break 'stream;
             }
 
             let max_needed = (current_end - cursor + 1) as usize;
             let usable = sub.len().min(max_needed);
-            limiter.acquire(usable).await;
+            tokio::select! {
+                _ = limiter.acquire(usable) => {}
+                _ = control.wait_for_stop() => {
+                    write_buf.flush()?;
+                    sync_flushed_progress(
+                        state,
+                        persist_cb,
+                        progress_cb,
+                        seg_idx,
+                        write_buf.flushed_offset(),
+                        None,
+                        true,
+                    );
+                    return if control.is_cancelled() {
+                        Err(FluxaError::Cancelled)
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
 
+            let prev_flushed = write_buf.flushed_offset();
             write_buf.push(&sub[..usable])?;
-            write_buf.flush()?;
             cursor += usable as u64;
+            if cursor > current_end {
+                write_buf.flush()?;
+            }
+            let new_flushed = write_buf.flushed_offset();
             bytes_counter.fetch_add(usable as u64, Ordering::Relaxed);
             window_bytes += usable as u64;
 
@@ -852,17 +1023,23 @@ async fn download_segment_attempt(
                 None
             };
 
-            let reached_end = sync_flushed_progress(
-                state,
-                persist_cb,
-                progress_cb,
-                seg_idx,
-                write_buf.flushed_offset(),
-                seg_speed,
-            );
+            let flushed_advanced = new_flushed > prev_flushed;
+            let reached_end = if flushed_advanced || seg_speed.is_some() || cursor > current_end {
+                sync_flushed_progress(
+                    state,
+                    persist_cb,
+                    progress_cb,
+                    seg_idx,
+                    new_flushed,
+                    seg_speed,
+                    flushed_advanced,
+                )
+            } else {
+                false
+            };
 
-            if reached_end {
-                break;
+            if reached_end || cursor > current_end {
+                break 'stream;
             }
         }
     }
@@ -875,6 +1052,7 @@ async fn download_segment_attempt(
         seg_idx,
         write_buf.flushed_offset(),
         None,
+        true,
     );
 
     let is_complete = {
@@ -907,6 +1085,7 @@ fn sync_flushed_progress(
     seg_idx: u32,
     flushed_offset: u64,
     seg_speed: Option<u64>,
+    should_persist: bool,
 ) -> bool {
     let (reached_end, snapshot) = {
         let mut guard = state.lock();
@@ -920,9 +1099,16 @@ fn sync_flushed_progress(
         } else {
             true
         };
-        (done, guard.segments.clone())
+        let snap = if should_persist {
+            Some(guard.segments.clone())
+        } else {
+            None
+        };
+        (done, snap)
     };
-    (persist_cb.lock())(&snapshot);
+    if let Some(snapshot) = snapshot {
+        (persist_cb.lock())(&snapshot);
+    }
     reached_end
 }
 
@@ -941,9 +1127,31 @@ where
     let writer = PositionalFileWriter::open_or_create(&part_path, cfg.total_size)?;
     let client = build_job_http_client(&cfg)?;
 
-    let resp = client.get(&cfg.url).send().await.map_err(|e| {
-        FluxaError::Network(format!("{e} (source: {:?})", std::error::Error::source(&e)))
-    })?;
+    let mut req = client.get(&cfg.url);
+    if let Some(ref auth) = cfg.auth {
+        req = req.basic_auth(&auth.username, Some(&auth.password));
+    }
+
+    let stall_timeout = cfg.chunk_stall_timeout.unwrap_or(Duration::from_secs(30));
+    let resp = tokio::select! {
+        res = tokio::time::timeout(stall_timeout, req.send()) => {
+            res.map_err(|_| FluxaError::Network("Single stream timed out waiting for HTTP headers".into()))?
+                .map_err(|e| FluxaError::Network(format!("{e} (source: {:?})", std::error::Error::source(&e))))?
+        }
+        _ = control.wait_for_stop() => {
+            drop(writer);
+            return if control.is_cancelled() {
+                Err(FluxaError::Cancelled)
+            } else {
+                Ok(JobOutcome {
+                    final_path,
+                    total_bytes: 0,
+                    verified_checksum: None,
+                    segments: Vec::new(),
+                })
+            };
+        }
+    };
 
     let status = resp.status();
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
@@ -967,17 +1175,28 @@ where
     let mut window_bytes = 0u64;
     let mut last_emit = Instant::now();
     let mut last_speed = 0u64;
-    let stall_timeout = cfg.chunk_stall_timeout.unwrap_or(Duration::from_secs(30));
 
     loop {
-        let chunk_res = match tokio::time::timeout(stall_timeout, stream.next()).await {
-            Ok(Some(res)) => res,
-            Ok(None) => break,
-            Err(_) => {
-                return Err(FluxaError::Network(format!(
-                    "Single stream stalled: no data received for {:?}",
-                    stall_timeout
-                )));
+        let chunk_res = tokio::select! {
+            next_res = tokio::time::timeout(stall_timeout, stream.next()) => {
+                match next_res {
+                    Ok(Some(res)) => res,
+                    Ok(None) => break,
+                    Err(_) => {
+                        write_buf.flush()?;
+                        return Err(FluxaError::Network(format!(
+                            "Single stream stalled: no data received for {:?}",
+                            stall_timeout
+                        )));
+                    }
+                }
+            }
+            _ = control.wait_for_stop() => {
+                write_buf.flush()?;
+                if control.is_cancelled() {
+                    return Err(FluxaError::Cancelled);
+                }
+                break;
             }
         };
 
@@ -991,9 +1210,17 @@ where
         }
         let chunk = chunk_res.map_err(|e| FluxaError::Network(e.to_string()))?;
         let chunk_len = chunk.len() as u64;
-        limiter.acquire(chunk.len()).await;
+        tokio::select! {
+            _ = limiter.acquire(chunk.len()) => {}
+            _ = control.wait_for_stop() => {
+                write_buf.flush()?;
+                if control.is_cancelled() {
+                    return Err(FluxaError::Cancelled);
+                }
+                break;
+            }
+        }
         write_buf.push(&chunk)?;
-        write_buf.flush()?;
         offset += chunk_len;
 
         let now = Instant::now();
@@ -1073,16 +1300,19 @@ where
     }
 
     drop(write_buf);
-    writer.finalize_to(&final_path)?;
+    // Truncate part file to exact bytes written so shorter resumed chunked streams never keep stale trailing bytes
+    writer.set_len(offset)?;
+    writer.sync_all()?;
     let verified_checksum = if let Some(algo) = cfg.checksum_algo {
         if let Some(ref expected) = cfg.expected_checksum {
-            Some(verify_file_checksum(&final_path, algo, expected)?)
+            Some(verify_file_checksum(&part_path, algo, expected)?)
         } else {
-            Some(crate::checksum::compute_file_checksum(&final_path, algo)?)
+            Some(crate::checksum::compute_file_checksum(&part_path, algo)?)
         }
     } else {
         None
     };
+    writer.finalize_to(&final_path)?;
 
     if cfg.write_motw {
         let _ = write_mark_of_the_web(&final_path, &cfg.url, cfg.referer.as_deref());

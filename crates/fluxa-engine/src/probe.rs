@@ -16,38 +16,66 @@ use url::Url;
 use crate::downloader::{build_http_client, HttpClientOptions};
 use crate::storage_io::sanitize_windows_filename;
 
+/// Splits a header value on `;` while respecting quoted strings (`"..."`).
+fn split_header_params(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
 /// Parses RFC 6266 `Content-Disposition` header, preferring `filename*=UTF-8''...` over `filename="..."`.
 pub fn parse_content_disposition_filename(header_value: &str) -> Option<String> {
     let mut fallback: Option<String> = None;
 
-    for part in header_value.split(';').skip(1) {
-        let part = part.trim();
-        if let Some(ext_val) = part
-            .strip_prefix("filename*=")
-            .or_else(|| part.strip_prefix("FILENAME*="))
-        {
-            let ext_val = ext_val.trim().trim_matches('"');
+    for raw_part in split_header_params(header_value).into_iter().skip(1) {
+        let part = raw_part.trim();
+        let Some((raw_key, raw_val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+
+        if key.eq_ignore_ascii_case("filename*") {
+            let ext_val = val.trim_matches('"');
             let encoded = if let Some((_, after_quotes)) = ext_val.split_once("''") {
                 after_quotes
             } else {
                 ext_val
             };
-            if let Ok(decoded) = percent_decode_str(encoded).decode_utf8() {
-                let cleaned = sanitize_windows_filename(decoded.trim());
-                if !cleaned.is_empty() {
-                    return Some(cleaned);
-                }
+            let decoded = percent_decode_str(encoded).decode_utf8_lossy();
+            let cleaned = sanitize_windows_filename(decoded.trim());
+            if !cleaned.is_empty() {
+                return Some(cleaned);
             }
-        } else if let Some(val) = part
-            .strip_prefix("filename=")
-            .or_else(|| part.strip_prefix("FILENAME="))
-        {
-            let unquoted = val.trim().trim_matches('"').trim_matches('\'');
-            if let Ok(decoded) = percent_decode_str(unquoted).decode_utf8() {
-                let cleaned = sanitize_windows_filename(decoded.trim());
-                if !cleaned.is_empty() {
-                    fallback = Some(cleaned);
-                }
+        } else if key.eq_ignore_ascii_case("filename") {
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(val)
+                .replace("\\\"", "\"");
+            // RFC 6266: plain `filename=` is NOT percent-encoded (only `filename*=` is).
+            let cleaned = sanitize_windows_filename(unquoted.trim());
+            if !cleaned.is_empty() {
+                fallback = Some(cleaned);
             }
         }
     }
@@ -229,6 +257,7 @@ pub async fn probe_url(
             redirect_limit: Some(10),
             connect_timeout: Some(Duration::from_secs(10)),
             timeout: Some(Duration::from_secs(20)),
+            no_gzip: true,
             ..HttpClientOptions::default()
         },
     )?;
@@ -242,10 +271,12 @@ pub async fn probe_url(
     let mut content_type: Option<String> = None;
     let mut etag: Option<String> = None;
     let mut last_modified: Option<String> = None;
+    let mut head_succeeded = false;
     let mut need_range_probe = true;
 
     if let Ok(resp) = head_resp {
         if resp.status().is_success() {
+            head_succeeded = true;
             final_url = resp.url().to_string();
             let hdrs = resp.headers();
             size = hdrs
@@ -261,7 +292,7 @@ pub async fn probe_url(
                 if size.is_some() {
                     need_range_probe = false;
                 }
-            } else if ar.eq_ignore_ascii_case("none") {
+            } else if ar.eq_ignore_ascii_case("none") || size == Some(0) {
                 accept_ranges = false;
                 need_range_probe = false;
             }
@@ -300,70 +331,81 @@ pub async fn probe_url(
                 url: final_url,
             });
         }
-        if !status.is_success() {
+        // If HEAD already succeeded and the optional Range probe returns 416/400/501
+        // (e.g., 0-byte resource or server rejecting Range header), keep HEAD metadata.
+        if head_succeeded
+            && matches!(
+                status,
+                reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                    | reqwest::StatusCode::BAD_REQUEST
+                    | reqwest::StatusCode::NOT_IMPLEMENTED
+            )
+        {
+            accept_ranges = false;
+        } else if !status.is_success() {
             return Err(FluxaError::HttpStatus {
                 status: status.as_u16(),
                 message: status.canonical_reason().unwrap_or("HTTP Error").into(),
             });
-        }
+        } else {
+            final_url = get_resp.url().to_string();
+            let hdrs = get_resp.headers();
 
-        final_url = get_resp.url().to_string();
-        let hdrs = get_resp.headers();
-
-        if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            accept_ranges = true;
-            if let Some(cr) = hdrs
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-            {
-                if let Some(total) = parse_total_from_content_range(cr) {
-                    size = Some(total);
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                accept_ranges = true;
+                if let Some(cr) = hdrs
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if let Some(total) = parse_total_from_content_range(cr) {
+                        size = Some(total);
+                    }
+                }
+            } else {
+                let ar = hdrs
+                    .get(reqwest::header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                accept_ranges = ar.eq_ignore_ascii_case("bytes");
+                if size.is_none() {
+                    size = hdrs
+                        .get(reqwest::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
                 }
             }
-        } else {
-            let ar = hdrs
-                .get(reqwest::header::ACCEPT_RANGES)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            accept_ranges = ar.eq_ignore_ascii_case("bytes");
-            if size.is_none() {
-                size = hdrs
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
-            }
-        }
 
-        if disp_filename.is_none() {
-            disp_filename = hdrs
-                .get(reqwest::header::CONTENT_DISPOSITION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_disposition_filename);
-        }
-        if content_type.is_none() {
-            content_type = hdrs
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-        }
-        if etag.is_none() {
-            etag = hdrs
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-        }
-        if last_modified.is_none() {
-            last_modified = hdrs
-                .get(reqwest::header::LAST_MODIFIED)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
+            if disp_filename.is_none() {
+                disp_filename = hdrs
+                    .get(reqwest::header::CONTENT_DISPOSITION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_disposition_filename);
+            }
+            if content_type.is_none() {
+                content_type = hdrs
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+            }
+            if etag.is_none() {
+                etag = hdrs
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+            }
+            if last_modified.is_none() {
+                last_modified = hdrs
+                    .get(reqwest::header::LAST_MODIFIED)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+            }
         }
     }
 
     let file_name = disp_filename.unwrap_or_else(|| filename_from_url(&final_url));
     let mode = match (accept_ranges, size) {
         (true, Some(s)) if s > 0 => StreamMode::Segmented,
-        (false, Some(_)) => StreamMode::Single,
+        (_, Some(_)) => StreamMode::Single,
         _ => StreamMode::Chunked,
     };
     let kind = classify_download_kind(&final_url, content_type.as_deref());

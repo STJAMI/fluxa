@@ -16,7 +16,7 @@ pub const EXTENSION_ID: &str = "fluxa-extension@fluxa.app";
 pub const LEGACY_EXTENSION_ID: &str = "fluxa@fluxa.app";
 pub const NAMED_PIPE_PATH: &str = r"\\.\pipe\fluxa-core-ipc";
 pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/fluxa-dl/fluxa/releases/latest";
+    "https://api.github.com/repos/STJAMI/fluxa/releases/latest";
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0";
 

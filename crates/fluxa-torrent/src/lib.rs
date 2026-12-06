@@ -30,6 +30,8 @@ pub struct TorrentLiveStats {
     pub file_progress: Vec<u64>,
     #[serde(default)]
     pub resolved_name: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -88,10 +90,20 @@ impl TorrentSessionManager {
         magnet_uri: &str,
         output_folder: &Path,
     ) -> FluxaResult<ManagedTorrentHandle> {
+        self.add_magnet_with_files(magnet_uri, output_folder, None).await
+    }
+
+    pub async fn add_magnet_with_files(
+        &self,
+        magnet_uri: &str,
+        output_folder: &Path,
+        only_files: Option<Vec<usize>>,
+    ) -> FluxaResult<ManagedTorrentHandle> {
         let session = self.get_or_init_session(Some(output_folder)).await?;
         let opts = AddTorrentOptions {
             overwrite: true,
             output_folder: Some(output_folder.to_string_lossy().to_string()),
+            only_files,
             ..Default::default()
         };
 
@@ -115,6 +127,15 @@ impl TorrentSessionManager {
         torrent_path: &Path,
         output_folder: &Path,
     ) -> FluxaResult<ManagedTorrentHandle> {
+        self.add_torrent_file_with_files(torrent_path, output_folder, None).await
+    }
+
+    pub async fn add_torrent_file_with_files(
+        &self,
+        torrent_path: &Path,
+        output_folder: &Path,
+        only_files: Option<Vec<usize>>,
+    ) -> FluxaResult<ManagedTorrentHandle> {
         let session = self.get_or_init_session(Some(output_folder)).await?;
         let bytes = std::fs::read(torrent_path)
             .map_err(|e| FluxaError::Io(format!("Failed to read .torrent file: {e}")))?;
@@ -122,6 +143,7 @@ impl TorrentSessionManager {
         let opts = AddTorrentOptions {
             overwrite: true,
             output_folder: Some(output_folder.to_string_lossy().to_string()),
+            only_files,
             ..Default::default()
         };
 
@@ -178,6 +200,16 @@ impl TorrentSessionManager {
             (0, 0, 0)
         };
 
+        let error = if matches!(s.state, librqbit::TorrentStatsState::Error) {
+            Some(
+                s.error
+                    .clone()
+                    .unwrap_or_else(|| "BitTorrent engine reported an error".into()),
+            )
+        } else {
+            s.error.clone()
+        };
+
         TorrentLiveStats {
             downloaded_bytes: s.progress_bytes,
             total_bytes: s.total_bytes,
@@ -187,6 +219,7 @@ impl TorrentSessionManager {
             finished: s.finished,
             file_progress: s.file_progress,
             resolved_name: handle.name(),
+            error,
         }
     }
 
@@ -254,6 +287,32 @@ pub async fn run_supervised_torrent_download<F1, F2, F3>(
     output_dir: &Path,
     is_paused: F1,
     is_cancelled: F2,
+    on_progress: F3,
+) -> FluxaResult<u64>
+where
+    F1: Fn() -> bool + Send + 'static,
+    F2: Fn() -> bool + Send + 'static,
+    F3: FnMut(TorrentLiveStats) + Send,
+{
+    run_supervised_torrent_download_with_files(
+        session_mgr,
+        url_or_path,
+        output_dir,
+        None,
+        is_paused,
+        is_cancelled,
+        on_progress,
+    )
+    .await
+}
+
+pub async fn run_supervised_torrent_download_with_files<F1, F2, F3>(
+    session_mgr: &TorrentSessionManager,
+    url_or_path: &str,
+    output_dir: &Path,
+    only_files: Option<Vec<usize>>,
+    is_paused: F1,
+    is_cancelled: F2,
     mut on_progress: F3,
 ) -> FluxaResult<u64>
 where
@@ -262,10 +321,14 @@ where
     F3: FnMut(TorrentLiveStats) + Send,
 {
     let handle = if url_or_path.starts_with("magnet:") {
-        session_mgr.add_magnet(url_or_path, output_dir).await?
+        session_mgr
+            .add_magnet_with_files(url_or_path, output_dir, only_files)
+            .await?
     } else {
         let p = Path::new(url_or_path);
-        session_mgr.add_torrent_file(p, output_dir).await?
+        session_mgr
+            .add_torrent_file_with_files(p, output_dir, only_files)
+            .await?
     };
 
     let mut max_downloaded_bytes: u64 = 0;
@@ -282,6 +345,10 @@ where
         }
 
         let mut stats = session_mgr.get_stats(&handle);
+        if let Some(err_msg) = stats.error.clone() {
+            let _ = session_mgr.delete_torrent(&handle, false).await;
+            return Err(FluxaError::Protocol(format!("Torrent error: {err_msg}")));
+        }
         max_downloaded_bytes = max_downloaded_bytes.max(stats.downloaded_bytes);
         stats.downloaded_bytes = max_downloaded_bytes;
 
@@ -464,10 +531,32 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> FluxaResult<TorrentMeta> {
         .unwrap_or("torrent-download")
         .to_string();
 
-    let piece_length = info
+    let is_unsafe_component = |s: &str| {
+        s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.contains("..")
+            || s.contains('/')
+            || s.contains('\\')
+            || s.contains(':')
+            || s.contains('\0')
+    };
+    if is_unsafe_component(&name) {
+        return Err(FluxaError::SecurityViolation(
+            "Unsafe path or traversal in torrent name".into(),
+        ));
+    }
+
+    let raw_piece_length = info
         .get(b"piece length".as_slice())
         .and_then(|v| v.as_int())
-        .unwrap_or(262_144) as u64;
+        .unwrap_or(262_144);
+    if raw_piece_length <= 0 {
+        return Err(FluxaError::Protocol(
+            "Invalid non-positive torrent piece length".into(),
+        ));
+    }
+    let piece_length = raw_piece_length as u64;
 
     let pieces_raw = match info.get(b"pieces".as_slice()) {
         Some(BencodeValue::Bytes(b)) => b.as_slice(),
@@ -484,23 +573,35 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> FluxaResult<TorrentMeta> {
     if let Some(BencodeValue::List(file_list)) = info.get(b"files".as_slice()) {
         for (idx, item) in file_list.iter().enumerate() {
             if let Some(fd) = item.as_dict() {
-                let len = fd
+                let raw_len = fd
                     .get(b"length".as_slice())
                     .and_then(|v| v.as_int())
-                    .unwrap_or(0) as u64;
+                    .unwrap_or(0);
+                if raw_len < 0 {
+                    return Err(FluxaError::Protocol("Negative file length in torrent".into()));
+                }
+                let len = raw_len as u64;
                 let rel_path = match fd.get(b"path".as_slice()) {
-                    Some(BencodeValue::List(parts)) => parts
-                        .iter()
-                        .filter_map(|p| p.as_str())
-                        .collect::<Vec<_>>()
-                        .join("/"),
+                    Some(BencodeValue::List(parts)) => {
+                        let mut segs = Vec::with_capacity(parts.len());
+                        for p in parts {
+                            if let Some(s) = p.as_str() {
+                                if is_unsafe_component(s) {
+                                    return Err(FluxaError::SecurityViolation(
+                                        "Path traversal in torrent file entry".into(),
+                                    ));
+                                }
+                                segs.push(s);
+                            }
+                        }
+                        if segs.is_empty() {
+                            format!("file_{idx}")
+                        } else {
+                            segs.join("/")
+                        }
+                    }
                     _ => format!("file_{idx}"),
                 };
-                if rel_path.contains("..") {
-                    return Err(FluxaError::SecurityViolation(
-                        "Path traversal in torrent file entry".into(),
-                    ));
-                }
                 files.push(TorrentFileEntry {
                     index: idx,
                     path: rel_path,
@@ -510,10 +611,14 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> FluxaResult<TorrentMeta> {
             }
         }
     } else {
-        let len = info
+        let raw_len = info
             .get(b"length".as_slice())
             .and_then(|v| v.as_int())
-            .unwrap_or(0) as u64;
+            .unwrap_or(0);
+        if raw_len < 0 {
+            return Err(FluxaError::Protocol("Negative file length in torrent".into()));
+        }
+        let len = raw_len as u64;
         files.push(TorrentFileEntry {
             index: 0,
             path: name.clone(),
@@ -522,7 +627,10 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> FluxaResult<TorrentMeta> {
         });
     }
 
-    let total_size = files.iter().map(|f| f.size).sum();
+    let total_size = files
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.size))
+        .ok_or_else(|| FluxaError::Protocol("Torrent total size overflow".into()))?;
 
     let mut trackers = Vec::new();
     if let Some(ann) = root.get(b"announce".as_slice()).and_then(|v| v.as_str()) {
@@ -656,7 +764,9 @@ fn parse_bencode_item(
                 .parse::<usize>()
                 .map_err(|_| FluxaError::Protocol("Invalid byte length number".into()))?;
             let start = colon + 1;
-            let end = start + len;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| FluxaError::Protocol("Bencode byte length overflow".into()))?;
             if end > buf.len() {
                 return Err(FluxaError::Protocol("Bencode bytes exceed buffer".into()));
             }
