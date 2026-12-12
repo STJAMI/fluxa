@@ -1524,6 +1524,7 @@ dependencies = [
 name = "fluxa-desktop"
 version = "1.0.0"
 dependencies = [
+ "cc",
  "clap",
  "fluxa-common",
  "fluxa-core",
@@ -1578,6 +1579,7 @@ dependencies = [
 name = "fluxa-host"
 version = "1.0.0"
 dependencies = [
+ "cc",
  "fluxa-common",
  "fluxa-core",
  "serde",

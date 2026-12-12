@@ -1,6 +1,7 @@
 pub mod brand;
 pub mod error;
 pub mod models;
+pub mod pe_audit;
 pub mod protocol;
 
 pub use brand::*;

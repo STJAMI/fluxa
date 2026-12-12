@@ -493,4 +493,164 @@ mod tests {
             }
         );
     }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn win7_thunk_wait_on_address_fallback_handles_mismatch_timeout_and_concurrent_wakes() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        extern "C" {
+            fn fluxa_win7_fallback_wait_on_address(
+                address: *mut std::ffi::c_void,
+                compare_address: *mut std::ffi::c_void,
+                address_size: usize,
+                milliseconds: u32,
+            ) -> i32;
+            fn fluxa_win7_fallback_wake_single(address: *mut std::ffi::c_void);
+            fn fluxa_win7_fallback_wake_all(address: *mut std::ffi::c_void);
+        }
+
+        // 1. Invalid address size fails cleanly
+        let mut val: u32 = 1;
+        let mut cmp: u32 = 1;
+        let bad = unsafe {
+            fluxa_win7_fallback_wait_on_address(
+                (&mut val as *mut u32).cast(),
+                (&mut cmp as *mut u32).cast(),
+                3,
+                10,
+            )
+        };
+        assert_eq!(bad, 0);
+
+        // 2. Value mismatch returns TRUE immediately without sleeping
+        cmp = 2;
+        let fast = unsafe {
+            fluxa_win7_fallback_wait_on_address(
+                (&mut val as *mut u32).cast(),
+                (&mut cmp as *mut u32).cast(),
+                4,
+                5_000,
+            )
+        };
+        assert_eq!(fast, 1);
+
+        // 3. Matching value times out cleanly
+        cmp = 1;
+        let timed_out = unsafe {
+            fluxa_win7_fallback_wait_on_address(
+                (&mut val as *mut u32).cast(),
+                (&mut cmp as *mut u32).cast(),
+                4,
+                25,
+            )
+        };
+        assert_eq!(timed_out, 0);
+
+        // 4. Multi-threaded WakeSingle and WakeAll wake waiting threads cleanly
+        let shared = Arc::new(AtomicU32::new(0));
+        let woken_count = Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let s = Arc::clone(&shared);
+            let w = Arc::clone(&woken_count);
+            handles.push(std::thread::spawn(move || {
+                let mut expected: u32 = 0;
+                while s.load(Ordering::Acquire) == 0 {
+                    let ok = unsafe {
+                        fluxa_win7_fallback_wait_on_address(
+                            s.as_ptr().cast(),
+                            (&mut expected as *mut u32).cast(),
+                            4,
+                            2_000,
+                        )
+                    };
+                    assert_eq!(ok, 1, "waiter should be woken before timeout");
+                }
+                w.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        shared.store(1, Ordering::Release);
+        unsafe {
+            fluxa_win7_fallback_wake_single(shared.as_ptr().cast());
+            fluxa_win7_fallback_wake_all(shared.as_ptr().cast());
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(woken_count.load(Ordering::Acquire), 3);
+    }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn win7_thunk_prng_precise_time_ole32_and_cert_chain_sizes_work() {
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+
+        extern "C" {
+            fn fluxa_win7_fallback_process_prng(buf: *mut u8, len: usize) -> i32;
+            fn fluxa_win7_fallback_precise_time(ft: *mut FileTime);
+            fn fluxa_win7_cert_chain_para_size() -> u32;
+            fn fluxa_win7_cert_chain_engine_config_size() -> u32;
+        }
+        extern "system" {
+            fn CoTaskMemAlloc(cb: usize) -> *mut std::ffi::c_void;
+            fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+            fn RoOriginateErrorW(error: i32, cch_max: u32, msg: *const u16) -> i32;
+        }
+
+        let mut buf1 = [0u8; 64];
+        let mut buf2 = [0u8; 64];
+        assert_eq!(unsafe { fluxa_win7_fallback_process_prng(buf1.as_mut_ptr(), buf1.len()) }, 1);
+        assert_eq!(unsafe { fluxa_win7_fallback_process_prng(buf2.as_mut_ptr(), buf2.len()) }, 1);
+        assert_ne!(buf1, buf2, "RtlGenRandom fallback must produce distinct random buffers");
+
+        let mut ft = FileTime { low: 0, high: 0 };
+        unsafe { fluxa_win7_fallback_precise_time(&mut ft) };
+        let combined = ((ft.high as u64) << 32) | (ft.low as u64);
+        assert!(combined > 130_000_000_000_000_000, "FILETIME should be a valid post-2012 timestamp");
+
+        let mem = unsafe { CoTaskMemAlloc(128) };
+        assert!(!mem.is_null(), "ole32 CoTaskMemAlloc thunk must allocate memory");
+        unsafe { CoTaskMemFree(mem) };
+
+        let _ = unsafe { RoOriginateErrorW(-1, 0, std::ptr::null()) };
+
+        let para_sz = unsafe { fluxa_win7_cert_chain_para_size() };
+        let cfg_sz = unsafe { fluxa_win7_cert_chain_engine_config_size() };
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(para_sz, 80);
+            assert_eq!(cfg_sz, 80);
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            assert_eq!(para_sz, 44);
+            assert_eq!(cfg_sz, 48);
+        }
+    }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn pe_audit_confirms_current_binary_has_zero_win8_or_dynamic_crt_imports() {
+        let exe = std::env::current_exe().unwrap();
+        let info = fluxa_common::pe_audit::parse_pe_file(&exe).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let expected_machine = fluxa_common::pe_audit::IMAGE_FILE_MACHINE_AMD64;
+        #[cfg(target_arch = "x86")]
+        let expected_machine = fluxa_common::pe_audit::IMAGE_FILE_MACHINE_I386;
+
+        let violations =
+            fluxa_common::pe_audit::audit_win7_compatibility(&info, Some(expected_machine), None);
+        assert!(
+            violations.is_empty(),
+            "Windows 7 PE audit violations in {}: {violations:?}",
+            exe.display()
+        );
+    }
 }
