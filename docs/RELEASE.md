@@ -1,6 +1,14 @@
 # Fluxa Release Checklist & Packaging Guide
 
-This document describes the reproducible end-to-end release build, verification, and distribution workflow for **Fluxa Download Manager** on Windows x64.
+This document describes the reproducible end-to-end release build, Windows 7 SP1&ndash;Windows 11 (`x64` &amp; `x86`) verification, and distribution workflow for **Fluxa Download Manager**.
+
+### Host Build Prerequisites
+- Windows 10/11 x64 with Visual Studio / MSVC Build Tools
+- Rust stable toolchain with both targets installed:
+  - `rustup target add x86_64-pc-windows-msvc`
+  - `rustup target add i686-pc-windows-msvc`
+- **NASM** on `PATH` (`scoop install nasm` or `winget install NASM.NASM`) — required by `aws-lc-sys` for 32-bit `i686` release builds
+- Node.js 20+, npm, and Tauri CLI (`cargo install tauri-cli --version "^2.0.0"`)
 
 ---
 
@@ -9,86 +17,85 @@ This document describes the reproducible end-to-end release build, verification,
 Run every check from the repository root (`C:\dev\fluxa`) with a clean working tree:
 
 ```powershell
-# 1. Frontend typecheck, unit tests & production bundle (required before Rust workspace tests)
+# 1. Frontend typecheck, unit tests & production bundle (Chromium 109 / Edge 109 target; required before Rust workspace tests)
 Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
 npm --prefix ui run typecheck
 npm --prefix ui test
 npm --prefix ui run build
 
-# 2. Rust static analysis (zero warnings) & full workspace tests (offline, deterministic)
+# 2. Stage target-matched fluxa-host sidecars (required once per target before cargo clippy/test)
+powershell -ExecutionPolicy Bypass -File scripts/stage-host.ps1 -Target x86_64-pc-windows-msvc
+powershell -ExecutionPolicy Bypass -File scripts/stage-host.ps1 -Target i686-pc-windows-msvc
+
+# 3. Rust static analysis (zero warnings) & full workspace tests on BOTH x64 and x86 (includes Win7 PE import & thunk tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo clippy --workspace --target i686-pc-windows-msvc -- -D warnings
+cargo test --workspace --target i686-pc-windows-msvc
 
-# 3. TypeScript contract generation parity check
+# 4. TypeScript contract generation parity check
 npm --prefix ui run generate-types
 git diff --ignore-cr-at-eol -- ui/src/lib/types.gen.ts
 
-# 4. Playwright E2E, axe-core accessibility, visual snapshots & 60 FPS scroll benchmark
+# 5. Playwright E2E, axe-core accessibility, visual snapshots & 60 FPS scroll benchmark
 $env:VITE_PREVIEW = "true"
 npm --prefix ui run build
 npm --prefix ui run test:e2e
 Remove-Item Env:VITE_PREVIEW -ErrorAction SilentlyContinue
 npm --prefix ui run build
 
-# 5. Multi-segment throughput benchmark (16 MiB @ 2 MiB/s per connection)
+# 6. Multi-segment throughput benchmark (16 MiB @ 2 MiB/s per connection)
 powershell -ExecutionPolicy Bypass -File scripts/benchmark-throughput.ps1
 ```
 
 ---
 
-## 2. Building Release Artifacts
+## 2. Building All Release Artifacts (`x64` &amp; `x86`)
 
 Ensure `VITE_PREVIEW` is **unset** before building any production artifact so `window.__fluxaCoreClient` is completely absent from the production JS bundle.
 
-### A. Windows x64 NSIS Installer (`Fluxa_<version>_x64-setup.exe`)
+### Recommended One-Command Release Pipeline
 ```powershell
-cargo tauri build
+powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Arch all
 ```
-- `tauri.conf.json` automatically builds `ui/dist` (`beforeBuildCommand`), builds `target/release/fluxa-host.exe` (`beforeBundleCommand`), bundles `fluxa-host.exe` beside `fluxa.exe`, and compiles `src-tauri/nsis/hooks.nsh` into the NSIS installer.
-- Output: `target/release/bundle/nsis/Fluxa_1.0.0_x64-setup.exe`.
 
-### B. Windows x64 Portable ZIP (`dist/Fluxa-<version>-win64-portable.zip`)
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1
-```
-- Stages `fluxa.exe`, `fluxa-host.exe`, `portable.flag`, `install-firefox-host.ps1`, and `README-PORTABLE.txt`.
-- Output: `dist/Fluxa-1.0.0-win64-portable.zip` (printed with byte size and SHA-256).
+`scripts/build-release.ps1` automatically:
+1. Builds the production UI bundle (`ui/dist`) with `VITE_PREVIEW` cleared.
+2. For each target (`x86_64-pc-windows-msvc` and `i686-pc-windows-msvc`):
+   - Runs `scripts/stage-host.ps1 -Target <triple>` to build `fluxa-host.exe` and stage it at `target/host-stage/fluxa-host-<triple>.exe` (consumed via Tauri `bundle.externalBin` so architectures never cross-contaminate).
+   - Runs `cargo tauri build --target <triple>` and asserts the generated `installer.nsi` embeds exactly one target-matched `fluxa-host-<triple>.exe` entry.
+   - Rebuilds unpatched `fluxa.exe` (without the NSIS bundle marker) and calls `scripts/build-portable.ps1 -Arch <x64|x86> -SkipBuild`.
+   - Audits **every** `fluxa.exe` and `fluxa-host.exe` (including binaries extracted back out of each Portable ZIP) for exact PE machine type (`0x8664` / `0x014c`), subsystem (`2` GUI / `3` Console), PE subsystem version **`<= 6.01`** (Windows 7), zero `api-ms-win-*` / `ucrtbase` / `vcruntime` dynamic CRT imports, and zero Win8+ API imports (`WaitOnAddress`, `ProcessPrng`, `combase.dll`, etc.).
+3. Packages `dist/fluxa-firefox-ext-<version>.xpi` via `scripts/package-firefox-ext.ps1`.
+4. Generates LF-only UTF-8-without-BOM `dist/SHA256SUMS.txt` covering all 5 release artifacts:
+   - `dist/Fluxa_<version>_x64-setup.exe`
+   - `dist/Fluxa-<version>-win64-portable.zip`
+   - `dist/Fluxa_<version>_x86-setup.exe`
+   - `dist/Fluxa-<version>-win32-portable.zip`
+   - `dist/fluxa-firefox-ext-<version>.xpi`
 
-### C. Firefox MV2 WebExtension (`dist/fluxa-firefox-ext-<version>.xpi`)
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/package-firefox-ext.ps1
-```
-- Validates zero UTF-8 BOM in `extension/firefox/manifest.json`, zero `export`/`import` statements, and zero unsafe DOM HTML sinks across `extension/firefox/**/*.js`.
-- Builds a forward-slash (`/`) ZIP archive with `manifest.json` at the root.
-- Output: `dist/fluxa-firefox-ext-1.0.0.xpi` (printed with entry list and SHA-256).
+### Individual Artifact Commands
+- Single architecture release: `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Arch x64` (or `-Arch x86`)
+- Portable ZIP only: `powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -Arch all`
+- Firefox MV2 `.xpi` only: `powershell -ExecutionPolicy Bypass -File scripts/package-firefox-ext.ps1`
 
 ---
 
-## 3. Smoke Test & SHA-256 Checksums
+## 3. Smoke Test &amp; Windows 7 Verification
 
 Verify the release binary launches cleanly in background mode and stays alive for 10 seconds:
 
 ```powershell
-$p = Start-Process -FilePath "target\release\fluxa.exe" -ArgumentList "--background" -PassThru
+$p = Start-Process -FilePath "target\x86_64-pc-windows-msvc\release\fluxa.exe" -ArgumentList "--background" -PassThru
 Start-Sleep -Seconds 10
 if ($p.HasExited) { throw "fluxa.exe exited prematurely with code $($p.ExitCode)" }
 Stop-Process -Id $p.Id -Force
 ```
 
-Generate an LF-only UTF-8 (without BOM) `SHA256SUMS.txt` manifest for GitHub Releases:
-
-```powershell
-$lines = Get-FileHash -Algorithm SHA256 `
-  "target\release\bundle\nsis\Fluxa_1.0.0_x64-setup.exe", `
-  "dist\Fluxa-1.0.0-win64-portable.zip", `
-  "dist\fluxa-firefox-ext-1.0.0.xpi" |
-  ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" }
-[System.IO.File]::WriteAllText(
-  (Join-Path (Get-Location) "dist\SHA256SUMS.txt"),
-  ($lines -join "`n") + "`n",
-  (New-Object System.Text.UTF8Encoding($false))
-)
-```
+For manual Windows 7 SP1 (`x64` / `x86`) VM verification:
+1. Test on a clean Windows 7 SP1 VM **without** VC++ Redistributable or KB2999226 UCRT installed.
+2. Verify running the NSIS installer or `fluxa.exe` without WebView2 displays the OS/arch-aware WebView2 `v109.0.1518.140` guidance dialog without crashing.
+3. Install Microsoft Edge WebView2 Runtime `v109.0.1518.140` (`x64` or `x86`) and verify full UI rendering (no missing CSS colors), segmented HTTPS download, pause/resume, DPAPI credential persistence, and Firefox 115 ESR native messaging via `install-firefox-host.ps1` (PowerShell 2.0).
 
 ---
 
@@ -101,4 +108,4 @@ Standard Firefox release builds require `.xpi` packages to be signed by Mozilla 
    - Select **On this site** for public listing, or **On your own** for self-distributed (unlisted) signed `.xpi` releases.
 3. Upload `dist/fluxa-firefox-ext-1.0.0.xpi` (Gecko ID: `fluxa-extension@fluxa.app`, `strict_min_version: 109.0`).
 4. Because `extension/firefox/` contains no minified or bundled JavaScript, no separate source-code archive is required for AMO review.
-5. Download the signed `.xpi` from AMO and attach it alongside `Fluxa_1.0.0_x64-setup.exe`, `Fluxa-1.0.0-win64-portable.zip`, and `SHA256SUMS.txt` on the GitHub Release.
+5. Download the signed `.xpi` from AMO and attach it alongside `Fluxa_1.0.0_x64-setup.exe`, `Fluxa_1.0.0_x86-setup.exe`, `Fluxa-1.0.0-win64-portable.zip`, `Fluxa-1.0.0-win32-portable.zip`, and `SHA256SUMS.txt` on the GitHub Release.

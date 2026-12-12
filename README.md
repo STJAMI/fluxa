@@ -4,14 +4,14 @@
 
 <h1>Fluxa</h1>
 
-<p><strong>Fast, offline-first Windows 11 download manager built with Rust, Tauri 2 &amp; React &mdash; strictly GPL-free.</strong></p>
+<p><strong>Fast, offline-first Windows 7 SP1 &ndash; Windows 11 download manager built with Rust, Tauri 2 &amp; React &mdash; strictly GPL-free.</strong></p>
 
 <p>
   <a href="https://github.com/STJAMI/fluxa/releases/latest">
     <img src="https://img.shields.io/badge/Release-v1.0.0-2563EB?style=for-the-badge&logo=github" alt="Release v1.0.0" />
   </a>
   <a href="https://github.com/STJAMI/fluxa">
-    <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6?style=for-the-badge&logo=windows11&logoColor=white" alt="Platform Windows 11 x64" />
+    <img src="https://img.shields.io/badge/Platform-Windows%207%20SP1%20%E2%80%93%2011%20(x64%20%7C%20x86)-0078D6?style=for-the-badge&logo=windows11&logoColor=white" alt="Platform Windows 7 SP1 to Windows 11 (x64 and x86)" />
   </a>
   <a href="https://github.com/STJAMI/fluxa">
     <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%202%20%2B%20React-EA580C?style=for-the-badge&logo=rust&logoColor=white" alt="Stack Rust + Tauri 2 + React" />
@@ -20,7 +20,7 @@
     <img src="https://img.shields.io/badge/License-MIT%20%E2%80%94%20GPL--Free-16A34A?style=for-the-badge" alt="License MIT — GPL-Free" />
   </a>
   <a href="https://github.com/STJAMI/fluxa">
-    <img src="https://img.shields.io/badge/Verified%20Tests-364%20Passing-10B981?style=for-the-badge&logo=checkmarx&logoColor=white" alt="Verified Tests 364 Passing" />
+    <img src="https://img.shields.io/badge/Verified%20Tests-371%20Passing-10B981?style=for-the-badge&logo=checkmarx&logoColor=white" alt="Verified Tests 371 Passing" />
   </a>
   <a href="https://addons.mozilla.org/firefox/addon/fluxa-integration/">
     <img src="https://img.shields.io/badge/Browser%20Extension-Firefox%20MV2-FF7139?style=for-the-badge&logo=firefox&logoColor=white" alt="Browser Extension Firefox MV2 on Mozilla Add-ons" />
@@ -55,9 +55,17 @@ Grab the latest verified release binaries and `SHA256SUMS.txt` from **[GitHub Re
 
 | Package | File | Size | Notes |
 |---|---|---|---|
-| **Windows 11 x64 Installer** *(recommended)* | [`Fluxa_1.0.0_x64-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x64-setup.exe) | **9.52 MiB** | Per-user NSIS installer (no admin required); auto-registers `fluxa-host.exe` for Firefox native messaging |
-| **Portable ZIP** | [`Fluxa-1.0.0-win64-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win64-portable.zip) | **13.45 MiB** | Ships with `portable.flag` — keeps SQLite DB, temp files, WebView2 data &amp; native-host config isolated next to `fluxa.exe` |
-| **Firefox Extension** | [**Firefox Add-ons (AMO)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/) &middot; [`fluxa-firefox-ext-1.0.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi) | **42 KiB** | Official signed MV2 WebExtension on Mozilla Add-ons (recommended) or direct GitHub Release `.xpi` with auto-capture, Alt-key bypass &amp; media sniffer |
+| **Windows 7&ndash;11 x64 Installer** *(recommended)* | [`Fluxa_1.0.0_x64-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x64-setup.exe) | **9.69 MiB** | Per-user NSIS installer for 64-bit Windows 7 SP1&ndash;11 (no admin required); auto-registers `fluxa-host.exe` for Firefox native messaging |
+| **Windows 7&ndash;11 x86 Installer (32-bit)** | [`Fluxa_1.0.0_x86-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x86-setup.exe) | **8.20 MiB** | Per-user NSIS installer for 32-bit Windows 7 SP1&ndash;10; statically linked CRT with target-matched 32-bit `fluxa-host.exe` |
+| **Portable ZIP (x64)** | [`Fluxa-1.0.0-win64-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win64-portable.zip) | **13.65 MiB** | Ships with `portable.flag` &amp; PS 2.0-compatible `install-firefox-host.ps1` — keeps SQLite DB, temp files, WebView2 data &amp; native host inside `.\data\` |
+| **Portable ZIP (x86 / 32-bit)** | [`Fluxa-1.0.0-win32-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win32-portable.zip) | **11.66 MiB** | 32-bit portable edition with `portable.flag` for Windows 7 SP1&ndash;10 x86 |
+| **Firefox Extension** | [**Firefox Add-ons (AMO)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/) &middot; [`fluxa-firefox-ext-1.0.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi) | **42 KiB** | Official signed MV2 WebExtension on Mozilla Add-ons (Firefox 115 ESR on Win7/8.1 &amp; current Firefox on Win10/11) with auto-capture, Alt-key bypass &amp; media sniffer |
+
+> [!NOTE]
+> **Windows 7 SP1 &amp; Windows 8.1 Requirements**
+> - **WebView2 Runtime**: Install **Microsoft Edge WebView2 Runtime `v109.0.1518.140`** matching your architecture (`x64` or `x86` &mdash; [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=109.0.1518.140)). On Windows 10/11, the NSIS installer automatically downloads WebView2 over HTTPS if missing.
+> - **Zero VC++ Redistributable / UCRT needed**: Both `fluxa.exe` and `fluxa-host.exe` link the C runtime statically (`+crt-static`), target PE subsystem `6.01`, and include a lightweight MIT Win7 compatibility thunk — zero `api-ms-win-crt-*`, `combase.dll`, or Win8+ API imports.
+> - **Browser Integration**: Compatible with **Firefox 115 ESR** (Windows 7/8.1) and current Firefox releases; the portable `install-firefox-host.ps1` helper runs on **PowerShell 2.0+**.
 
 ---
 
@@ -129,9 +137,9 @@ Measured via `scripts/benchmark-throughput.ps1` against the local deterministic 
 |---|---|---|
 | Virtualized Scroll Frame Time (median-of-p95) | **`16.8 ms`** | Budget `<= 20 ms` (5-pass Playwright benchmark, 20 active downloads, 4-segment canvases + 8 Hz live diffs) |
 | Worst-Pass p95 / Dropped Frames | **`16.8 ms` / `0` dropped** | Zero dropped frames across all 5 passes |
-| NSIS Installer Size | **`9.52 MiB`** | `Fluxa_1.0.0_x64-setup.exe` (native Tauri 2 + WebView2, no bundled Chromium) |
-| Production UI Main Bundle | **`213.81 kB`** (`53.59 kB` gzip) | Split vendor chunks (`vendor-react`, `vendor-motion`, `vendor-icons`), zero `>500 kB` warnings |
-| Automated Test Suite | **`364` passing** | `186` Rust + `163` Vitest + `15` Playwright, `0` Clippy warnings (`-D warnings`) |
+| NSIS Installer Size | **`9.69 MiB` (`x64`) / `8.20 MiB` (`x86`)** | Native Tauri 2 + system WebView2, statically linked CRT, no bundled Chromium |
+| Production UI Main Bundle | **`211.84 kB`** (`53.02 kB` gzip) | Chromium 109 / Edge 109 compatible build with split vendor chunks (`vendor-react`, `vendor-motion`, `vendor-icons`) |
+| Automated Test Suite | **`371` passing** | `192` Rust (verified on both `x64` &amp; `x86`) + `164` Vitest + `15` Playwright, `0` Clippy warnings (`-D warnings`) |
 
 ---
 
@@ -139,8 +147,8 @@ Measured via `scripts/benchmark-throughput.ps1` against the local deterministic 
 
 | Capability | Fluxa | Typical Electron / Web-Wrapper DMs | Typical Legacy / GPL Desktop DMs |
 |---|---|---|---|
-| **Engine & UI Stack** | Rust + Tauri 2 + React (native WebView2) | Node.js / Electron + bundled Chromium | Closed-source Win32 or Java/Qt |
-| **Installer Footprint** | **`9.52 MiB`** | 70–150+ MiB | 10–60 MiB |
+| **Engine & UI Stack** | Rust + Tauri 2 + React (native WebView2, Windows 7 SP1&ndash;11 `x64`/`x86`) | Node.js / Electron + bundled Chromium (often Win10+ only) | Closed-source Win32 or Java/Qt |
+| **Installer Footprint** | **`9.69 MiB` (`x64`) / `8.20 MiB` (`x86`)** | 70–150+ MiB | 10–60 MiB |
 | **Offline & Zero Telemetry** | 100% offline-first, zero telemetry, zero ads | Often ships analytics or auto-updaters | Varies; many require paid licenses or show nag screens |
 | **License / GPL-Free** | MIT License — strictly GPL/LGPL/AGPL-free (permissive MIT/Apache-2.0 deps) | Often GPLv3 / AGPLv3 | Often proprietary or GPLv2/v3 |
 | **HLS/DASH + `yt-dlp` + Torrents** | Native HLS/DASH, `yt-dlp`/`ffmpeg` sidecars &amp; Apache-2.0 `librqbit` | Usually relies on `aria2` (GPLv2) or partial support | Often HTTP-only or missing BitTorrent / adaptive streams |
@@ -171,19 +179,19 @@ flowchart LR
 <br />
 
 ### Windows Installer (NSIS)
-Run `Fluxa_1.0.0_x64-setup.exe`. It installs `fluxa.exe` and `fluxa-host.exe` per-user (no admin prompt), writes the UTF-8-without-BOM native messaging manifest to `%APPDATA%\Fluxa\native-messaging\com.fluxa.host.json`, registers `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host`, and on interactive fresh installs offers a 1-click prompt to install the official add-on from Mozilla Add-ons when Firefox is detected. Uninstalling removes host and protocol registrations cleanly.
+Run `Fluxa_1.0.0_x64-setup.exe` (64-bit) or `Fluxa_1.0.0_x86-setup.exe` (32-bit). It installs `fluxa.exe` and the matching `fluxa-host.exe` per-user (no admin prompt), writes the UTF-8-without-BOM native messaging manifest to `%APPDATA%\Fluxa\native-messaging\com.fluxa.host.json`, registers `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host`, checks for WebView2 Runtime (auto-downloading via built-in `curl.exe` on Windows 10/11 or guiding Windows 7/8.1 users to WebView2 `v109.0.1518.140`), and on interactive fresh installs offers a 1-click prompt to install the official add-on from Mozilla Add-ons when Firefox is detected. Uninstalling removes host and protocol registrations cleanly.
 
 ### Portable Mode (`portable.flag`)
-Extract `Fluxa-1.0.0-win64-portable.zip` anywhere (including a USB drive) and launch `fluxa.exe`. Because `portable.flag` sits beside `fluxa.exe`, Fluxa stores `fluxa.db`, `logs/`, `temp/`, `torrents/`, `cookies-tmp/`, and WebView2 data under `.\data\`.
+Extract `Fluxa-1.0.0-win64-portable.zip` (or `win32` for 32-bit Windows) anywhere (including a USB drive) and launch `fluxa.exe`. Because `portable.flag` sits beside `fluxa.exe`, Fluxa stores `fluxa.db`, `logs/`, `temp/`, `torrents/`, `cookies-tmp/`, and WebView2 data under `.\data\`.
 
-To register the Firefox native messaging host for a portable copy (writes `.\data\native-messaging\com.fluxa.host.json` when `portable.flag` is present):
+To register the Firefox native messaging host for a portable copy (compatible with **PowerShell 2.0+** on Windows 7 SP1 through Windows 11; writes `.\data\native-messaging\com.fluxa.host.json` when `portable.flag` is present):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1
 ```
 
 ### Loading the Firefox MV2 Extension
-- **Recommended (Mozilla Add-ons / AMO):** Install the official signed extension in one click from [**Firefox Add-ons (`fluxa-integration`)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/), via the interactive Windows installer prompt, or from **Settings &rarr; Browser Integration &rarr; Install Firefox Extension (AMO)**.
+- **Recommended (Mozilla Add-ons / AMO):** Install the official signed extension in one click from [**Firefox Add-ons (`fluxa-integration`)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/), via the interactive Windows installer prompt, or from **Settings &rarr; Browser Integration &rarr; Install Firefox Extension (AMO)**. Supports **Firefox 115 ESR** on Windows 7/8.1 as well as current Firefox releases.
 - **Direct Release Archive / Temporary Testing:** Download [`fluxa-firefox-ext-1.0.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi) or open `about:debugging#/runtime/this-firefox` &rarr; **Load Temporary Add-on…** &rarr; select `extension/firefox/manifest.json`.
 
 </details>
@@ -194,8 +202,9 @@ powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1
 <br />
 
 ### Prerequisites
-- Windows 10/11 (x64)
-- Rust (stable MSVC toolchain) &amp; Cargo
+- Build host: Windows 10/11 (x64) with MSVC Build Tools
+- Rust (stable MSVC toolchain) &amp; Cargo (`rustup target add i686-pc-windows-msvc` for 32-bit `x86` builds)
+- NASM (`scoop install nasm` or `winget install NASM.NASM` — required by `aws-lc-sys` for 32-bit `x86` release builds)
 - Node.js 20+ &amp; npm
 - Tauri CLI: `cargo install tauri-cli --version "^2.0.0"`
 
@@ -211,9 +220,15 @@ npm --prefix ui run typecheck
 npm --prefix ui test
 npm --prefix ui run build
 
-# Rust lint & full workspace test suite
+# Stage target-matched fluxa-host sidecar (required once per target before cargo test/build)
+powershell -ExecutionPolicy Bypass -File scripts/stage-host.ps1
+powershell -ExecutionPolicy Bypass -File scripts/stage-host.ps1 -Target i686-pc-windows-msvc
+
+# Rust lint & full workspace test suite (both x64 and x86)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo clippy --workspace --target i686-pc-windows-msvc -- -D warnings
+cargo test --workspace --target i686-pc-windows-msvc
 
 # Playwright E2E, axe-core accessibility & 60 FPS scroll benchmark
 $env:VITE_PREVIEW = "true"
@@ -225,10 +240,8 @@ npm --prefix ui run build
 # Local 16 MiB multi-segment throughput benchmark
 powershell -ExecutionPolicy Bypass -File scripts/benchmark-throughput.ps1
 
-# Build release artifacts (NSIS installer, Portable ZIP, Firefox .xpi)
-cargo tauri build
-powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1
-powershell -ExecutionPolicy Bypass -File scripts/package-firefox-ext.ps1
+# Build & PE-verify all release artifacts (x64 & x86 NSIS installers, Portable ZIPs, Firefox .xpi & SHA256SUMS.txt)
+powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Arch all
 ```
 
 </details>
@@ -240,7 +253,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package-firefox-ext.ps1
 
 | Component | Path | Responsibility |
 |---|---|---|
-| Shared Types &amp; Protocol | `crates/fluxa-common` | IPC `CoreCommand` / `CoreEvent` schema, models, brand constants, validation |
+| Shared Types &amp; Protocol | `crates/fluxa-common` | IPC `CoreCommand` / `CoreEvent` schema, models, brand constants, MIT Win7 linker thunk &amp; PE import verifier |
 | Transfer Engine | `crates/fluxa-engine` | Segmented HTTP/HTTPS downloader, FTP, token-bucket limiter, checksums, MOTW |
 | Media Sidecars &amp; Streams | `crates/fluxa-media` | `yt-dlp` / `ffmpeg` probing &amp; Job-Object supervision, native HLS &amp; DASH downloaders |
 | BitTorrent Engine | `crates/fluxa-torrent` | Apache-2.0 `librqbit` session management, magnet &amp; `.torrent` ingestion |
