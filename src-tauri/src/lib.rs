@@ -190,6 +190,10 @@ fn apply_window_theme_and_vibrancy(window: &tauri::WebviewWindow, theme: ThemeMo
 
     #[cfg(target_os = "windows")]
     {
+        if !is_windows_10_or_newer() {
+            // Windows 7 / 8 / 8.1 use an opaque native DWM/Basic frame; skip Mica/Acrylic.
+            return;
+        }
         let is_dark = match theme {
             ThemeMode::Dark => Some(true),
             ThemeMode::Light => Some(false),
@@ -202,6 +206,83 @@ fn apply_window_theme_and_vibrancy(window: &tauri::WebviewWindow, theme: ThemeMo
             };
             let _ = window_vibrancy::apply_acrylic(window, tint);
         }
+    }
+}
+
+/// Returns `(major, minor, build)` via `ntdll!RtlGetVersion` (accurate on Windows 7–11).
+#[cfg(target_os = "windows")]
+pub fn windows_os_version() -> (u32, u32, u32) {
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct RtlOsVersionInfoW {
+        dwOSVersionInfoSize: u32,
+        dwMajorVersion: u32,
+        dwMinorVersion: u32,
+        dwBuildNumber: u32,
+        dwPlatformId: u32,
+        szCSDVersion: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(lpVersionInformation: *mut RtlOsVersionInfoW) -> i32;
+    }
+
+    static VERSION: OnceLock<(u32, u32, u32)> = OnceLock::new();
+    *VERSION.get_or_init(|| unsafe {
+        let mut info: RtlOsVersionInfoW = std::mem::zeroed();
+        info.dwOSVersionInfoSize = std::mem::size_of::<RtlOsVersionInfoW>() as u32;
+        if RtlGetVersion(&mut info) == 0 {
+            (info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber)
+        } else {
+            (10, 0, 0)
+        }
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn windows_os_version() -> (u32, u32, u32) {
+    (10, 0, 0)
+}
+
+pub fn is_windows_10_or_newer() -> bool {
+    windows_os_version().0 >= 10
+}
+
+pub fn current_arch_label() -> &'static str {
+    if cfg!(target_arch = "x86") {
+        "x86 (32-bit)"
+    } else if cfg!(target_arch = "aarch64") {
+        "ARM64"
+    } else {
+        "x64 (64-bit)"
+    }
+}
+
+/// Formats a user-friendly startup error message when WebView2 Runtime is missing or fails to start.
+pub fn format_webview2_missing_message(
+    major: u32,
+    minor: u32,
+    arch: &str,
+    err_detail: &str,
+) -> String {
+    if major < 10 {
+        format!(
+            "Fluxa could not initialize Microsoft Edge WebView2 on Windows {major}.{minor} ({arch}).\n\n\
+            Windows 7 SP1 and Windows 8/8.1 require Microsoft Edge WebView2 Runtime v109.0.1518.140 ({arch}).\n\n\
+            Download the official Microsoft Update Catalog package:\n\
+            https://www.catalog.update.microsoft.com/Search.aspx?q=109.0.1518.140\n\n\
+            Technical details: {err_detail}"
+        )
+    } else {
+        format!(
+            "Fluxa could not initialize Microsoft Edge WebView2 ({arch}).\n\n\
+            Please install the Microsoft Edge WebView2 Evergreen Runtime:\n\
+            https://developer.microsoft.com/microsoft-edge/webview2/\n\n\
+            Technical details: {err_detail}"
+        )
     }
 }
 
@@ -477,12 +558,34 @@ pub fn run_desktop_app(opts: DesktopLaunchOptions) {
                     )
                 };
                 win_builder = win_builder.visible(!start_hidden);
+                #[cfg(target_os = "windows")]
+                if !is_windows_10_or_newer() {
+                    // Transparent WebView2 surfaces are unsupported on Windows 7/8.1; use a crisp opaque frame.
+                    win_builder = win_builder.transparent(false);
+                }
                 if core.portable_mode {
                     let wv2_dir = core.data_dir.join("webview2");
                     let _ = std::fs::create_dir_all(&wv2_dir);
                     win_builder = win_builder.data_directory(wv2_dir);
                 }
-                win_builder.build()?
+                match win_builder.build() {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let (major, minor, _build) = windows_os_version();
+                        let detail = e.to_string();
+                        fluxa_core::log_error!(
+                            "Failed to create main WebView2 window on Windows {major}.{minor}: {detail}"
+                        );
+                        let msg = format_webview2_missing_message(
+                            major,
+                            minor,
+                            current_arch_label(),
+                            &detail,
+                        );
+                        show_native_error_dialog("Fluxa — WebView2 Runtime Required", &msg);
+                        std::process::exit(1);
+                    }
+                }
             };
 
             apply_window_theme_and_vibrancy(&window, settings.theme);
@@ -745,5 +848,39 @@ mod tests {
                 frame_sizes
             );
         }
+    }
+
+    #[test]
+    fn windows_os_version_and_webview2_dialog_messages_cover_win7_and_win10_plus() {
+        let (major, _minor, _build) = windows_os_version();
+        assert!(major >= 6, "Windows NT major version must be >= 6, got {major}");
+
+        let win7_msg = format_webview2_missing_message(6, 1, "x86 (32-bit)", "WebView2 not found");
+        assert!(win7_msg.contains("109.0.1518.140"));
+        assert!(win7_msg.contains("x86 (32-bit)"));
+        assert!(win7_msg.contains("catalog.update.microsoft.com"));
+
+        let win11_msg = format_webview2_missing_message(10, 0, "x64 (64-bit)", "WebView2 not found");
+        assert!(win11_msg.contains("Evergreen"));
+        assert!(win11_msg.contains("developer.microsoft.com/microsoft-edge/webview2"));
+    }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn pe_audit_confirms_desktop_binary_has_zero_win8_or_dynamic_crt_imports() {
+        let exe = std::env::current_exe().unwrap();
+        let info = fluxa_common::pe_audit::parse_pe_file(&exe).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let expected_machine = fluxa_common::pe_audit::IMAGE_FILE_MACHINE_AMD64;
+        #[cfg(target_arch = "x86")]
+        let expected_machine = fluxa_common::pe_audit::IMAGE_FILE_MACHINE_I386;
+
+        let violations =
+            fluxa_common::pe_audit::audit_win7_compatibility(&info, Some(expected_machine), None);
+        assert!(
+            violations.is_empty(),
+            "Windows 7 PE audit violations in desktop binary {}: {violations:?}",
+            exe.display()
+        );
     }
 }
