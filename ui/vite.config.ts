@@ -15,6 +15,8 @@ export default defineConfig({
     strictPort: true,
   },
   build: {
+    target: ['chrome109', 'edge109'],
+    cssTarget: 'chrome109',
     rollupOptions: {
       output: {
         manualChunks(id) {

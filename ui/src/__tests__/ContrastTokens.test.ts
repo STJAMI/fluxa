@@ -135,4 +135,24 @@ describe('WCAG AA Contrast Verification on Glass Surfaces', () => {
       ).toBeGreaterThanOrEqual(3.0);
     }
   });
+
+  it('uses Chromium 109 compatible CSS (zero color-mix in styles, Tailwind config, or built CSS)', () => {
+    const tailwindConfigPath = path.resolve(__dirname, '../../tailwind.config.js');
+    const indexCssPath = path.resolve(__dirname, '../styles/index.css');
+    const tailwindConfig = fs.readFileSync(tailwindConfigPath, 'utf8');
+    const indexCss = fs.readFileSync(indexCssPath, 'utf8');
+
+    expect(tailwindConfig).not.toMatch(/color-mix\(/i);
+    expect(tokensCss).not.toMatch(/color-mix\(/i);
+    expect(indexCss).not.toMatch(/color-mix\(/i);
+
+    const distAssetsDir = path.resolve(__dirname, '../../dist/assets');
+    if (fs.existsSync(distAssetsDir)) {
+      const cssFiles = fs.readdirSync(distAssetsDir).filter((f) => f.endsWith('.css'));
+      for (const cssFile of cssFiles) {
+        const compiled = fs.readFileSync(path.join(distAssetsDir, cssFile), 'utf8');
+        expect(compiled, `${cssFile} must not emit Chromium 111+ color-mix()`).not.toMatch(/color-mix\(/i);
+      }
+    }
+  });
 });

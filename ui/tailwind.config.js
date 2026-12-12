@@ -1,5 +1,8 @@
-const withAlpha = (cssVar) =>
-  `color-mix(in srgb, var(${cssVar}) calc(<alpha-value> * 100%), transparent)`;
+// Chromium 109 (Windows 7 / 8.1 WebView2 v109.0.1518.140) compatible alpha helpers.
+// Uses CSS Color 4 rgb(var(...) / alpha) instead of Chromium 111+ color-mix.
+const withAlpha = (cssVar) => `rgb(var(${cssVar}-rgb) / <alpha-value>)`;
+const withGlassAlpha = (cssVar) =>
+  `rgb(var(${cssVar}-rgb) / calc(var(${cssVar}-alpha) * <alpha-value>))`;
 
 /** @type {import('tailwindcss').Config} */
 export default {
@@ -19,14 +22,14 @@ export default {
       colors: {
         base: withAlpha('--bg-base'),
         surface: {
-          DEFAULT: withAlpha('--glass-surface'),
-          hover: withAlpha('--glass-surface-hover'),
-          active: withAlpha('--glass-surface-active'),
+          DEFAULT: withGlassAlpha('--glass-surface'),
+          hover: withGlassAlpha('--glass-surface-hover'),
+          active: withGlassAlpha('--glass-surface-active'),
         },
         border: {
-          DEFAULT: withAlpha('--glass-border'),
-          hover: withAlpha('--glass-border-hover'),
-          focus: withAlpha('--glass-border-focus'),
+          DEFAULT: withGlassAlpha('--glass-border'),
+          hover: withGlassAlpha('--glass-border-hover'),
+          focus: withGlassAlpha('--glass-border-focus'),
         },
         content: {
           primary: withAlpha('--text-primary'),

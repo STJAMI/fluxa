@@ -147,6 +147,15 @@ test.describe('Fluxa Desktop UI', () => {
   });
 
   test('passes automated accessibility audit with axe-core across dark/light themes and modals', async ({ page }) => {
+    const waitAnimations = async (selector: string) => {
+      await page.locator(selector).evaluate(async (el) => {
+        const anims = el
+          .getAnimations({ subtree: true })
+          .filter((a) => a.effect?.getTiming().iterations !== Infinity);
+        await Promise.all(anims.map((a) => a.finished.catch(() => {})));
+      });
+    };
+
     // 1. Dark theme main window
     const darkResults = await new AxeBuilder({ page }).analyze();
     expect(darkResults.violations).toEqual([]);
@@ -154,15 +163,9 @@ test.describe('Fluxa Desktop UI', () => {
     // 2. Light theme main window
     await page.locator('button[title*="theme"]').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await waitAnimations('body');
     const lightResults = await new AxeBuilder({ page }).analyze();
     expect(lightResults.violations).toEqual([]);
-
-    const waitAnimations = async (selector: string) => {
-      await page.locator(selector).evaluate(async (el) => {
-        const anims = el.getAnimations({ subtree: true });
-        await Promise.all(anims.map((a) => a.finished.catch(() => {})));
-      });
-    };
 
     // 3. Settings modal (light)
     await page.locator('[data-testid="settings-button"]').click();

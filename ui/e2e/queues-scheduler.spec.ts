@@ -24,7 +24,12 @@ test.describe('Queues, Scheduler and Post-Actions (Phase C)', () => {
       document.documentElement.dataset.theme = 'light';
     });
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await page.locator('[role="dialog"]').evaluate(async (el) => {
+      const anims = el
+        .getAnimations({ subtree: true })
+        .filter((a) => a.effect?.getTiming().iterations !== Infinity);
+      await Promise.all(anims.map((a) => a.finished.catch(() => {})));
+    });
     const lightModalAudit = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
     expect(lightModalAudit.violations).toEqual([]);
 

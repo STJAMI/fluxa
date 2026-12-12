@@ -1,35 +1,68 @@
-/* Fluxa Design Tokens — Blueprint §7.2 with WCAG AA Contrast Optimization */
+/* Fluxa Design Tokens — Blueprint §7.2 with WCAG AA Contrast & Chromium 109 (Win7 WebView2) RGB Channels */
 
 :root,
 :root[data-theme="dark"] {
   /* Dark Theme Tokens */
   --bg-base: #0B0D14;
+  --bg-base-rgb: 11 13 20;
+
   --glass-surface: rgba(18, 22, 34, 0.88);
+  --glass-surface-rgb: 18 22 34;
+  --glass-surface-alpha: 0.88;
+
   --glass-surface-hover: rgba(30, 36, 56, 0.92);
+  --glass-surface-hover-rgb: 30 36 56;
+  --glass-surface-hover-alpha: 0.92;
+
   --glass-surface-active: rgba(40, 48, 72, 0.95);
+  --glass-surface-active-rgb: 40 48 72;
+  --glass-surface-active-alpha: 0.95;
+
   --glass-surface-elevated: rgba(26, 32, 48, 0.92);
 
   --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-border-rgb: 255 255 255;
+  --glass-border-alpha: 0.12;
+
   --glass-border-hover: rgba(255, 255, 255, 0.22);
+  --glass-border-hover-rgb: 255 255 255;
+  --glass-border-hover-alpha: 0.22;
+
   --glass-border-focus: rgba(124, 92, 255, 0.55);
+  --glass-border-focus-rgb: 124 92 255;
+  --glass-border-focus-alpha: 0.55;
 
   --text-primary: #F8FAFC;
+  --text-primary-rgb: 248 250 252;
   --text-secondary: #CBD5E1;
+  --text-secondary-rgb: 203 213 225;
   --text-muted: #94A3B8;
+  --text-muted-rgb: 148 163 184;
 
   --accent-primary: #9D80FF;
+  --accent-primary-rgb: 157 128 255;
   --accent-hover: #8C6DFF;
+  --accent-hover-rgb: 140 109 255;
   --accent-secondary: #22D3EE;
+  --accent-secondary-rgb: 34 211 238;
 
   --success: #34D399;
+  --success-rgb: 52 211 153;
   --warning: #FBBF24;
+  --warning-rgb: 251 191 36;
   --error: #F87171;
+  --error-rgb: 248 113 113;
 
   --status-downloading: #9D80FF;
+  --status-downloading-rgb: 157 128 255;
   --status-completed: #34D399;
+  --status-completed-rgb: 52 211 153;
   --status-paused: #FBBF24;
+  --status-paused-rgb: 251 191 36;
   --status-failed: #F87171;
+  --status-failed-rgb: 248 113 113;
   --status-queued: #CBD5E1;
+  --status-queued-rgb: 203 213 225;
 
   --gradient-accent: linear-gradient(135deg, #9D80FF 0%, #22D3EE 100%);
   --gradient-accent-hover: linear-gradient(135deg, #AE95FF 0%, #38BDF8 100%);
@@ -44,32 +77,65 @@
 :root[data-theme="light"] {
   /* Light Theme Tokens */
   --bg-base: #F4F6FB;
+  --bg-base-rgb: 244 246 251;
+
   --glass-surface: rgba(255, 255, 255, 0.92);
+  --glass-surface-rgb: 255 255 255;
+  --glass-surface-alpha: 0.92;
+
   --glass-surface-hover: rgba(248, 250, 252, 0.96);
+  --glass-surface-hover-rgb: 248 250 252;
+  --glass-surface-hover-alpha: 0.96;
+
   --glass-surface-active: rgba(241, 245, 249, 0.98);
+  --glass-surface-active-rgb: 241 245 249;
+  --glass-surface-active-alpha: 0.98;
+
   --glass-surface-elevated: rgba(255, 255, 255, 0.96);
 
   --glass-border: rgba(15, 23, 42, 0.10);
+  --glass-border-rgb: 15 23 42;
+  --glass-border-alpha: 0.10;
+
   --glass-border-hover: rgba(15, 23, 42, 0.18);
+  --glass-border-hover-rgb: 15 23 42;
+  --glass-border-hover-alpha: 0.18;
+
   --glass-border-focus: rgba(106, 75, 255, 0.55);
+  --glass-border-focus-rgb: 106 75 255;
+  --glass-border-focus-alpha: 0.55;
 
   --text-primary: #0F172A;
+  --text-primary-rgb: 15 23 42;
   --text-secondary: #334155;
+  --text-secondary-rgb: 51 65 85;
   --text-muted: #475569;
+  --text-muted-rgb: 71 85 105;
 
   --accent-primary: #5535E8;
+  --accent-primary-rgb: 85 53 232;
   --accent-hover: #4626D6;
+  --accent-hover-rgb: 70 38 214;
   --accent-secondary: #0E7490;
+  --accent-secondary-rgb: 14 116 144;
 
   --success: #047857;
+  --success-rgb: 4 120 87;
   --warning: #92400E;
+  --warning-rgb: 146 64 14;
   --error: #B91C1C;
+  --error-rgb: 185 28 28;
 
   --status-downloading: #5535E8;
+  --status-downloading-rgb: 85 53 232;
   --status-completed: #047857;
+  --status-completed-rgb: 4 120 87;
   --status-paused: #92400E;
+  --status-paused-rgb: 146 64 14;
   --status-failed: #B91C1C;
+  --status-failed-rgb: 185 28 28;
   --status-queued: #475569;
+  --status-queued-rgb: 71 85 105;
 
   --gradient-accent: linear-gradient(135deg, #6A4BFF 0%, #0EA5C6 100%);
   --gradient-accent-hover: linear-gradient(135deg, #7B5EFF 0%, #0284C7 100%);
@@ -89,4 +155,3 @@
 .bg-gradient-accent {
   background-image: var(--gradient-accent);
 }
-
