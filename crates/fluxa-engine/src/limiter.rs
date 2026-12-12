@@ -68,7 +68,7 @@ impl TokenBucketLimiter {
             }
             // Slice large acquisitions into ~50 ms quanta so concurrent workers interleave
             // smoothly and dynamic rate changes take effect promptly.
-            let slice_cap = ((rate as usize) / 20).clamp(1024, 64 * 1024);
+            let slice_cap = (rate / 20).clamp(1024, 64 * 1024) as usize;
             let step = remaining.min(slice_cap);
 
             let wait_until = {

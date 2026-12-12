@@ -980,8 +980,7 @@ async fn download_segment_attempt(
                 break 'stream;
             }
 
-            let max_needed = (current_end - cursor + 1) as usize;
-            let usable = sub.len().min(max_needed);
+            let usable = clamp_chunk_to_segment(sub.len(), cursor, current_end);
             tokio::select! {
                 _ = limiter.acquire(usable) => {}
                 _ = control.wait_for_stop() => {
@@ -1324,6 +1323,14 @@ where
         verified_checksum,
         segments: seg_rec,
     })
+}
+
+fn clamp_chunk_to_segment(chunk_len: usize, cursor: u64, current_end: u64) -> usize {
+    if cursor > current_end {
+        return 0;
+    }
+    let remaining_in_segment = current_end - cursor + 1;
+    (chunk_len as u64).min(remaining_in_segment) as usize
 }
 
 #[cfg(test)]
@@ -1880,5 +1887,31 @@ mod tests {
             origin_srv.control.total_requests.load(Ordering::SeqCst) > 0,
             "origin server must receive direct requests when ProxyKind::None is set"
         );
+    }
+
+    #[test]
+    fn large_file_over_4gib_segment_chunk_clamping_and_planning_is_32bit_safe() {
+        let total_size: u64 = 5_000_000_000; // > u32::MAX (4 GiB)
+        let id1 = "large-iso".to_string();
+        let plan = crate::planner::plan_initial_segments(&id1, total_size, 1);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].start, 0);
+        assert_eq!(plan[0].end, total_size - 1);
+
+        // Must never truncate (current_end - cursor + 1) via `as usize` on 32-bit x86.
+        assert_eq!(clamp_chunk_to_segment(65_536, 0, total_size - 1), 65_536);
+        assert_eq!(
+            clamp_chunk_to_segment(65_536, total_size - 100, total_size - 1),
+            100
+        );
+        assert_eq!(clamp_chunk_to_segment(65_536, total_size, total_size - 1), 0);
+
+        let id8 = "large-iso-8".to_string();
+        let multi = crate::planner::plan_initial_segments(&id8, total_size, 8);
+        assert_eq!(multi.len(), 8);
+        assert_eq!(multi.first().unwrap().start, 0);
+        assert_eq!(multi.last().unwrap().end, total_size - 1);
+        let covered: u64 = multi.iter().map(|s| s.total_len()).sum();
+        assert_eq!(covered, total_size);
     }
 }

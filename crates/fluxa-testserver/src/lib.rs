@@ -46,13 +46,13 @@ impl hyper::body::Body for ChannelBody {
 
 fn make_streaming_body(
     start: u64,
-    len: usize,
+    len: u64,
     ctrl: Arc<HarnessControl>,
 ) -> RespBody {
     let throttle_bps = ctrl.throttle_bps.load(Ordering::SeqCst);
     let per_conn_bps = ctrl.per_connection_throttle_bps.load(Ordering::SeqCst);
     if throttle_bps == 0 && per_conn_bps == 0 && len <= 1024 * 1024 {
-        return full_body(generate_deterministic_range(start, len));
+        return full_body(generate_deterministic_range(start, len as usize));
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     tokio::spawn(async move {
@@ -61,20 +61,20 @@ fn make_streaming_body(
         } else {
             throttle_bps
         };
-        let chunk_size = if effective_bps > 0 {
-            ((effective_bps / 20) as usize).clamp(1024, 65536)
+        let chunk_size: u64 = if effective_bps > 0 {
+            (effective_bps / 20).clamp(1024, 65536)
         } else {
             65536
         };
         let stream_start = std::time::Instant::now();
-        let mut sent = 0usize;
+        let mut sent = 0u64;
         while sent < len {
-            let this_chunk = (len - sent).min(chunk_size);
-            let data = generate_deterministic_range(start + sent as u64, this_chunk);
+            let this_chunk = (len - sent).min(chunk_size) as usize;
+            let data = generate_deterministic_range(start + sent, this_chunk);
             if tx.send(Bytes::from(data)).await.is_err() {
                 break;
             }
-            sent += this_chunk;
+            sent += this_chunk as u64;
             if per_conn_bps > 0 {
                 let target_elapsed = Duration::from_secs_f64(sent as f64 / per_conn_bps as f64);
                 let elapsed = stream_start.elapsed();
@@ -89,25 +89,25 @@ fn make_streaming_body(
 }
 
 fn make_chunked_body(
-    len: usize,
+    len: u64,
     ctrl: Arc<HarnessControl>,
 ) -> RespBody {
     let throttle_bps = ctrl.throttle_bps.load(Ordering::SeqCst);
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     tokio::spawn(async move {
-        let chunk_size = if throttle_bps > 0 {
-            ((throttle_bps / 20) as usize).clamp(512, 65536)
+        let chunk_size: u64 = if throttle_bps > 0 {
+            (throttle_bps / 20).clamp(512, 65536)
         } else {
             512
         };
-        let mut sent = 0usize;
+        let mut sent = 0u64;
         while sent < len {
-            let this_chunk = (len - sent).min(chunk_size);
-            let data = generate_deterministic_range(sent as u64, this_chunk);
+            let this_chunk = (len - sent).min(chunk_size) as usize;
+            let data = generate_deterministic_range(sent, this_chunk);
             if tx.send(Bytes::from(data)).await.is_err() {
                 break;
             }
-            sent += this_chunk;
+            sent += this_chunk as u64;
             ctrl.acquire_throttle(this_chunk).await;
         }
     });
@@ -133,10 +133,10 @@ pub fn generate_deterministic_range(start: u64, len: usize) -> Vec<u8> {
 /// Computes the expected SHA-256 hex digest of a deterministic stream of length `total_size`.
 pub fn expected_sha256_for_size(total_size: u64) -> String {
     let mut hasher = Sha256::new();
-    let chunk_size = 64 * 1024usize;
+    let chunk_size = 64 * 1024u64;
     let mut offset = 0u64;
     while offset < total_size {
-        let len = ((total_size - offset) as usize).min(chunk_size);
+        let len = (total_size - offset).min(chunk_size) as usize;
         let chunk = generate_deterministic_range(offset, len);
         hasher.update(&chunk);
         offset += len as u64;
@@ -613,7 +613,7 @@ fn serve_norange_endpoint(
     let body = if method == Method::HEAD {
         full_body(Bytes::new())
     } else {
-        make_streaming_body(0, size as usize, Arc::clone(ctrl))
+        make_streaming_body(0, size, Arc::clone(ctrl))
     };
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -640,7 +640,7 @@ fn serve_chunked_endpoint(
             .body(full_body(Bytes::new()))
             .unwrap());
     }
-    let body = make_chunked_body(size as usize, Arc::clone(ctrl));
+    let body = make_chunked_body(size, Arc::clone(ctrl));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/octet-stream")
@@ -704,7 +704,7 @@ async fn serve_range_endpoint(
         }
 
         if let Some((start, end)) = parse_range_header(range_hdr, total_size) {
-            let len = (end - start + 1) as usize;
+            let len = end - start + 1;
             let chunk_delay = ctrl.throttle_chunk_delay_ms.load(Ordering::SeqCst);
             if chunk_delay > 0 {
                 tokio::time::sleep(Duration::from_millis(chunk_delay)).await;
@@ -764,7 +764,7 @@ async fn serve_range_endpoint(
         }
     }
 
-    let body = make_streaming_body(0, total_size as usize, Arc::clone(ctrl));
+    let body = make_streaming_body(0, total_size, Arc::clone(ctrl));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Length", total_size.to_string())
