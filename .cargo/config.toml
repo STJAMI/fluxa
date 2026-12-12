@@ -1,10 +1,6 @@
 [build]
 incremental = false
 
-[env]
-# aws-lc-sys ships prebuilt NASM objects for x86_64 only; allow clean offline i686 builds without NASM.
-AWS_LC_SYS_NO_ASM_i686_pc_windows_msvc = "1"
-
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 

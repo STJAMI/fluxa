@@ -4,6 +4,7 @@
 .DESCRIPTION
     Writes the com.fluxa.host.json manifest file (without UTF-8 BOM) and registers its absolute path under
     HKCU:\Software\Mozilla\NativeMessagingHosts\com.fluxa.host. Pass -Uninstall to remove the registration.
+    Compatible with Windows PowerShell 2.0 (Windows 7 SP1) through PowerShell 7+.
 .PARAMETER HostExePath
     Optional path to fluxa-host.exe. Defaults to .\fluxa-host.exe, target\release\fluxa-host.exe, or target\debug\fluxa-host.exe.
 .PARAMETER ManifestPath
@@ -28,9 +29,17 @@ function Resolve-NormalizedPath([string]$RawPath) {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
 }
 
+function Format-JsonEscapedString([string]$Value) {
+    if ($null -eq $Value) { return "" }
+    $escaped = $Value.Replace("\", "\\").Replace('"', '\"').Replace("`r", "\r").Replace("`n", "\n").Replace("`t", "\t")
+    return $escaped
+}
+
 if (-not $HostExePath) {
     $localExe = Join-Path $scriptDir "fluxa-host.exe"
     $repoRoot = Split-Path -Parent $scriptDir
+    $x64ReleaseExe = Join-Path $repoRoot "target\x86_64-pc-windows-msvc\release\fluxa-host.exe"
+    $x86ReleaseExe = Join-Path $repoRoot "target\i686-pc-windows-msvc\release\fluxa-host.exe"
     $releaseExe = Join-Path $repoRoot "target\release\fluxa-host.exe"
     $debugExe = Join-Path $repoRoot "target\debug\fluxa-host.exe"
 
@@ -38,6 +47,10 @@ if (-not $HostExePath) {
         $HostExePath = (Resolve-Path -LiteralPath $localExe).ProviderPath
     } elseif (Test-Path -LiteralPath $releaseExe -PathType Leaf) {
         $HostExePath = (Resolve-Path -LiteralPath $releaseExe).ProviderPath
+    } elseif (Test-Path -LiteralPath $x64ReleaseExe -PathType Leaf) {
+        $HostExePath = (Resolve-Path -LiteralPath $x64ReleaseExe).ProviderPath
+    } elseif (Test-Path -LiteralPath $x86ReleaseExe -PathType Leaf) {
+        $HostExePath = (Resolve-Path -LiteralPath $x86ReleaseExe).ProviderPath
     } elseif (Test-Path -LiteralPath $debugExe -PathType Leaf) {
         $HostExePath = (Resolve-Path -LiteralPath $debugExe).ProviderPath
     } else {
@@ -83,20 +96,23 @@ if (-not (Test-Path -LiteralPath $manifestDir)) {
     [System.IO.Directory]::CreateDirectory($manifestDir) | Out-Null
 }
 
-$manifestObj = [ordered]@{
-    name = "com.fluxa.host"
-    description = "Fluxa Download Manager Native Messaging Bridge"
-    path = $HostExePath
-    type = "stdio"
-    allowed_extensions = @(
-        "fluxa-extension@fluxa.app"
-    )
-}
+# Build RFC 8259 JSON manually for 100% PowerShell 2.0 (Windows 7 SP1) compatibility
+$escapedHostPath = Format-JsonEscapedString $HostExePath
+$jsonLines = @(
+    "{",
+    '  "name": "com.fluxa.host",',
+    '  "description": "Fluxa Download Manager Native Messaging Bridge",',
+    ('  "path": "' + $escapedHostPath + '",'),
+    '  "type": "stdio",',
+    '  "allowed_extensions": [',
+    '    "fluxa-extension@fluxa.app"',
+    '  ]',
+    "}"
+)
+$json = ($jsonLines -join "`n") + "`n"
 
-$json = ConvertTo-Json $manifestObj -Depth 5
-
-# CRITICAL: Write explicitly without UTF-8 BOM using System.IO.File
-$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+# CRITICAL: Write explicitly without UTF-8 BOM using .NET 2.0-compatible constructor
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($ManifestPath, $json, $utf8NoBom)
 
 try {

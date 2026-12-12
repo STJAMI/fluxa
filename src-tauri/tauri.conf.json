@@ -6,8 +6,8 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run build",
-    "beforeBundleCommand": "cargo build --release -p fluxa-host",
+    "beforeBuildCommand": "npm run build && powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/stage-host.ps1",
+    "beforeBundleCommand": "",
     "frontendDist": "../ui/dist"
   },
   "app": {
@@ -39,10 +39,13 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
-    "resources": {
-      "../target/release/fluxa-host.exe": "fluxa-host.exe"
-    },
+    "externalBin": [
+      "../target/host-stage/fluxa-host"
+    ],
     "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      },
       "nsis": {
         "installMode": "currentUser",
         "installerHooks": "nsis/hooks.nsh"
