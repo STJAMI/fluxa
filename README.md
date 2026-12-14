@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://github.com/STJAMI/fluxa/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.0.0-2563EB?style=for-the-badge&logo=github" alt="Release v1.0.0" />
+    <img src="https://img.shields.io/badge/Release-v1.1.0-2563EB?style=for-the-badge&logo=github" alt="Release v1.1.0" />
   </a>
   <a href="https://github.com/STJAMI/fluxa">
     <img src="https://img.shields.io/badge/Platform-Windows%207%20SP1%20%E2%80%93%2011%20(x64%20%7C%20x86)-0078D6?style=for-the-badge&logo=windows11&logoColor=white" alt="Platform Windows 7 SP1 to Windows 11 (x64 and x86)" />
@@ -51,15 +51,15 @@
 
 ## Download
 
-Grab the latest verified release binaries and `SHA256SUMS.txt` from **[GitHub Releases (v1.0.0)](https://github.com/STJAMI/fluxa/releases/latest)**:
+Grab the latest verified release binaries and `SHA256SUMS.txt` from **[GitHub Releases (v1.1.0)](https://github.com/STJAMI/fluxa/releases/latest)**:
 
 | Package | File | Size | Notes |
 |---|---|---|---|
-| **Windows 7&ndash;11 x64 Installer** *(recommended)* | [`Fluxa_1.0.0_x64-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x64-setup.exe) | **9.69 MiB** | Per-user NSIS installer for 64-bit Windows 7 SP1&ndash;11 (no admin required); auto-registers `fluxa-host.exe` for Firefox native messaging |
-| **Windows 7&ndash;11 x86 Installer (32-bit)** | [`Fluxa_1.0.0_x86-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.0.0_x86-setup.exe) | **8.20 MiB** | Per-user NSIS installer for 32-bit Windows 7 SP1&ndash;10; statically linked CRT with target-matched 32-bit `fluxa-host.exe` |
-| **Portable ZIP (x64)** | [`Fluxa-1.0.0-win64-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win64-portable.zip) | **13.65 MiB** | Ships with `portable.flag` &amp; PS 2.0-compatible `install-firefox-host.ps1` — keeps SQLite DB, temp files, WebView2 data &amp; native host inside `.\data\` |
-| **Portable ZIP (x86 / 32-bit)** | [`Fluxa-1.0.0-win32-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.0.0-win32-portable.zip) | **11.66 MiB** | 32-bit portable edition with `portable.flag` for Windows 7 SP1&ndash;10 x86 |
-| **Firefox Extension** | [**Firefox Add-ons (AMO)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/) &middot; [`fluxa-firefox-ext-1.0.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi) | **42 KiB** | Official signed MV2 WebExtension on Mozilla Add-ons (Firefox 115 ESR on Win7/8.1 &amp; current Firefox on Win10/11) with auto-capture, Alt-key bypass &amp; media sniffer |
+| **Windows 7&ndash;11 x64 Installer** *(recommended)* | [`Fluxa_1.1.0_x64-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.1.0_x64-setup.exe) | **9.69 MiB** | Per-user NSIS installer for 64-bit Windows 7 SP1&ndash;11 (no admin required); auto-registers `fluxa-host.exe` for Firefox native messaging |
+| **Windows 7&ndash;11 x86 Installer (32-bit)** | [`Fluxa_1.1.0_x86-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.1.0_x86-setup.exe) | **8.20 MiB** | Per-user NSIS installer for 32-bit Windows 7 SP1&ndash;10; statically linked CRT with target-matched 32-bit `fluxa-host.exe` |
+| **Portable ZIP (x64)** | [`Fluxa-1.1.0-win64-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.1.0-win64-portable.zip) | **13.66 MiB** | Ships with `portable.flag` &amp; PS 2.0-compatible `install-firefox-host.ps1` — keeps SQLite DB, temp files, WebView2 data &amp; native host inside `.\data\` |
+| **Portable ZIP (x86 / 32-bit)** | [`Fluxa-1.1.0-win32-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.1.0-win32-portable.zip) | **11.67 MiB** | 32-bit portable edition with `portable.flag` for Windows 7 SP1&ndash;10 x86 |
+| **Firefox Extension** | [**Firefox Add-ons (AMO)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/) &middot; [`fluxa-firefox-ext-1.1.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.1.0.xpi) | **42 KiB** | Official signed MV2 WebExtension on Mozilla Add-ons (Firefox 115 ESR on Win7/8.1 &amp; current Firefox on Win10/11) with auto-capture, Alt-key bypass &amp; media sniffer |
 
 > [!NOTE]
 > **Windows 7 SP1 &amp; Windows 8.1 Requirements**
@@ -179,10 +179,10 @@ flowchart LR
 <br />
 
 ### Windows Installer (NSIS)
-Run `Fluxa_1.0.0_x64-setup.exe` (64-bit) or `Fluxa_1.0.0_x86-setup.exe` (32-bit). It installs `fluxa.exe` and the matching `fluxa-host.exe` per-user (no admin prompt), writes the UTF-8-without-BOM native messaging manifest to `%APPDATA%\Fluxa\native-messaging\com.fluxa.host.json`, registers `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host`, checks for WebView2 Runtime (auto-downloading via built-in `curl.exe` on Windows 10/11 or guiding Windows 7/8.1 users to WebView2 `v109.0.1518.140`), and on interactive fresh installs offers a 1-click prompt to install the official add-on from Mozilla Add-ons when Firefox is detected. Uninstalling removes host and protocol registrations cleanly.
+Run `Fluxa_1.1.0_x64-setup.exe` (64-bit) or `Fluxa_1.1.0_x86-setup.exe` (32-bit). It installs `fluxa.exe` and the matching `fluxa-host.exe` per-user (no admin prompt), writes the UTF-8-without-BOM native messaging manifest to `%APPDATA%\Fluxa\native-messaging\com.fluxa.host.json`, registers `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host`, checks for WebView2 Runtime (auto-downloading via built-in `curl.exe` on Windows 10/11 or guiding Windows 7/8.1 users to WebView2 `v109.0.1518.140`), and on interactive fresh installs offers a 1-click prompt to install the official add-on from Mozilla Add-ons when Firefox is detected. Uninstalling removes host and protocol registrations cleanly.
 
 ### Portable Mode (`portable.flag`)
-Extract `Fluxa-1.0.0-win64-portable.zip` (or `win32` for 32-bit Windows) anywhere (including a USB drive) and launch `fluxa.exe`. Because `portable.flag` sits beside `fluxa.exe`, Fluxa stores `fluxa.db`, `logs/`, `temp/`, `torrents/`, `cookies-tmp/`, and WebView2 data under `.\data\`.
+Extract `Fluxa-1.1.0-win64-portable.zip` (or `win32` for 32-bit Windows) anywhere (including a USB drive) and launch `fluxa.exe`. Because `portable.flag` sits beside `fluxa.exe`, Fluxa stores `fluxa.db`, `logs/`, `temp/`, `torrents/`, `cookies-tmp/`, and WebView2 data under `.\data\`.
 
 To register the Firefox native messaging host for a portable copy (compatible with **PowerShell 2.0+** on Windows 7 SP1 through Windows 11; writes `.\data\native-messaging\com.fluxa.host.json` when `portable.flag` is present):
 
@@ -192,7 +192,7 @@ powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1
 
 ### Loading the Firefox MV2 Extension
 - **Recommended (Mozilla Add-ons / AMO):** Install the official signed extension in one click from [**Firefox Add-ons (`fluxa-integration`)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/), via the interactive Windows installer prompt, or from **Settings &rarr; Browser Integration &rarr; Install Firefox Extension (AMO)**. Supports **Firefox 115 ESR** on Windows 7/8.1 as well as current Firefox releases.
-- **Direct Release Archive / Temporary Testing:** Download [`fluxa-firefox-ext-1.0.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.0.0.xpi) or open `about:debugging#/runtime/this-firefox` &rarr; **Load Temporary Add-on…** &rarr; select `extension/firefox/manifest.json`.
+- **Direct Release Archive / Temporary Testing:** Download [`fluxa-firefox-ext-1.1.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.1.0.xpi) or open `about:debugging#/runtime/this-firefox` &rarr; **Load Temporary Add-on…** &rarr; select `extension/firefox/manifest.json`.
 
 </details>
 

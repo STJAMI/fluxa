@@ -1089,7 +1089,7 @@ export class MockCoreClient implements CoreClient {
       case 'check_weekly_release': {
         return {
           update_available: false,
-          latest_version: '1.0.0',
+          latest_version: '1.1.0',
         } as CoreCommandMap[K]['result'];
       }
 

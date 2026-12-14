@@ -106,6 +106,6 @@ Standard Firefox release builds require `.xpi` packages to be signed by Mozilla 
 1. Create or log into a developer account at <https://addons.mozilla.org/developers/>.
 2. Choose **Submit a New Add-on**:
    - Select **On this site** for public listing, or **On your own** for self-distributed (unlisted) signed `.xpi` releases.
-3. Upload `dist/fluxa-firefox-ext-1.0.0.xpi` (Gecko ID: `fluxa-extension@fluxa.app`, `strict_min_version: 109.0`).
+3. Upload `dist/fluxa-firefox-ext-1.1.0.xpi` (Gecko ID: `fluxa-extension@fluxa.app`, `strict_min_version: 109.0`).
 4. Because `extension/firefox/` contains no minified or bundled JavaScript, no separate source-code archive is required for AMO review.
-5. Download the signed `.xpi` from AMO and attach it alongside `Fluxa_1.0.0_x64-setup.exe`, `Fluxa_1.0.0_x86-setup.exe`, `Fluxa-1.0.0-win64-portable.zip`, `Fluxa-1.0.0-win32-portable.zip`, and `SHA256SUMS.txt` on the GitHub Release.
+5. Download the signed `.xpi` from AMO and attach it alongside `Fluxa_1.1.0_x64-setup.exe`, `Fluxa_1.1.0_x86-setup.exe`, `Fluxa-1.1.0-win64-portable.zip`, `Fluxa-1.1.0-win32-portable.zip`, and `SHA256SUMS.txt` on the GitHub Release.

@@ -9,8 +9,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const COMMON_DIR = path.resolve(ROOT, '../crates/fluxa-common/src');
 
-// 1. Generate brand.gen.ts from brand.rs
+// 1. Generate brand.gen.ts from brand.rs & Cargo.toml workspace version
 const brandSource = fs.readFileSync(path.join(COMMON_DIR, 'brand.rs'), 'utf-8');
+const workspaceCargo = fs.readFileSync(path.resolve(ROOT, '../Cargo.toml'), 'utf-8');
+const versionMatch = workspaceCargo.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+const workspaceVersion = versionMatch ? versionMatch[1] : '1.1.0';
 
 function extractConst(name) {
   const match = brandSource.match(new RegExp(`pub const ${name}: &str =\\s*"([^"]+)";`));
@@ -22,7 +25,7 @@ export const BRAND = {
   APP_NAME: "${extractConst('APP_NAME')}",
   APP_DISPLAY_NAME: "${extractConst('APP_DISPLAY_NAME')}",
   APP_SLUG: "${extractConst('APP_SLUG')}",
-  APP_VERSION: "1.0.0",
+  APP_VERSION: "${workspaceVersion}",
   URL_SCHEME: "${extractConst('URL_SCHEME')}",
   PART_EXTENSION: "${extractConst('PART_EXTENSION')}",
   BACKUP_EXTENSION: "${extractConst('BACKUP_EXTENSION')}",
