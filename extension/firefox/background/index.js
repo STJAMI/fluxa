@@ -39,11 +39,170 @@
     });
   }
 
-  // Fallback compatibility for Firefox `browser` vs Chrome `chrome`
+  // Fallback compatibility for Firefox `browser` vs Chromium `chrome`
   const api =
     typeof browser !== 'undefined'
       ? browser
       : (typeof chrome !== 'undefined' ? chrome : null);
+
+  function isManifestV3() {
+    try {
+      return Boolean(
+        api &&
+          api.runtime &&
+          typeof api.runtime.getManifest === 'function' &&
+          api.runtime.getManifest().manifest_version === 3
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function hasSessionStorage() {
+    return Boolean(api && api.storage && api.storage.session && api.storage.session.get && api.storage.session.set);
+  }
+
+  const SESSION_KEY_MEDIA = 'fluxa_session_tab_media';
+  const SESSION_KEY_URLS = 'fluxa_session_tab_urls';
+  const SESSION_KEY_ALT = 'fluxa_session_alt_state';
+
+  const tabUrls = new Map();
+  let sessionHydrated = false;
+  let sessionHydratePromise = null;
+
+  function sessionStorageGet(keys) {
+    if (!hasSessionStorage()) return Promise.resolve({});
+    try {
+      const maybePromise = api.storage.session.get(keys);
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        return maybePromise.then((v) => v || {}).catch(() => ({}));
+      }
+    } catch (e) {}
+    return new Promise((resolve) => {
+      try {
+        api.storage.session.get(keys, (stored) => {
+          if (api.runtime) void api.runtime.lastError;
+          resolve(stored || {});
+        });
+      } catch (e) {
+        resolve({});
+      }
+    });
+  }
+
+  function sessionStorageSet(payload) {
+    if (!hasSessionStorage()) return Promise.resolve();
+    try {
+      const maybePromise = api.storage.session.set(payload);
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        return maybePromise.catch(() => {});
+      }
+    } catch (e) {}
+    return new Promise((resolve) => {
+      try {
+        api.storage.session.set(payload, () => {
+          if (api.runtime) void api.runtime.lastError;
+          resolve();
+        });
+      } catch (e) {
+        resolve();
+      }
+    });
+  }
+
+  function persistSessionState() {
+    if (!hasSessionStorage()) return Promise.resolve();
+    const mediaObj = {};
+    if (mediaRegistry && mediaRegistry.tabs) {
+      mediaRegistry.tabs.forEach((items, tid) => {
+        if (Array.isArray(items) && items.length > 0) {
+          mediaObj[String(tid)] = items.slice(-50);
+        }
+      });
+    }
+    const urlsObj = {};
+    tabUrls.forEach((u, tid) => {
+      if (u) urlsObj[String(tid)] = u;
+    });
+    const altObj = {
+      lastActiveAltTabId,
+      tabs: {},
+    };
+    altStateByTab.forEach((st, tid) => {
+      if (st && (st.isAltKeyPressed || st.lastAltClickTimestamp > 0)) {
+        altObj.tabs[String(tid)] = st;
+      }
+    });
+    return sessionStorageSet({
+      [SESSION_KEY_MEDIA]: mediaObj,
+      [SESSION_KEY_URLS]: urlsObj,
+      [SESSION_KEY_ALT]: altObj,
+    });
+  }
+
+  function ensureSessionHydrated() {
+    if (sessionHydrated || !hasSessionStorage()) {
+      sessionHydrated = true;
+      return Promise.resolve();
+    }
+    if (sessionHydratePromise) return sessionHydratePromise;
+    sessionHydratePromise = sessionStorageGet([
+      SESSION_KEY_MEDIA,
+      SESSION_KEY_URLS,
+      SESSION_KEY_ALT,
+    ])
+      .then((stored) => {
+        if (stored && stored[SESSION_KEY_MEDIA] && mediaRegistry && mediaRegistry.tabs) {
+          const mediaObj = stored[SESSION_KEY_MEDIA];
+          Object.keys(mediaObj).forEach((k) => {
+            const tid = parseInt(k, 10);
+            if (!Number.isNaN(tid) && Array.isArray(mediaObj[k])) {
+              const existing = mediaRegistry.tabs.get(tid) || [];
+              if (existing.length === 0) {
+                mediaRegistry.tabs.set(tid, mediaObj[k]);
+              } else {
+                // Merge any newly sniffed items with restored session items without duplicating
+                const merged = mediaObj[k].slice();
+                existing.forEach((it) => {
+                  if (!merged.some((m) => m.url === it.url || (m.dedupeKey && m.dedupeKey === it.dedupeKey))) {
+                    merged.push(it);
+                  }
+                });
+                mediaRegistry.tabs.set(tid, merged.slice(-50));
+              }
+            }
+          });
+        }
+        if (stored && stored[SESSION_KEY_URLS]) {
+          const urlsObj = stored[SESSION_KEY_URLS];
+          Object.keys(urlsObj).forEach((k) => {
+            const tid = parseInt(k, 10);
+            if (!Number.isNaN(tid) && !tabUrls.has(tid) && typeof urlsObj[k] === 'string') {
+              tabUrls.set(tid, urlsObj[k]);
+            }
+          });
+        }
+        if (stored && stored[SESSION_KEY_ALT] && typeof stored[SESSION_KEY_ALT] === 'object') {
+          const altObj = stored[SESSION_KEY_ALT];
+          if (!lastActiveAltTabId && typeof altObj.lastActiveAltTabId === 'number') {
+            lastActiveAltTabId = altObj.lastActiveAltTabId;
+          }
+          if (altObj.tabs && typeof altObj.tabs === 'object') {
+            Object.keys(altObj.tabs).forEach((k) => {
+              const tid = parseInt(k, 10);
+              if (!Number.isNaN(tid) && !altStateByTab.has(tid) && altObj.tabs[k]) {
+                altStateByTab.set(tid, altObj.tabs[k]);
+              }
+            });
+          }
+        }
+        sessionHydrated = true;
+      })
+      .catch(() => {
+        sessionHydrated = true;
+      });
+    return sessionHydratePromise;
+  }
 
   /**
    * Explicit multi-label public suffix set (ccTLD second-level domains + shared multi-tenant
@@ -291,8 +450,18 @@
     if (typeof browser !== 'undefined' && browser && browser.cookies && browser.cookies.getAll) {
       return await browser.cookies.getAll(query);
     }
-    return await new Promise((resolve) => {
-      api.cookies.getAll(query, (list) => resolve(list || []));
+    return await new Promise((resolve, reject) => {
+      try {
+        api.cookies.getAll(query, (list) => {
+          if (api.runtime && api.runtime.lastError) {
+            reject(new Error(String(api.runtime.lastError.message || api.runtime.lastError)));
+          } else {
+            resolve(list || []);
+          }
+        });
+      } catch (e) {
+        reject(e);
+      }
     });
   }
 
@@ -419,6 +588,7 @@
       });
 
       if (added) {
+        persistSessionState();
         console.debug(
           '[Fluxa Sniffer] Detected media stream:',
           url,
@@ -449,6 +619,7 @@
         if (st.isAltKeyPressed && tabId > 0) {
           lastActiveAltTabId = tabId;
         }
+        persistSessionState();
         return false;
       }
       if (message.type === 'ALT_CLICK_REGISTERED') {
@@ -458,6 +629,7 @@
         if (tabId > 0) {
           lastActiveAltTabId = tabId;
         }
+        persistSessionState();
         return false;
       }
       if (message.type === 'GET_STATUS') {
@@ -470,6 +642,13 @@
       }
       if (message.type === 'GET_TAB_MEDIA') {
         const tabId = message.tabId || (sender && sender.tab ? sender.tab.id : null);
+        if (!sessionHydrated && hasSessionStorage()) {
+          ensureSessionHydrated().then(() => {
+            const items = mediaRegistry && tabId ? mediaRegistry.getTabMedia(tabId) : [];
+            sendResponse({ ok: true, items });
+          });
+          return true;
+        }
         const items = mediaRegistry && tabId ? mediaRegistry.getTabMedia(tabId) : [];
         sendResponse({ ok: true, items });
         return false;
@@ -477,6 +656,7 @@
       if (message.type === 'CAPTURE_VIDEO_ELEMENT') {
         (async () => {
           try {
+            await ensureSessionHydrated();
             const tabId =
               message.tabId || (sender && sender.tab ? sender.tab.id : null);
             // Prefer top-level tab URL/title for embedded iframes so yt-dlp & filenames reflect the host page
@@ -604,9 +784,8 @@
     });
   }
 
-  const tabUrls = new Map();
-
   // Seed existing open tabs on extension startup so the very first navigation clears stale media properly.
+  ensureSessionHydrated();
   if (api && api.tabs && api.tabs.query) {
     try {
       const seedTabs = (tabs) => {
@@ -616,22 +795,32 @@
               tabUrls.set(t.id, t.url);
             }
           });
+          persistSessionState();
         }
       };
       if (typeof browser !== 'undefined' && browser && browser.tabs && browser.tabs.query) {
         Promise.resolve(browser.tabs.query({})).then(seedTabs).catch(() => {});
       } else {
-        api.tabs.query({}, seedTabs);
+        api.tabs.query({}, (tabs) => {
+          if (api.runtime) void api.runtime.lastError;
+          seedTabs(tabs);
+        });
       }
     } catch (e) {}
   }
 
   if (api && api.tabs && api.tabs.onUpdated) {
     api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      let mutated = false;
       if (typeof FluxaMediaSniffer !== 'undefined' && FluxaMediaSniffer.handleTabUpdated) {
-        FluxaMediaSniffer.handleTabUpdated(mediaRegistry, tabUrls, tabId, changeInfo);
+        const cleared = FluxaMediaSniffer.handleTabUpdated(mediaRegistry, tabUrls, tabId, changeInfo);
+        mutated = Boolean(cleared || (changeInfo && changeInfo.url));
       } else if (changeInfo && changeInfo.url && mediaRegistry) {
         mediaRegistry.clearTab(tabId);
+        mutated = true;
+      }
+      if (mutated) {
+        persistSessionState();
       }
     });
   }
@@ -644,6 +833,7 @@
         console.debug('[Fluxa Sniffer] Tab closed: clearing tab media for tab', tabId);
         mediaRegistry.clearTab(tabId);
       }
+      persistSessionState();
     });
   }
 
@@ -653,11 +843,13 @@
       if (activeInfo && activeInfo.tabId) {
         lastActiveAltTabId = activeInfo.tabId;
       }
+      persistSessionState();
     });
   }
   if (api && api.windows && api.windows.onFocusChanged) {
     api.windows.onFocusChanged.addListener(() => {
       resetAllAltKeysPressed();
+      persistSessionState();
     });
   }
 
@@ -709,40 +901,107 @@
     );
   }
 
-  if (api && api.downloads && api.downloads.onCreated) {
+  function evaluateIsAltHeld(autoCapGlobal) {
+    const now = Date.now();
+    const checkTabAlt = (st) => {
+      if (!st) return false;
+      const payload = {
+        isAltKeyPressed: st.isAltKeyPressed,
+        lastAltKeyDownTimestamp: st.lastAltKeyDownTimestamp,
+        lastAltClickTimestamp: st.lastAltClickTimestamp,
+        now,
+        clickWindowMs: 5000,
+      };
+      const active =
+        autoCapGlobal && autoCapGlobal.isAltBypassActive
+          ? autoCapGlobal.isAltBypassActive(payload)
+          : (st.isAltKeyPressed && now - st.lastAltKeyDownTimestamp < 3000) ||
+            now - st.lastAltClickTimestamp < 5000;
+      if (st.isAltKeyPressed && now - st.lastAltKeyDownTimestamp >= 3000) {
+        st.isAltKeyPressed = false;
+        st.lastAltKeyDownTimestamp = 0;
+      }
+      return active;
+    };
+
+    const activeSt = altStateByTab.get(lastActiveAltTabId);
+    if (checkTabAlt(activeSt)) return true;
+    const fallbackSt = altStateByTab.get(0);
+    return checkTabAlt(fallbackSt);
+  }
+
+  const processedDownloadIds = new Set();
+  function markDownloadProcessed(id) {
+    if (typeof id !== 'number') return false;
+    if (processedDownloadIds.has(id)) return false;
+    processedDownloadIds.add(id);
+    if (processedDownloadIds.size > 200) {
+      const oldest = processedDownloadIds.values().next().value;
+      if (oldest !== undefined) processedDownloadIds.delete(oldest);
+    }
+    return true;
+  }
+
+  const hasDeterminingFilename = Boolean(
+    api && api.downloads && api.downloads.onDeterminingFilename && api.downloads.onDeterminingFilename.addListener
+  );
+
+  // Chromium (Chrome, Edge, Brave, Opera, Vivaldi): intercept in onDeterminingFilename where
+  // Content-Disposition filename & finalUrl are already resolved and disk writes are held
+  // until suggest() is called (eliminating duplicate partial files).
+  if (hasDeterminingFilename) {
+    api.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+      let suggested = false;
+      const callSuggestOnce = () => {
+        if (suggested) return;
+        suggested = true;
+        try {
+          if (typeof suggest === 'function') suggest();
+        } catch (e) {}
+      };
+
+      if (!downloadItem || !markDownloadProcessed(downloadItem.id)) {
+        callSuggestOnce();
+        return false;
+      }
+
+      const safetyTimer = setTimeout(callSuggestOnce, 6000);
+      (async () => {
+        try {
+          await ensureSessionHydrated();
+          const autoCapGlobal =
+            (typeof window !== 'undefined' && window.FluxaAutoCapture) ||
+            (root && root.FluxaAutoCapture);
+          if (autoCapGlobal && autoCapGlobal.handleDownloadCreated) {
+            await autoCapGlobal.handleDownloadCreated(downloadItem, {
+              getSettings: getExtensionSettings,
+              getCookies: getCookiesForUrl,
+              sendNativeMessage: sendNativeHostMessage,
+              skipPause: true,
+              cancelDownload: (id) => callDownloadsApi('cancel', id),
+              eraseDownload: (q) => callDownloadsApi('erase', q),
+              isAltHeld: () => evaluateIsAltHeld(autoCapGlobal),
+            });
+          }
+        } catch (e) {
+          console.warn('[Fluxa] onDeterminingFilename error:', e);
+        } finally {
+          clearTimeout(safetyTimer);
+          callSuggestOnce();
+        }
+      })();
+      return true;
+    });
+  }
+
+  // Firefox / Gecko (no onDeterminingFilename): intercept directly in downloads.onCreated
+  if (!hasDeterminingFilename && api && api.downloads && api.downloads.onCreated) {
     api.downloads.onCreated.addListener(async (downloadItem) => {
+      if (!downloadItem || !markDownloadProcessed(downloadItem.id)) return;
+      await ensureSessionHydrated();
       const autoCapGlobal =
         (typeof window !== 'undefined' && window.FluxaAutoCapture) ||
         (root && root.FluxaAutoCapture);
-
-      const now = Date.now();
-      const checkTabAlt = (st) => {
-        if (!st) return false;
-        const payload = {
-          isAltKeyPressed: st.isAltKeyPressed,
-          lastAltKeyDownTimestamp: st.lastAltKeyDownTimestamp,
-          lastAltClickTimestamp: st.lastAltClickTimestamp,
-          now,
-          clickWindowMs: 5000,
-        };
-        const active =
-          autoCapGlobal && autoCapGlobal.isAltBypassActive
-            ? autoCapGlobal.isAltBypassActive(payload)
-            : (st.isAltKeyPressed && now - st.lastAltKeyDownTimestamp < 3000) ||
-              now - st.lastAltClickTimestamp < 5000;
-        if (st.isAltKeyPressed && now - st.lastAltKeyDownTimestamp >= 3000) {
-          st.isAltKeyPressed = false;
-          st.lastAltKeyDownTimestamp = 0;
-        }
-        return active;
-      };
-
-      const isAltHeld = () => {
-        const activeSt = altStateByTab.get(lastActiveAltTabId);
-        if (checkTabAlt(activeSt)) return true;
-        const fallbackSt = altStateByTab.get(0);
-        return checkTabAlt(fallbackSt);
-      };
 
       if (autoCapGlobal && autoCapGlobal.handleDownloadCreated) {
         await autoCapGlobal.handleDownloadCreated(downloadItem, {
@@ -753,22 +1012,99 @@
           resumeDownload: (id) => callDownloadsApi('resume', id),
           cancelDownload: (id) => callDownloadsApi('cancel', id),
           eraseDownload: (q) => callDownloadsApi('erase', q),
-          isAltHeld,
+          isAltHeld: () => evaluateIsAltHeld(autoCapGlobal),
         });
       }
     });
   }
 
-  // Register context menus at top-level startup AND on runtime.onInstalled
-  setupContextMenus();
+  // Register context menus on install/startup (and top-level on persistent MV2 background pages)
+  if (!isManifestV3()) {
+    setupContextMenus();
+  }
   if (api && api.runtime && api.runtime.onInstalled) {
     api.runtime.onInstalled.addListener(() => {
       setupContextMenus();
     });
   }
+  if (api && api.runtime && api.runtime.onStartup) {
+    api.runtime.onStartup.addListener(() => {
+      setupContextMenus();
+    });
+  }
+
+  /**
+   * Self-contained DOM link scraper executed via `chrome.scripting.executeScript` (MV3)
+   * or `browser.tabs.executeScript` (MV2). Must never reference outer closures.
+   */
+  function scrapePageLinksInDom() {
+    var sel = window.getSelection && window.getSelection();
+    var anchors = [];
+    if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+      var seen = new Set();
+      var allLinks = document.querySelectorAll('a[href]');
+      for (var i = 0; i < sel.rangeCount; i++) {
+        var range = sel.getRangeAt(i);
+        for (var j = 0; j < allLinks.length; j++) {
+          var a = allLinks[j];
+          try {
+            if (range.intersectsNode(a) && !seen.has(a.href)) {
+              seen.add(a.href);
+              anchors.push(a.href);
+            }
+          } catch (e) {}
+        }
+      }
+    }
+    if (anchors.length === 0) {
+      anchors = Array.from(document.querySelectorAll('a[href]')).map(function (a) {
+        return a.href;
+      });
+    }
+    return anchors.filter(function (h) {
+      return h && (h.startsWith('http://') || h.startsWith('https://'));
+    });
+  }
+
+  async function executeScrapeScript(tabId) {
+    if (api && api.scripting && typeof api.scripting.executeScript === 'function') {
+      try {
+        const maybePromise = api.scripting.executeScript({
+          target: { tabId: tabId },
+          func: scrapePageLinksInDom,
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          const res = await maybePromise;
+          return res && res[0] && Array.isArray(res[0].result) ? res[0].result : [];
+        }
+      } catch (e) {
+        // Fallback to callback signature below if Promise call threw synchronously
+      }
+      return await new Promise((resolve) => {
+        try {
+          api.scripting.executeScript(
+            { target: { tabId: tabId }, func: scrapePageLinksInDom },
+            (res) => {
+              if (api.runtime) void api.runtime.lastError;
+              resolve(res && res[0] && Array.isArray(res[0].result) ? res[0].result : []);
+            }
+          );
+        } catch (e) {
+          resolve([]);
+        }
+      });
+    }
+    if (api && api.tabs && typeof api.tabs.executeScript === 'function') {
+      const code = '(' + scrapePageLinksInDom.toString() + ')()';
+      const results = await api.tabs.executeScript(tabId, { code: code });
+      return results && Array.isArray(results[0]) ? results[0] : [];
+    }
+    return [];
+  }
 
   if (api && api.contextMenus && api.contextMenus.onClicked) {
     api.contextMenus.onClicked.addListener(async (info, tab) => {
+      await ensureSessionHydrated();
       if (info.menuItemId === 'fluxa-download-link') {
         const targetUrl = info.linkUrl;
         if (!targetUrl) return;
@@ -831,34 +1167,8 @@
         if (!tab || !tab.id) return;
 
         try {
-          // Scrape links inside current text selection if non-collapsed, otherwise all page links
-          const scrapeCode = `(() => {
-            const sel = window.getSelection && window.getSelection();
-            let anchors = [];
-            if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
-              const seen = new Set();
-              const allLinks = document.querySelectorAll('a[href]');
-              for (let i = 0; i < sel.rangeCount; i++) {
-                const range = sel.getRangeAt(i);
-                for (let j = 0; j < allLinks.length; j++) {
-                  const a = allLinks[j];
-                  try {
-                    if (range.intersectsNode(a) && !seen.has(a.href)) {
-                      seen.add(a.href);
-                      anchors.push(a.href);
-                    }
-                  } catch (e) {}
-                }
-              }
-            }
-            if (anchors.length === 0) {
-              anchors = Array.from(document.querySelectorAll('a[href]')).map(a => a.href);
-            }
-            return anchors.filter(h => h && (h.startsWith('http://') || h.startsWith('https://')));
-          })()`;
-
-          const results = await api.tabs.executeScript(tab.id, { code: scrapeCode });
-          const allUrls = results && results[0] ? Array.from(new Set(results[0])).slice(0, 500) : [];
+          const scraped = await executeScrapeScript(tab.id);
+          const allUrls = Array.isArray(scraped) ? Array.from(new Set(scraped)).slice(0, 500) : [];
           if (allUrls.length === 0) return;
 
           // Split same-site URLs (eligible for tab cookies) from cross-site URLs (no first-party cookies)
@@ -908,6 +1218,10 @@
     buildSniffedMediaPayload,
     getCookiesForUrl,
     setupContextMenus,
+    scrapePageLinksInDom,
+    executeScrapeScript,
+    ensureSessionHydrated,
+    persistSessionState,
   };
 
   if (root) {

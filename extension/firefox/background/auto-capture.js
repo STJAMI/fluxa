@@ -110,11 +110,20 @@
       .join('; ');
   }
 
+  function getEffectiveDownloadUrl(downloadItem) {
+    if (!downloadItem) return '';
+    if (typeof downloadItem.finalUrl === 'string' && downloadItem.finalUrl.trim()) {
+      return downloadItem.finalUrl.trim();
+    }
+    return typeof downloadItem.url === 'string' ? downloadItem.url.trim() : '';
+  }
+
   /**
    * Evaluates whether an incoming browser download item should be intercepted and forwarded to Fluxa.
    */
   function shouldCaptureDownload(downloadItem, options) {
-    if (!downloadItem || !downloadItem.url) {
+    var effectiveUrl = getEffectiveDownloadUrl(downloadItem);
+    if (!downloadItem || !effectiveUrl) {
       console.debug('[Fluxa AutoCapture] Skipped: missing downloadItem or url');
       return false;
     }
@@ -134,9 +143,9 @@
     // 3. Scheme check (only http, https, ftp, ftps, sftp)
     var parsedUrl;
     try {
-      parsedUrl = new URL(downloadItem.url);
+      parsedUrl = new URL(effectiveUrl);
     } catch (e) {
-      console.debug('[Fluxa AutoCapture] Skipped: invalid URL', downloadItem.url);
+      console.debug('[Fluxa AutoCapture] Skipped: invalid URL', effectiveUrl);
       return false;
     }
 
@@ -242,18 +251,20 @@
     }
 
     // Pause immediately before async cookie/IPC handoff so fast downloads don't finish
-    // writing a duplicate file in Firefox while Fluxa cold-starts.
+    // writing a duplicate file while Fluxa cold-starts (skipped when caller holds
+    // Chromium's onDeterminingFilename suggest() callback, which already holds disk writes).
     var pausedByFluxa = false;
-    if (pauseDownload) {
+    if (!deps.skipPause && pauseDownload) {
       try {
         await pauseDownload(downloadItem.id);
         pausedByFluxa = true;
       } catch (e) {}
     }
 
+    var effectiveUrl = getEffectiveDownloadUrl(downloadItem);
     var cookieHeader = getCookies
       ? await getCookies(
-          downloadItem.url,
+          effectiveUrl,
           downloadItem.cookieStoreId,
           downloadItem.referrer || undefined
         )
@@ -268,7 +279,7 @@
     var showDialog = settings.showDialogOnCapture !== false;
     var payload = {
       type: 'add_download',
-      url: downloadItem.url,
+      url: effectiveUrl,
       filename: fileName || undefined,
       referrer: downloadItem.referrer || undefined,
       cookies: cookieHeader || undefined,

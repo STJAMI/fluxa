@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Fluxa Integration</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="popup-container">
+    <!-- Header -->
+    <header class="popup-header">
+      <div class="brand">
+        <img src="../icons/icon-32.png" alt="Fluxa" class="brand-icon" width="22" height="22">
+        <span class="brand-name">Fluxa</span>
+      </div>
+      <div id="status-badge" class="status-badge checking" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-text">Checking...</span>
+      </div>
+    </header>
+
+    <!-- Detected Media on this Tab -->
+    <section class="section" aria-label="Detected media on active tab">
+      <div class="section-title">
+        <span>Detected Media (Active Tab)</span>
+        <span id="media-count" class="badge-count">0</span>
+      </div>
+      <div id="media-list" class="media-list">
+        <div class="empty-state">No media detected on this tab yet</div>
+      </div>
+    </section>
+
+    <!-- Auto-Capture & Preferences -->
+    <section class="section settings-section" aria-label="Extension preferences">
+      <div class="section-title">Preferences</div>
+
+      <label class="toggle-row">
+        <span class="toggle-label">Auto-Capture Downloads</span>
+        <input type="checkbox" id="toggle-auto-capture" class="toggle-checkbox" checked>
+      </label>
+
+      <label class="toggle-row">
+        <span class="toggle-label">Ask Before Download</span>
+        <input type="checkbox" id="toggle-show-dialog" class="toggle-checkbox" checked>
+      </label>
+
+      <label class="toggle-row">
+        <span class="toggle-label">Floating Video Button</span>
+        <input type="checkbox" id="toggle-video-button" class="toggle-checkbox" checked>
+      </label>
+
+      <label class="toggle-row" id="exclude-site-row">
+        <span class="toggle-label" id="exclude-site-label">Exclude this site</span>
+        <input type="checkbox" id="toggle-exclude-site" class="toggle-checkbox">
+      </label>
+
+      <div class="input-row">
+        <label for="input-min-size" class="input-label">Min Size (MB)</label>
+        <input type="number" id="input-min-size" class="number-input" min="0" max="10000" step="1" value="1">
+      </div>
+    </section>
+
+    <!-- Footer Links -->
+    <footer class="popup-footer">
+      <span id="version-label" class="version-label">Fluxa v1.1.0</span>
+      <button type="button" id="open-desktop-app" class="footer-action">Open Desktop App</button>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

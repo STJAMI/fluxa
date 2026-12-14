@@ -10,9 +10,15 @@
   function fireAltMessage(payload) {
     if (!api || !api.runtime || !api.runtime.sendMessage) return;
     try {
-      const maybePromise = api.runtime.sendMessage(payload);
-      if (maybePromise && typeof maybePromise.catch === 'function') {
-        maybePromise.catch(() => {});
+      if (typeof browser !== 'undefined' && browser) {
+        const maybePromise = api.runtime.sendMessage(payload);
+        if (maybePromise && typeof maybePromise.catch === 'function') {
+          maybePromise.catch(() => {});
+        }
+      } else {
+        api.runtime.sendMessage(payload, () => {
+          if (api.runtime) void api.runtime.lastError;
+        });
       }
     } catch (e) {}
   }

@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "Fluxa Download Manager Integration",
+  "version": "1.1.0",
+  "description": "High-performance browser integration for Fluxa Download Manager (Chrome, Edge, Brave, Opera, Vivaldi & Chromium).",
+  "minimum_chrome_version": "109",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2w2xYlt5VzBhzDm76gSePGG/c0dyRXgpQEcJzDhR9pQdAAGRhynwbZUsI6CP21yDN7wqiwl+ZF7INobxXCo3SfhTnfW7OMEzDMO1GknD3Qw01tLCbMkKCJeJy7lKV9ds3f9YkH4GE8ZcZ1H9+6jYS3FvAZGJHhG/ygxVutzXm9nPAmC0naRtZsR7PK8IRzdchJI34uZqGbIicabj6hZP6w4AwuyMZdXSJcAEB3y7nG34pZuHfWTG5d1CAcrJSUqumMmbER9chnZh6ACT05TNV8+KujJh2JC2Y7f6ilvtKKTGAzNb0+yoz9JHCKbE/LMGgRwNUl3bTE3zyBGpqG44lQIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "background": {
+    "service_worker": "background/sw.js"
+  },
+  "action": {
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    },
+    "default_title": "Fluxa Download Manager",
+    "default_popup": "popup/popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": [
+        "content/alt-key-tracker.js",
+        "content/video-button.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "permissions": [
+    "nativeMessaging",
+    "downloads",
+    "cookies",
+    "webRequest",
+    "storage",
+    "activeTab",
+    "contextMenus",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ]
+}
