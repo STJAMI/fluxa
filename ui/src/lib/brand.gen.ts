@@ -3,7 +3,7 @@ export const BRAND = {
   APP_NAME: "Fluxa",
   APP_DISPLAY_NAME: "Fluxa Download Manager",
   APP_SLUG: "fluxa",
-  APP_VERSION: "1.1.0",
+  APP_VERSION: "1.2.0",
   URL_SCHEME: "fluxa",
   PART_EXTENSION: ".fluxa-part",
   BACKUP_EXTENSION: ".fluxabak",

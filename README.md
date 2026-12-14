@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://github.com/STJAMI/fluxa/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.1.0-2563EB?style=for-the-badge&logo=github" alt="Release v1.1.0" />
+    <img src="https://img.shields.io/badge/Release-v1.2.0-2563EB?style=for-the-badge&logo=github" alt="Release v1.2.0" />
   </a>
   <a href="https://github.com/STJAMI/fluxa">
     <img src="https://img.shields.io/badge/Platform-Windows%207%20SP1%20%E2%80%93%2011%20(x64%20%7C%20x86)-0078D6?style=for-the-badge&logo=windows11&logoColor=white" alt="Platform Windows 7 SP1 to Windows 11 (x64 and x86)" />
@@ -20,10 +20,10 @@
     <img src="https://img.shields.io/badge/License-MIT%20%E2%80%94%20GPL--Free-16A34A?style=for-the-badge" alt="License MIT — GPL-Free" />
   </a>
   <a href="https://github.com/STJAMI/fluxa">
-    <img src="https://img.shields.io/badge/Verified%20Tests-371%20Passing-10B981?style=for-the-badge&logo=checkmarx&logoColor=white" alt="Verified Tests 371 Passing" />
+    <img src="https://img.shields.io/badge/Verified%20Tests-379%20Passing-10B981?style=for-the-badge&logo=checkmarx&logoColor=white" alt="Verified Tests 379 Passing" />
   </a>
-  <a href="https://addons.mozilla.org/firefox/addon/fluxa-integration/">
-    <img src="https://img.shields.io/badge/Browser%20Extension-Firefox%20MV2-FF7139?style=for-the-badge&logo=firefox&logoColor=white" alt="Browser Extension Firefox MV2 on Mozilla Add-ons" />
+  <a href="#browser-extensions--portable-setup">
+    <img src="https://img.shields.io/badge/Browsers-Firefox%20%7C%20Chrome%20%7C%20Edge%20%7C%20Brave%20%7C%20Opera%20%7C%20Vivaldi-FF7139?style=for-the-badge&logo=firefox&logoColor=white" alt="Browser Extensions for Firefox, Chrome, Edge, Brave, Opera, and Vivaldi" />
   </a>
 </p>
 
@@ -32,7 +32,7 @@
   <a href="#download">Download</a> &middot;
   <a href="#why-fluxa">Features</a> &middot;
   <a href="#verified-benchmarks--footprint">Benchmarks</a> &middot;
-  <a href="#firefox-extension--portable-setup">Firefox Extension</a> &middot;
+  <a href="#browser-extensions--portable-setup">Browser Extensions</a> &middot;
   <a href="#architecture">Architecture</a> &middot;
   <a href="#build-from-source--run-tests">Build from Source</a>
 </p>
@@ -51,21 +51,22 @@
 
 ## Download
 
-Grab the latest verified release binaries and `SHA256SUMS.txt` from **[GitHub Releases (v1.1.0)](https://github.com/STJAMI/fluxa/releases/latest)**:
+Grab the latest verified release binaries and `SHA256SUMS.txt` from **[GitHub Releases (v1.2.0)](https://github.com/STJAMI/fluxa/releases/latest)**:
 
 | Package | File | Size | Notes |
 |---|---|---|---|
-| **Windows 7&ndash;11 x64 Installer** *(recommended)* | [`Fluxa_1.1.0_x64-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.1.0_x64-setup.exe) | **9.69 MiB** | Per-user NSIS installer for 64-bit Windows 7 SP1&ndash;11 (no admin required); auto-registers `fluxa-host.exe` for Firefox native messaging |
-| **Windows 7&ndash;11 x86 Installer (32-bit)** | [`Fluxa_1.1.0_x86-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.1.0_x86-setup.exe) | **8.20 MiB** | Per-user NSIS installer for 32-bit Windows 7 SP1&ndash;10; statically linked CRT with target-matched 32-bit `fluxa-host.exe` |
-| **Portable ZIP (x64)** | [`Fluxa-1.1.0-win64-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.1.0-win64-portable.zip) | **13.66 MiB** | Ships with `portable.flag` &amp; PS 2.0-compatible `install-firefox-host.ps1` — keeps SQLite DB, temp files, WebView2 data &amp; native host inside `.\data\` |
-| **Portable ZIP (x86 / 32-bit)** | [`Fluxa-1.1.0-win32-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.1.0-win32-portable.zip) | **11.67 MiB** | 32-bit portable edition with `portable.flag` for Windows 7 SP1&ndash;10 x86 |
-| **Firefox Extension** | [**Firefox Add-ons (AMO)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/) &middot; [`fluxa-firefox-ext-1.1.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.1.0.xpi) | **42 KiB** | Official signed MV2 WebExtension on Mozilla Add-ons (Firefox 115 ESR on Win7/8.1 &amp; current Firefox on Win10/11) with auto-capture, Alt-key bypass &amp; media sniffer |
+| **Windows 7&ndash;11 x64 Installer** *(recommended)* | [`Fluxa_1.2.0_x64-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.2.0_x64-setup.exe) | **9.70 MiB** | Per-user NSIS installer for 64-bit Windows 7 SP1&ndash;11 (no admin required); auto-registers `fluxa-host.exe` for Firefox, LibreWolf, Chrome, Edge, Brave, Opera &amp; Vivaldi |
+| **Windows 7&ndash;11 x86 Installer (32-bit)** | [`Fluxa_1.2.0_x86-setup.exe`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.2.0_x86-setup.exe) | **8.26 MiB** | Per-user NSIS installer for 32-bit Windows 7 SP1&ndash;10; statically linked CRT with target-matched 32-bit `fluxa-host.exe` |
+| **Portable ZIP (x64)** | [`Fluxa-1.2.0-win64-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.2.0-win64-portable.zip) | **13.68 MiB** | Ships with `portable.flag` &amp; PS 2.0-compatible `install-browser-hosts.ps1` — keeps SQLite DB, temp files, WebView2 data &amp; native host inside `.\data\` |
+| **Portable ZIP (x86 / 32-bit)** | [`Fluxa-1.2.0-win32-portable.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.2.0-win32-portable.zip) | **11.68 MiB** | 32-bit portable edition with `portable.flag` for Windows 7 SP1&ndash;10 x86 |
+| **Firefox &amp; Gecko Extension (MV2)** | [**Firefox Add-ons (AMO)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/) &middot; [`fluxa-firefox-ext-1.2.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.2.0.xpi) | **44 KiB** | Firefox, Firefox 115 ESR (Win7/8.1), LibreWolf, Waterfox, Floorp &amp; Zen — auto-capture, Alt-key bypass &amp; media sniffer |
+| **Chrome / Edge / Brave / Opera / Vivaldi Extension (MV3)** | [`fluxa-chromium-ext-1.2.0.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-chromium-ext-1.2.0.zip) &middot; [`fluxa-chromium-store-1.2.0.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-chromium-store-1.2.0.zip) | **44 KiB** | Manifest V3 extension for Chrome, Edge, Brave, Opera / Opera GX, Vivaldi, Chromium, Arc &amp; Supermium (Chromium 109+) — Load Unpacked (`ext`) or Store-Ready (`store`) |
 
 > [!NOTE]
 > **Windows 7 SP1 &amp; Windows 8.1 Requirements**
 > - **WebView2 Runtime**: Install **Microsoft Edge WebView2 Runtime `v109.0.1518.140`** matching your architecture (`x64` or `x86` &mdash; [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=109.0.1518.140)). On Windows 10/11, the NSIS installer automatically downloads WebView2 over HTTPS if missing.
 > - **Zero VC++ Redistributable / UCRT needed**: Both `fluxa.exe` and `fluxa-host.exe` link the C runtime statically (`+crt-static`), target PE subsystem `6.01`, and include a lightweight MIT Win7 compatibility thunk — zero `api-ms-win-crt-*`, `combase.dll`, or Win8+ API imports.
-> - **Browser Integration**: Compatible with **Firefox 115 ESR** (Windows 7/8.1) and current Firefox releases; the portable `install-firefox-host.ps1` helper runs on **PowerShell 2.0+**.
+> - **Browser Integration**: Compatible with **Firefox 115 ESR**, **Chrome/Edge 109+**, **Supermium**, and all current Gecko &amp; Chromium browsers; the portable `install-browser-hosts.ps1` helper runs on **PowerShell 2.0+**.
 
 ---
 
@@ -137,9 +138,9 @@ Measured via `scripts/benchmark-throughput.ps1` against the local deterministic 
 |---|---|---|
 | Virtualized Scroll Frame Time (median-of-p95) | **`16.8 ms`** | Budget `<= 20 ms` (5-pass Playwright benchmark, 20 active downloads, 4-segment canvases + 8 Hz live diffs) |
 | Worst-Pass p95 / Dropped Frames | **`16.8 ms` / `0` dropped** | Zero dropped frames across all 5 passes |
-| NSIS Installer Size | **`9.69 MiB` (`x64`) / `8.20 MiB` (`x86`)** | Native Tauri 2 + system WebView2, statically linked CRT, no bundled Chromium |
-| Production UI Main Bundle | **`211.84 kB`** (`53.02 kB` gzip) | Chromium 109 / Edge 109 compatible build with split vendor chunks (`vendor-react`, `vendor-motion`, `vendor-icons`) |
-| Automated Test Suite | **`371` passing** | `192` Rust (verified on both `x64` &amp; `x86`) + `164` Vitest + `15` Playwright, `0` Clippy warnings (`-D warnings`) |
+| NSIS Installer Size | **`9.70 MiB` (`x64`) / `8.26 MiB` (`x86`)** | Native Tauri 2 + system WebView2, statically linked CRT, no bundled Chromium |
+| Production UI Main Bundle | **`211.93 kB`** (`53.08 kB` gzip) | Chromium 109 / Edge 109 compatible build with split vendor chunks (`vendor-react`, `vendor-motion`, `vendor-icons`) |
+| Automated Test Suite | **`379` passing** | `193` Rust (verified on both `x64` &amp; `x86`) + `171` Vitest + `15` Playwright, `0` Clippy warnings (`-D warnings`) |
 
 ---
 
@@ -148,12 +149,12 @@ Measured via `scripts/benchmark-throughput.ps1` against the local deterministic 
 | Capability | Fluxa | Typical Electron / Web-Wrapper DMs | Typical Legacy / GPL Desktop DMs |
 |---|---|---|---|
 | **Engine & UI Stack** | Rust + Tauri 2 + React (native WebView2, Windows 7 SP1&ndash;11 `x64`/`x86`) | Node.js / Electron + bundled Chromium (often Win10+ only) | Closed-source Win32 or Java/Qt |
-| **Installer Footprint** | **`9.69 MiB` (`x64`) / `8.20 MiB` (`x86`)** | 70–150+ MiB | 10–60 MiB |
+| **Installer Footprint** | **`9.70 MiB` (`x64`) / `8.26 MiB` (`x86`)** | 70–150+ MiB | 10–60 MiB |
 | **Offline & Zero Telemetry** | 100% offline-first, zero telemetry, zero ads | Often ships analytics or auto-updaters | Varies; many require paid licenses or show nag screens |
 | **License / GPL-Free** | MIT License — strictly GPL/LGPL/AGPL-free (permissive MIT/Apache-2.0 deps) | Often GPLv3 / AGPLv3 | Often proprietary or GPLv2/v3 |
 | **HLS/DASH + `yt-dlp` + Torrents** | Native HLS/DASH, `yt-dlp`/`ffmpeg` sidecars &amp; Apache-2.0 `librqbit` | Usually relies on `aria2` (GPLv2) or partial support | Often HTTP-only or missing BitTorrent / adaptive streams |
 | **True Portable Mode** | `portable.flag` isolates SQLite, temp, WebView2 &amp; native host in `.\data\` | Often leaks AppData/Electron cache | Often writes to Registry / `%APPDATA%` |
-| **Firefox Native Messaging** | Built-in `fluxa-host.exe` over owner-only Named Pipe DACL + PSL SameSite cookies | Often uses localhost HTTP ports exposed to all local processes | Varies; often requires separate paid/proprietary extensions |
+| **Multi-Browser Native Messaging** | Built-in `fluxa-host.exe` over owner-only Named Pipe DACL for Firefox/LibreWolf (MV2) &amp; Chrome/Edge/Brave/Opera/Vivaldi (MV3) | Often uses localhost HTTP ports exposed to all local processes | Varies; often requires separate paid/proprietary extensions |
 
 ---
 
@@ -161,7 +162,7 @@ Measured via `scripts/benchmark-throughput.ps1` against the local deterministic 
 
 ```mermaid
 flowchart LR
-    EXT["Firefox MV2 Extension<br/>(Auto-Capture &amp; Media Sniffer)"] -->|"Native Messaging (stdio)"| HOST["fluxa-host.exe<br/>(Owner-only Named Pipe)"]
+    EXT["Firefox/Gecko MV2 &amp; Chromium MV3<br/>(Chrome, Edge, Brave, Opera, Vivaldi)"] -->|"Native Messaging (stdio)"| HOST["fluxa-host.exe<br/>(Owner-only Named Pipe)"]
     HOST -->|"\\.\pipe\fluxa-core-ipc"| CORE["fluxa-core<br/>(SQLite WAL + DPAPI + Queues)"]
     UI["Tauri 2 + React UI<br/>(Virtualized 60 FPS List)"] <-->|"CoreCommand / CoreEvent"| CORE
     CORE --> ENG["fluxa-engine<br/>(Segmented HTTP/HTTPS &amp; FTP)"]
@@ -173,26 +174,30 @@ flowchart LR
 
 ## Guides & Reference
 
-<details id="firefox-extension--portable-setup">
-<summary><strong>Firefox Extension &amp; Portable Setup</strong></summary>
+<details id="browser-extensions--portable-setup">
+<summary><strong>Browser Extensions (All Browsers) &amp; Portable Setup</strong></summary>
 
 <br />
 
 ### Windows Installer (NSIS)
-Run `Fluxa_1.1.0_x64-setup.exe` (64-bit) or `Fluxa_1.1.0_x86-setup.exe` (32-bit). It installs `fluxa.exe` and the matching `fluxa-host.exe` per-user (no admin prompt), writes the UTF-8-without-BOM native messaging manifest to `%APPDATA%\Fluxa\native-messaging\com.fluxa.host.json`, registers `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host`, checks for WebView2 Runtime (auto-downloading via built-in `curl.exe` on Windows 10/11 or guiding Windows 7/8.1 users to WebView2 `v109.0.1518.140`), and on interactive fresh installs offers a 1-click prompt to install the official add-on from Mozilla Add-ons when Firefox is detected. Uninstalling removes host and protocol registrations cleanly.
+Run `Fluxa_1.2.0_x64-setup.exe` (64-bit) or `Fluxa_1.2.0_x86-setup.exe` (32-bit). It installs `fluxa.exe` and the matching `fluxa-host.exe` per-user (no admin prompt), writes both UTF-8-without-BOM native messaging manifests (`com.fluxa.host.json` for Gecko &amp; `com.fluxa.host.chromium.json` for Chromium) to `%APPDATA%\Fluxa\native-messaging\`, registers all 7 per-user `HKCU` browser keys (Mozilla/Firefox, LibreWolf, Chrome/Opera/Arc, Microsoft Edge, Brave, Vivaldi, Chromium), checks for WebView2 Runtime, and on interactive fresh installs offers a 1-click prompt to install the official Firefox add-on when Firefox is detected. Uninstalling removes all browser host and protocol registrations cleanly.
 
 ### Portable Mode (`portable.flag`)
-Extract `Fluxa-1.1.0-win64-portable.zip` (or `win32` for 32-bit Windows) anywhere (including a USB drive) and launch `fluxa.exe`. Because `portable.flag` sits beside `fluxa.exe`, Fluxa stores `fluxa.db`, `logs/`, `temp/`, `torrents/`, `cookies-tmp/`, and WebView2 data under `.\data\`.
+Extract `Fluxa-1.2.0-win64-portable.zip` (or `win32` for 32-bit Windows) anywhere (including a USB drive) and launch `fluxa.exe`. Because `portable.flag` sits beside `fluxa.exe`, Fluxa stores `fluxa.db`, `logs/`, `temp/`, `torrents/`, `cookies-tmp/`, and WebView2 data under `.\data\`.
 
-To register the Firefox native messaging host for a portable copy (compatible with **PowerShell 2.0+** on Windows 7 SP1 through Windows 11; writes `.\data\native-messaging\com.fluxa.host.json` when `portable.flag` is present):
+To register the Native Messaging host for **all browsers** from a portable copy (compatible with **PowerShell 2.0+** on Windows 7 SP1 through Windows 11):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1
+powershell -ExecutionPolicy Bypass -File .\install-browser-hosts.ps1
 ```
 
-### Loading the Firefox MV2 Extension
-- **Recommended (Mozilla Add-ons / AMO):** Install the official signed extension in one click from [**Firefox Add-ons (`fluxa-integration`)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/), via the interactive Windows installer prompt, or from **Settings &rarr; Browser Integration &rarr; Install Firefox Extension (AMO)**. Supports **Firefox 115 ESR** on Windows 7/8.1 as well as current Firefox releases.
-- **Direct Release Archive / Temporary Testing:** Download [`fluxa-firefox-ext-1.1.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.1.0.xpi) or open `about:debugging#/runtime/this-firefox` &rarr; **Load Temporary Add-on…** &rarr; select `extension/firefox/manifest.json`.
+### Installing Browser Extensions
+- **Firefox, Firefox 115 ESR, LibreWolf, Waterfox, Floorp &amp; Zen (MV2):** Install the official signed extension in one click from [**Firefox Add-ons (`fluxa-integration`)**](https://addons.mozilla.org/firefox/addon/fluxa-integration/), via the interactive Windows installer prompt, or from **Settings &rarr; Browser Integration &rarr; Install Firefox Extension (AMO)**. Direct archive: [`fluxa-firefox-ext-1.2.0.xpi`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.2.0.xpi).
+- **Google Chrome, Microsoft Edge, Brave, Opera / Opera GX, Vivaldi, Chromium, Arc &amp; Supermium (MV3):**
+  1. Download and extract [`fluxa-chromium-ext-1.2.0.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-chromium-ext-1.2.0.zip).
+  2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `opera://extensions`, `vivaldi://extensions`), enable **Developer mode**, and click **Load unpacked** &rarr; select the extracted folder.
+  3. It connects automatically via Fluxa's deterministic Extension ID (`elfekgpegmoilplfnlbhonoieollpbcc`) with zero manual setup.
+  4. *(For Chrome Web Store / Edge Add-ons / Opera Add-ons store submissions, use [`fluxa-chromium-store-1.2.0.zip`](https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-chromium-store-1.2.0.zip) — clean manifest without the unpacked `"key"` field — and authorize any store-assigned ID in **Settings &rarr; Browser Integration**).*
 
 </details>
 
@@ -258,11 +263,11 @@ powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Arch all
 | Media Sidecars &amp; Streams | `crates/fluxa-media` | `yt-dlp` / `ffmpeg` probing &amp; Job-Object supervision, native HLS &amp; DASH downloaders |
 | BitTorrent Engine | `crates/fluxa-torrent` | Apache-2.0 `librqbit` session management, magnet &amp; `.torrent` ingestion |
 | Core Orchestrator | `crates/fluxa-core` | SQLite WAL DB, DPAPI encryption, queues, scheduler, Site Grabber, Named Pipe server |
-| Native Messaging Host | `crates/fluxa-host` | Firefox stdio &harr; owner-only Windows Named Pipe bridge (`fluxa-host.exe`) |
+| Native Messaging Host | `crates/fluxa-host` | Multi-browser stdio &harr; owner-only Windows Named Pipe bridge (`fluxa-host.exe` for Gecko &amp; Chromium) |
 | Local Test Harness | `crates/fluxa-testserver` | Deterministic offline HTTP/range/HLS/flaky/throttled test server |
 | Tauri 2 Desktop Shell | `src-tauri` | Native Windows shell, Mica vibrancy, system tray, native folder picker, NSIS hooks |
 | React / TypeScript UI | `ui/` | Virtualized 60 FPS list (`@tanstack/react-virtual`), Zustand store, Tailwind themes |
-| Firefox Extension | `extension/firefox` | Manifest V2 WebExtension (zero bundler, zero ES module syntax, zero BOM) |
+| Browser Extensions | `extension/firefox`, `extension/chromium` | Firefox/Gecko MV2 &amp; Chromium MV3 (Chrome, Edge, Brave, Opera, Vivaldi) sharing a universal core |
 
 </details>
 

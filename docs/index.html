@@ -4,19 +4,19 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Fluxa — Fast, Offline-First Windows 7–11 Download Manager</title>
-  <meta name="description" content="Fast, offline-first Windows 7 SP1 to Windows 11 (x64 &amp; x86) download manager built with Rust, Tauri 2 &amp; React — strictly GPL-free. Multi-segment HTTP/HTTPS, HLS/DASH, yt-dlp, Apache-2.0 BitTorrent, and Firefox MV2 integration." />
+  <meta name="description" content="Fast, offline-first Windows 7 SP1 to Windows 11 (x64 &amp; x86) download manager built with Rust, Tauri 2 &amp; React — strictly GPL-free. Multi-segment HTTP/HTTPS, HLS/DASH, yt-dlp, Apache-2.0 BitTorrent, and Firefox, Chrome, Edge, Brave, Opera &amp; Vivaldi extensions." />
   <meta name="theme-color" content="#0B0D14" id="meta-theme-color" />
   <link rel="canonical" href="https://stjami.github.io/fluxa/" />
   <link rel="icon" type="image/png" href="assets/logo.png" />
   <link rel="apple-touch-icon" href="assets/logo.png" />
   <meta property="og:title" content="Fluxa — Fast, Offline-First Windows 7–11 Download Manager" />
-  <meta property="og:description" content="Built with Rust, Tauri 2 &amp; React for Windows 7 SP1–11 (x64 &amp; x86) — strictly GPL-free. 7.36x segmented speedup, 9.69 MiB x64 / 8.20 MiB x86 installer, zero telemetry." />
+  <meta property="og:description" content="Built with Rust, Tauri 2 &amp; React for Windows 7 SP1–11 (x64 &amp; x86) — strictly GPL-free. 7.36x segmented speedup, 9.70 MiB x64 / 8.26 MiB x86 installer, all major browsers supported." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://stjami.github.io/fluxa/" />
   <meta property="og:image" content="https://stjami.github.io/fluxa/assets/hero-dark.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Fluxa — Fast, Offline-First Windows 7–11 Download Manager" />
-  <meta name="twitter:description" content="Built with Rust, Tauri 2 &amp; React for Windows 7 SP1–11 (x64 &amp; x86) — strictly GPL-free. 7.36x segmented speedup, 9.69 MiB x64 / 8.20 MiB x86 installer, zero telemetry." />
+  <meta name="twitter:description" content="Built with Rust, Tauri 2 &amp; React for Windows 7 SP1–11 (x64 &amp; x86) — strictly GPL-free. 7.36x segmented speedup, 9.70 MiB x64 / 8.26 MiB x86 installer, all major browsers supported." />
   <meta name="twitter:image" content="https://stjami.github.io/fluxa/assets/hero-dark.png" />
   <script>
     (function () {
@@ -860,7 +860,7 @@
       <a class="brand" href="#main-content" aria-label="Fluxa home">
         <img src="assets/logo.png" alt="Fluxa logo" width="30" height="30" />
         <span>Fluxa</span>
-        <span class="version-pill">v1.1.0</span>
+        <span class="version-pill">v1.2.0</span>
       </a>
       <nav class="header-nav" aria-label="Primary">
         <a class="nav-link nav-hide-mobile" href="#benchmarks">Benchmarks</a>
@@ -894,23 +894,24 @@
           </p>
 
           <div class="cta-row">
-            <a class="btn-primary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.1.0_x64-setup.exe">
+            <a class="btn-primary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.2.0_x64-setup.exe">
               <span>Download Windows x64 Installer</span>
-              <span class="btn-size">9.69 MiB</span>
+              <span class="btn-size">9.70 MiB</span>
             </a>
-            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.1.0_x86-setup.exe">
+            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.2.0_x86-setup.exe">
               <span>32-bit x86 Installer</span>
-              <span class="btn-size">8.20 MiB</span>
+              <span class="btn-size">8.26 MiB</span>
             </a>
-            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.1.0-win64-portable.zip">
+            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.2.0-win64-portable.zip">
               <span>Portable ZIP (x64)</span>
-              <span class="btn-size">13.66 MiB</span>
+              <span class="btn-size">13.68 MiB</span>
             </a>
             <a class="btn-secondary" href="https://addons.mozilla.org/firefox/addon/fluxa-integration/" rel="noopener">
-              <span>Firefox Add-ons (AMO)</span>
+              <span>Firefox Add-ons</span>
             </a>
-            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa" rel="noopener">
-              <span>GitHub Repo</span>
+            <a class="btn-secondary" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-chromium-ext-1.2.0.zip">
+              <span>Chrome / Edge / Brave MV3</span>
+              <span class="btn-size">44 KiB</span>
             </a>
           </div>
 
@@ -1006,14 +1007,14 @@
             <div class="metric-detail">0 dropped frames across 5 Playwright passes with 20 active downloads, 4-segment canvases, and 8 Hz diffs.</div>
           </div>
           <div class="metric-cell">
-            <div class="metric-value">9.69 MiB</div>
-            <div class="metric-label">Native NSIS installer (8.20 MiB x86)</div>
+            <div class="metric-value">9.70 MiB</div>
+            <div class="metric-label">Native NSIS installer (8.26 MiB x86)</div>
             <div class="metric-detail">Built on Tauri 2 and system WebView2 with static CRT (+crt-static) and zero bundled Chromium.</div>
           </div>
           <div class="metric-cell">
-            <div class="metric-value" id="metric-tests">371</div>
+            <div class="metric-value" id="metric-tests">379</div>
             <div class="metric-label">Automated tests passing</div>
-            <div class="metric-detail">192 Rust tests (verified on x64 &amp; x86), 164 Vitest UI &amp; extension tests, 15 Playwright E2E + axe-core checks, and 0 Clippy warnings.</div>
+            <div class="metric-detail">193 Rust tests (verified on x64 &amp; x86), 171 Vitest UI &amp; multi-browser extension tests, 15 Playwright E2E checks, and 0 Clippy warnings.</div>
           </div>
         </div>
 
@@ -1110,7 +1111,7 @@
             </div>
             <h3>Hardened Security &amp; Privacy</h3>
             <p>
-              Stored cookies and credentials are encrypted with Windows DPAPI. The Firefox MV2 extension communicates through <code>fluxa-host.exe</code> over an owner-only Named Pipe DACL with public-suffix-aware SameSite cookie isolation, zero telemetry, and 100% GPL-free dependencies.
+              Stored cookies and credentials are encrypted with Windows DPAPI. Both the Firefox/Gecko MV2 and Chromium MV3 (Chrome, Edge, Brave, Opera, Vivaldi) extensions communicate through <code>fluxa-host.exe</code> over an owner-only Named Pipe DACL with public-suffix-aware SameSite cookie isolation, zero telemetry, and 100% GPL-free dependencies.
             </p>
             <ul class="feature-list">
               <li>Windows DPAPI</li>
@@ -1127,44 +1128,45 @@
     <section class="download-band" id="download">
       <div class="container">
         <div class="section-head">
-          <h2>Download Fluxa v1.1.0</h2>
-          <p>Supports Windows 7 SP1 through Windows 11 (64-bit x64 &amp; 32-bit x86). Windows 7/8.1 requires <a href="https://www.catalog.update.microsoft.com/Search.aspx?q=109.0.1518.140" rel="noopener" style="text-decoration:underline;text-underline-offset:3px;">WebView2 Runtime v109.0.1518.140</a>; no VC++ Redistributable required.</p>
+          <h2>Download Fluxa v1.2.0</h2>
+          <p>Supports Windows 7 SP1 through Windows 11 (64-bit x64 &amp; 32-bit x86) and all major browsers. Windows 7/8.1 requires <a href="https://www.catalog.update.microsoft.com/Search.aspx?q=109.0.1518.140" rel="noopener" style="text-decoration:underline;text-underline-offset:3px;">WebView2 Runtime v109.0.1518.140</a>; no VC++ Redistributable required.</p>
         </div>
 
         <div class="download-grid">
           <div class="dl-card recommended">
             <div>
               <h3>Windows 7&ndash;11 Installer</h3>
-              <p class="dl-file">Fluxa_1.1.0_x64-setup.exe (9.69 MiB) &middot; x86 (8.20 MiB)</p>
-              <p>Per-user NSIS installer with no UAC prompt. Installs <code>fluxa.exe</code> and auto-registers target-matched <code>fluxa-host.exe</code> for Firefox.</p>
+              <p class="dl-file">Fluxa_1.2.0_x64-setup.exe (9.70 MiB) &middot; x86 (8.26 MiB)</p>
+              <p>Per-user NSIS installer with no UAC prompt. Installs <code>fluxa.exe</code> and auto-registers <code>fluxa-host.exe</code> for Firefox, LibreWolf, Chrome, Edge, Brave, Opera &amp; Vivaldi.</p>
             </div>
             <div class="dl-actions">
-              <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.1.0_x64-setup.exe">Download x64 Installer (9.69 MiB)</a>
-              <a class="dl-action-subtle" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.1.0_x86-setup.exe">Download 32-bit x86 Installer (8.20 MiB)</a>
+              <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.2.0_x64-setup.exe">Download x64 Installer (9.70 MiB)</a>
+              <a class="dl-action-subtle" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa_1.2.0_x86-setup.exe">Download 32-bit x86 Installer (8.26 MiB)</a>
             </div>
           </div>
 
           <div class="dl-card">
             <div>
               <h3>Portable ZIP</h3>
-              <p class="dl-file">Fluxa-1.1.0-win64-portable.zip (13.66 MiB) &middot; win32 (11.67 MiB)</p>
-              <p>Ships with <code>portable.flag</code> and a PowerShell 2.0+ host script so SQLite, temp files, WebView2 data, and native-host config stay inside <code>.\data\</code>.</p>
+              <p class="dl-file">Fluxa-1.2.0-win64-portable.zip (13.68 MiB) &middot; win32 (11.68 MiB)</p>
+              <p>Ships with <code>portable.flag</code> and a PowerShell 2.0+ multi-browser host script so SQLite, temp files, WebView2 data, and native-host config stay inside <code>.\data\</code>.</p>
             </div>
             <div class="dl-actions">
-              <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.1.0-win64-portable.zip">Download x64 Portable ZIP (13.66 MiB)</a>
-              <a class="dl-action-subtle" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.1.0-win32-portable.zip">Download 32-bit x86 Portable ZIP (11.67 MiB)</a>
+              <a class="dl-action" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.2.0-win64-portable.zip">Download x64 Portable ZIP (13.68 MiB)</a>
+              <a class="dl-action-subtle" href="https://github.com/STJAMI/fluxa/releases/latest/download/Fluxa-1.2.0-win32-portable.zip">Download 32-bit x86 Portable ZIP (11.68 MiB)</a>
             </div>
           </div>
 
           <div class="dl-card">
             <div>
-              <h3>Firefox MV2 Extension</h3>
-              <p class="dl-file">Official AMO listing &middot; fluxa-firefox-ext-1.1.0.xpi (42 KiB)</p>
-              <p>Install the signed add-on from Mozilla Add-ons (supports Firefox 115 ESR on Windows 7/8.1 &amp; current Firefox) or download the release <code>.xpi</code>.</p>
+              <h3>Browser Extensions (All Browsers)</h3>
+              <p class="dl-file">Firefox/Gecko MV2 &middot; Chrome/Edge/Brave/Opera/Vivaldi MV3 (44 KiB)</p>
+              <p>Install the signed Firefox/LibreWolf add-on from Mozilla Add-ons, or extract the Chromium MV3 ZIP for Chrome, Edge, Brave, Opera, Vivaldi, Arc &amp; Supermium.</p>
             </div>
             <div class="dl-actions">
-              <a class="dl-action" href="https://addons.mozilla.org/firefox/addon/fluxa-integration/" rel="noopener">Install from Firefox Add-ons (AMO)</a>
-              <a class="dl-action-subtle" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.1.0.xpi">Direct GitHub Release .xpi (42 KiB)</a>
+              <a class="dl-action" href="https://addons.mozilla.org/firefox/addon/fluxa-integration/" rel="noopener">Firefox / LibreWolf (AMO)</a>
+              <a class="dl-action-subtle" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-chromium-ext-1.2.0.zip">Chrome / Edge / Brave / Opera / Vivaldi MV3 (.zip)</a>
+              <a class="dl-action-subtle" href="https://github.com/STJAMI/fluxa/releases/latest/download/fluxa-firefox-ext-1.2.0.xpi">Direct Firefox Release .xpi (44 KiB)</a>
             </div>
           </div>
         </div>
@@ -1174,7 +1176,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Fluxa v1.1.0 &mdash; Offline-first Windows 7 SP1 &ndash; Windows 11 download manager (x64 &amp; x86). Strictly GPL/LGPL/AGPL-free.</span>
+      <span>Fluxa v1.2.0 &mdash; Offline-first Windows 7 SP1 &ndash; Windows 11 download manager (x64 &amp; x86). Strictly GPL/LGPL/AGPL-free.</span>
       <nav class="footer-links" aria-label="Footer">
         <a href="https://github.com/STJAMI/fluxa" rel="noopener">GitHub</a>
         <a href="https://github.com/STJAMI/fluxa/releases/latest" rel="noopener">Releases</a>

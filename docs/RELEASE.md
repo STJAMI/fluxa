@@ -66,18 +66,21 @@ powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Arch all
    - Runs `cargo tauri build --target <triple>` and asserts the generated `installer.nsi` embeds exactly one target-matched `fluxa-host-<triple>.exe` entry.
    - Rebuilds unpatched `fluxa.exe` (without the NSIS bundle marker) and calls `scripts/build-portable.ps1 -Arch <x64|x86> -SkipBuild`.
    - Audits **every** `fluxa.exe` and `fluxa-host.exe` (including binaries extracted back out of each Portable ZIP) for exact PE machine type (`0x8664` / `0x014c`), subsystem (`2` GUI / `3` Console), PE subsystem version **`<= 6.01`** (Windows 7), zero `api-ms-win-*` / `ucrtbase` / `vcruntime` dynamic CRT imports, and zero Win8+ API imports (`WaitOnAddress`, `ProcessPrng`, `combase.dll`, etc.).
-3. Packages `dist/fluxa-firefox-ext-<version>.xpi` via `scripts/package-firefox-ext.ps1`.
-4. Generates LF-only UTF-8-without-BOM `dist/SHA256SUMS.txt` covering all 5 release artifacts:
+3. Packages `dist/fluxa-firefox-ext-<version>.xpi` via `scripts/package-firefox-ext.ps1` AND both Chromium MV3 ZIPs (`dist/fluxa-chromium-ext-<version>.zip` for Load Unpacked + `dist/fluxa-chromium-store-<version>.zip` for Chrome Web Store / Edge Add-ons / Opera Add-ons) via `scripts/package-chromium-ext.ps1`.
+4. Generates LF-only UTF-8-without-BOM `dist/SHA256SUMS.txt` covering all 7 release artifacts:
    - `dist/Fluxa_<version>_x64-setup.exe`
    - `dist/Fluxa-<version>-win64-portable.zip`
    - `dist/Fluxa_<version>_x86-setup.exe`
    - `dist/Fluxa-<version>-win32-portable.zip`
    - `dist/fluxa-firefox-ext-<version>.xpi`
+   - `dist/fluxa-chromium-ext-<version>.zip`
+   - `dist/fluxa-chromium-store-<version>.zip`
 
 ### Individual Artifact Commands
 - Single architecture release: `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Arch x64` (or `-Arch x86`)
 - Portable ZIP only: `powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -Arch all`
 - Firefox MV2 `.xpi` only: `powershell -ExecutionPolicy Bypass -File scripts/package-firefox-ext.ps1`
+- Chromium MV3 `.zip`s only: `powershell -ExecutionPolicy Bypass -File scripts/package-chromium-ext.ps1`
 
 ---
 
@@ -99,13 +102,8 @@ For manual Windows 7 SP1 (`x64` / `x86`) VM verification:
 
 ---
 
-## 4. Firefox Extension Signing (AMO)
+## 4. Browser Extension Store Submissions (AMO, Chrome Web Store, Edge Add-ons &amp; Opera Add-ons)
 
-Standard Firefox release builds require `.xpi` packages to be signed by Mozilla Add-ons (AMO):
-
-1. Create or log into a developer account at <https://addons.mozilla.org/developers/>.
-2. Choose **Submit a New Add-on**:
-   - Select **On this site** for public listing, or **On your own** for self-distributed (unlisted) signed `.xpi` releases.
-3. Upload `dist/fluxa-firefox-ext-1.1.0.xpi` (Gecko ID: `fluxa-extension@fluxa.app`, `strict_min_version: 109.0`).
-4. Because `extension/firefox/` contains no minified or bundled JavaScript, no separate source-code archive is required for AMO review.
-5. Download the signed `.xpi` from AMO and attach it alongside `Fluxa_1.1.0_x64-setup.exe`, `Fluxa_1.1.0_x86-setup.exe`, `Fluxa-1.1.0-win64-portable.zip`, `Fluxa-1.1.0-win32-portable.zip`, and `SHA256SUMS.txt` on the GitHub Release.
+1. **Firefox / Mozilla Add-ons (AMO)**: Upload `dist/fluxa-firefox-ext-1.2.0.xpi` (Gecko ID: `fluxa-extension@fluxa.app`, `strict_min_version: 109.0`, raw unminified source — select **No** for source-code submission).
+2. **Chrome Web Store / Microsoft Edge Add-ons / Opera Add-ons**: Upload `dist/fluxa-chromium-store-1.2.0.zip` (Manifest V3, `minimum_chrome_version: 109`, unpacked `"key"` stripped, raw unminified source). Once assigned a store Extension ID, add it under **Settings &rarr; Browser Integration &rarr; Additional Store / Custom Chromium Extension IDs** (or pass `--chromium-id <id>` to `fluxa-host.exe --register-native-host`).
+3. Attach all 7 verified artifacts and `SHA256SUMS.txt` to the GitHub Release.
