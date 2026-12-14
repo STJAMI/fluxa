@@ -31,6 +31,7 @@ export const BRAND = {
   BACKUP_EXTENSION: "${extractConst('BACKUP_EXTENSION')}",
   NATIVE_HOST_NAME: "${extractConst('NATIVE_HOST_NAME')}",
   EXTENSION_ID: "${extractConst('EXTENSION_ID')}",
+  CHROMIUM_EXTENSION_ID: "${extractConst('CHROMIUM_EXTENSION_ID')}",
 } as const;
 
 export const APP_NAME = BRAND.APP_NAME;
@@ -42,6 +43,7 @@ export const PART_EXTENSION = BRAND.PART_EXTENSION;
 export const BACKUP_EXTENSION = BRAND.BACKUP_EXTENSION;
 export const NATIVE_HOST_NAME = BRAND.NATIVE_HOST_NAME;
 export const EXTENSION_ID = BRAND.EXTENSION_ID;
+export const CHROMIUM_EXTENSION_ID = BRAND.CHROMIUM_EXTENSION_ID;
 `;
 
 const libDir = path.join(ROOT, 'src/lib');
@@ -315,6 +317,12 @@ export interface NativeHostStatus {
   host_exe_path: string;
   host_exists: boolean;
   valid: boolean;
+  chromium_manifest_path?: string | null;
+  chromium_registered?: boolean;
+  chromium_valid?: boolean;
+  chromium_extension_id?: string | null;
+  extra_chromium_extension_ids?: string[];
+  registered_browsers?: string[];
 }
 
 export interface DownloadItem {
@@ -548,6 +556,7 @@ export type CoreCommandMap = {
   log_client_error: { payload: { message: string; stack?: string }; result: { ok: boolean } };
   get_native_host_status: { payload?: never; result: NativeHostStatus };
   install_firefox_native_host: { payload?: never; result: NativeHostStatus };
+  set_extra_chromium_extension_ids: { payload: { ids: string[] }; result: NativeHostStatus };
   get_sidecar_status: { payload?: never; result: SidecarsStatus };
   get_stats: { payload?: never; result: DownloadStatsSummary };
   probe_media_url: {

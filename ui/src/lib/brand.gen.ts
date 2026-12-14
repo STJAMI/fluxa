@@ -9,6 +9,7 @@ export const BRAND = {
   BACKUP_EXTENSION: ".fluxabak",
   NATIVE_HOST_NAME: "com.fluxa.host",
   EXTENSION_ID: "fluxa-extension@fluxa.app",
+  CHROMIUM_EXTENSION_ID: "elfekgpegmoilplfnlbhonoieollpbcc",
 } as const;
 
 export const APP_NAME = BRAND.APP_NAME;
@@ -20,3 +21,4 @@ export const PART_EXTENSION = BRAND.PART_EXTENSION;
 export const BACKUP_EXTENSION = BRAND.BACKUP_EXTENSION;
 export const NATIVE_HOST_NAME = BRAND.NATIVE_HOST_NAME;
 export const EXTENSION_ID = BRAND.EXTENSION_ID;
+export const CHROMIUM_EXTENSION_ID = BRAND.CHROMIUM_EXTENSION_ID;

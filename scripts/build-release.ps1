@@ -287,6 +287,13 @@ if (-not $SkipXpi) {
     powershell -ExecutionPolicy Bypass -File (Join-Path $scriptDir "package-firefox-ext.ps1")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $producedFiles += (Join-Path $distDir "fluxa-firefox-ext-$Version.xpi")
+
+    Write-Host ""
+    Write-Host "==> Packaging Chromium MV3 extension ZIPs (Load-Unpacked & Store-Ready)..."
+    powershell -ExecutionPolicy Bypass -File (Join-Path $scriptDir "package-chromium-ext.ps1")
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $producedFiles += (Join-Path $distDir "fluxa-chromium-ext-$Version.zip")
+    $producedFiles += (Join-Path $distDir "fluxa-chromium-store-$Version.zip")
 }
 
 # Generate LF-only UTF-8-without-BOM SHA256SUMS.txt

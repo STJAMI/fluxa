@@ -1,5 +1,6 @@
 ; Fluxa Download Manager — Tauri 2 NSIS Installer Hooks (Windows 7 SP1 – Windows 11, x64 & x86)
-; - Registers/unregisters the Firefox Native Messaging host (UTF-8 without BOM) via
+; - Registers/unregisters Gecko (Firefox, LibreWolf) & Chromium (Chrome, Edge, Brave, Opera,
+;   Vivaldi, Chromium) Native Messaging hosts (UTF-8 without BOM) via
 ;   `fluxa-host.exe --register-native-host` / `--unregister-native-host`.
 ; - Registers/unregisters the per-user `fluxa://` custom URI protocol handler under
 ;   HKCU\Software\Classes\fluxa.
@@ -140,9 +141,17 @@
       Pop $0
     ${EndIf}
     DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.fluxa.host"
+    DeleteRegKey HKCU "Software\LibreWolf\NativeMessagingHosts\com.fluxa.host"
+    DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.fluxa.host"
+    DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.fluxa.host"
+    DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.fluxa.host"
+    DeleteRegKey HKCU "Software\Vivaldi\NativeMessagingHosts\com.fluxa.host"
+    DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.fluxa.host"
     DeleteRegKey HKCU "Software\Classes\fluxa"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Fluxa"
     Delete "$APPDATA\Fluxa\native-messaging\com.fluxa.host.json"
+    Delete "$APPDATA\Fluxa\native-messaging\com.fluxa.host.chromium.json"
+    Delete "$APPDATA\Fluxa\native-messaging\chromium-extra-ids.json"
     RMDir "$APPDATA\Fluxa\native-messaging"
     ${If} $DeleteAppDataCheckboxState = 1
       RMDir /r "$APPDATA\Fluxa"

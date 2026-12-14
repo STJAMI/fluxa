@@ -126,16 +126,18 @@ describe('SettingsModal', () => {
       fireEvent.click(browserNav);
     });
 
-    // 2. Renders section heading
-    expect(screen.getByText(/Browser Integration \(Firefox\)/i)).toBeInTheDocument();
+    // 2. Renders section heading (Firefox + Chromium browsers)
+    expect(screen.getByText(/Browser Integration \(Firefox, Chrome, Edge, Brave, Opera & Vivaldi\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Native Messaging Bridge/i)).toBeInTheDocument();
 
     // 3. Displays status badge and paths
     expect(await screen.findByText(/Installed & Registered/i)).toBeInTheDocument();
     expect(await screen.findByText(mockStatus.host_exe_path)).toBeInTheDocument();
 
-    // 4. Instructions for Firefox about:debugging
+    // 4. Instructions for Firefox about:debugging and Chromium MV3 browsers
     expect(screen.getByText(/about:debugging/i)).toBeInTheDocument();
+    expect(screen.getByText(/chrome:\/\/extensions/i)).toBeInTheDocument();
+    expect(screen.getByText(/elfekgpegmoilplfnlbhonoieollpbcc/i)).toBeInTheDocument();
 
     // 5. Install / Repair button triggers command
     const installBtn = screen.getByRole('button', { name: /Install \/ Repair Bridge/i });
@@ -177,6 +179,54 @@ describe('SettingsModal', () => {
     );
 
     openSpy.mockRestore();
+    dispatchSpy.mockRestore();
+  });
+
+  it('authorizes extra Chromium store extension IDs from Browser Integration settings', async () => {
+    const storeId = 'bcdefghijklmnopabcdefghijklmnopa';
+    const dispatchSpy = vi.spyOn(coreClient, 'dispatch').mockImplementation(async (cmd, payload: any) => {
+      if (cmd === 'get_native_host_status') {
+        return {
+          registered: true,
+          manifest_path: 'C:\\Users\\user\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.json',
+          host_exe_path: 'C:\\dev\\fluxa\\target\\release\\fluxa-host.exe',
+          host_exists: true,
+          valid: true,
+          chromium_manifest_path: 'C:\\Users\\user\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.chromium.json',
+          chromium_registered: true,
+          chromium_valid: true,
+          chromium_extension_id: 'elfekgpegmoilplfnlbhonoieollpbcc',
+          extra_chromium_extension_ids: [],
+        } as any;
+      }
+      if (cmd === 'set_extra_chromium_extension_ids') {
+        return {
+          registered: true,
+          manifest_path: 'C:\\Users\\user\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.json',
+          host_exe_path: 'C:\\dev\\fluxa\\target\\release\\fluxa-host.exe',
+          host_exists: true,
+          valid: true,
+          chromium_registered: true,
+          chromium_valid: true,
+          chromium_extension_id: 'elfekgpegmoilplfnlbhonoieollpbcc',
+          extra_chromium_extension_ids: payload?.ids || [],
+        } as any;
+      }
+      return { ok: true } as any;
+    });
+
+    render(<SettingsModal />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Browser Integration/i }));
+    });
+
+    const idInput = await screen.findByLabelText(/Additional Store \/ Custom Chromium Extension IDs/i);
+    fireEvent.change(idInput, { target: { value: storeId } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Authorize IDs/i }));
+    });
+
+    expect(dispatchSpy).toHaveBeenCalledWith('set_extra_chromium_extension_ids', { ids: [storeId] });
     dispatchSpy.mockRestore();
   });
 

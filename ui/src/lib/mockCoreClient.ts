@@ -1093,6 +1093,42 @@ export class MockCoreClient implements CoreClient {
         } as CoreCommandMap[K]['result'];
       }
 
+      case 'get_native_host_status':
+      case 'install_firefox_native_host': {
+        return {
+          registered: true,
+          manifest_path: 'C:\\Users\\Demo\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.json',
+          host_exe_path: 'C:\\Users\\Demo\\AppData\\Local\\Fluxa\\fluxa-host.exe',
+          host_exists: true,
+          valid: true,
+          chromium_manifest_path:
+            'C:\\Users\\Demo\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.chromium.json',
+          chromium_registered: true,
+          chromium_valid: true,
+          chromium_extension_id: 'elfekgpegmoilplfnlbhonoieollpbcc',
+          extra_chromium_extension_ids: [],
+          registered_browsers: ['Firefox / Gecko', 'LibreWolf', 'Chrome / Opera / Arc', 'Microsoft Edge', 'Brave', 'Vivaldi', 'Chromium'],
+        } as CoreCommandMap[K]['result'];
+      }
+
+      case 'set_extra_chromium_extension_ids': {
+        const ids = ((payload as { ids?: string[] })?.ids || []).filter(Boolean);
+        return {
+          registered: true,
+          manifest_path: 'C:\\Users\\Demo\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.json',
+          host_exe_path: 'C:\\Users\\Demo\\AppData\\Local\\Fluxa\\fluxa-host.exe',
+          host_exists: true,
+          valid: true,
+          chromium_manifest_path:
+            'C:\\Users\\Demo\\AppData\\Roaming\\Fluxa\\native-messaging\\com.fluxa.host.chromium.json',
+          chromium_registered: true,
+          chromium_valid: true,
+          chromium_extension_id: 'elfekgpegmoilplfnlbhonoieollpbcc',
+          extra_chromium_extension_ids: ids,
+          registered_browsers: ['Firefox / Gecko', 'LibreWolf', 'Chrome / Opera / Arc', 'Microsoft Edge', 'Brave', 'Vivaldi', 'Chromium'],
+        } as CoreCommandMap[K]['result'];
+      }
+
       case 'get_sidecar_status': {
         return {
           yt_dlp: {

@@ -19,7 +19,7 @@ import {
 import { useFluxaStore } from '../../store/useFluxaStore';
 import { coreClient } from '../../lib/coreClient';
 import { AppSettings, ConflictPolicy, NativeHostStatus, SidecarsStatus, ThemeMode } from '../../lib/types.gen';
-import { APP_NAME, APP_VERSION } from '../../lib/brand.gen';
+import { APP_NAME, APP_VERSION, CHROMIUM_EXTENSION_ID } from '../../lib/brand.gen';
 
 const FIREFOX_AMO_URL = 'https://addons.mozilla.org/firefox/addon/fluxa-integration/';
 
@@ -43,6 +43,8 @@ export const SettingsModal: React.FC = () => {
   const [refreshingSidecars, setRefreshingSidecars] = useState(false);
   const [installingHost, setInstallingHost] = useState(false);
   const [hostActionMessage, setHostActionMessage] = useState<string | null>(null);
+  const [extraChromiumIdsInput, setExtraChromiumIdsInput] = useState('');
+  const [savingExtraChromiumIds, setSavingExtraChromiumIds] = useState(false);
   const saveCloseTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   React.useEffect(() => {
@@ -73,7 +75,15 @@ export const SettingsModal: React.FC = () => {
 
   React.useEffect(() => {
     if (activeSection === 'browser' && settingsOpen) {
-      coreClient.dispatch('get_native_host_status').then(setNativeHostStatus).catch(() => {});
+      coreClient
+        .dispatch('get_native_host_status')
+        .then((status) => {
+          setNativeHostStatus(status);
+          if (status?.extra_chromium_extension_ids) {
+            setExtraChromiumIdsInput(status.extra_chromium_extension_ids.join(', '));
+          }
+        })
+        .catch(() => {});
     }
     if (activeSection === 'media' && settingsOpen) {
       coreClient.dispatch('get_sidecar_status').then(setSidecarStatus).catch(() => {});
@@ -692,10 +702,10 @@ export const SettingsModal: React.FC = () => {
               <div className="space-y-4">
                 <div>
                   <h3 className="text-xs font-bold uppercase tracking-wider text-content-muted">
-                    Browser Integration (Firefox)
+                    Browser Integration (Firefox, Chrome, Edge, Brave, Opera &amp; Vivaldi)
                   </h3>
                   <p className="text-xs text-content-secondary mt-1">
-                    Connect Firefox to Fluxa for automatic download capture, context menus, and stream sniffing via WebExtension Native Messaging.
+                    Connect Firefox/Gecko and Chromium browsers to Fluxa for automatic download capture, context menus, and stream sniffing via Native Messaging.
                   </p>
                 </div>
 
@@ -725,17 +735,32 @@ export const SettingsModal: React.FC = () => {
                     </div>
 
                     <div>
-                      <span className="text-content-muted block mb-0.5">Manifest JSON:</span>
+                      <span className="text-content-muted block mb-0.5">Firefox / Gecko Manifest JSON:</span>
                       <span className="font-mono text-[11px] text-content-secondary break-all bg-surface/50 p-1.5 rounded block border border-border">
                         {nativeHostStatus?.manifest_path || 'Not detected'}
                       </span>
                     </div>
 
-                    <div className="flex gap-4 pt-1 text-[11px] text-content-secondary">
+                    {nativeHostStatus?.chromium_manifest_path && (
+                      <div>
+                        <span className="text-content-muted block mb-0.5">Chromium (Chrome / Edge / Brave / Opera / Vivaldi) Manifest JSON:</span>
+                        <span className="font-mono text-[11px] text-content-secondary break-all bg-surface/50 p-1.5 rounded block border border-border">
+                          {nativeHostStatus.chromium_manifest_path}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap gap-4 pt-1 text-[11px] text-content-secondary">
                       <span>
-                        Manifest on disk:{' '}
+                        Firefox / Gecko:{' '}
                         <strong className={nativeHostStatus?.registered ? 'text-emerald-400' : 'text-amber-400'}>
-                          {nativeHostStatus?.registered ? 'Yes' : 'No'}
+                          {nativeHostStatus?.registered ? 'Registered' : 'Not Registered'}
+                        </strong>
+                      </span>
+                      <span>
+                        Chrome / Edge / Brave / Opera / Vivaldi:{' '}
+                        <strong className={nativeHostStatus?.chromium_registered ? 'text-emerald-400' : 'text-amber-400'}>
+                          {nativeHostStatus?.chromium_registered ? 'Registered' : 'Not Registered'}
                         </strong>
                       </span>
                       <span>
@@ -762,7 +787,7 @@ export const SettingsModal: React.FC = () => {
                         try {
                           const res = await coreClient.dispatch('install_firefox_native_host');
                           setNativeHostStatus(res);
-                          setHostActionMessage('Native Messaging Host installed and registered for the current user.');
+                          setHostActionMessage('Native Messaging Bridge installed and registered for Firefox, LibreWolf, Chrome, Edge, Brave, Opera, and Vivaldi.');
                         } catch (err: any) {
                           setHostActionMessage(`Installation error: ${err?.message || err}`);
                         } finally {
@@ -780,9 +805,9 @@ export const SettingsModal: React.FC = () => {
                 <div className="glass-card p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h4 className="text-xs font-semibold text-content-primary">Firefox Extension Setup</h4>
+                      <h4 className="text-xs font-semibold text-content-primary">Firefox &amp; Gecko Browsers (MV2)</h4>
                       <p className="text-[11px] text-content-secondary mt-0.5">
-                        Install the official signed add-on from Mozilla Add-ons (recommended).
+                        Firefox, Firefox 115 ESR (Win7/8.1), LibreWolf, Waterfox, Floorp &amp; Zen &mdash; install the signed add-on from Mozilla Add-ons.
                       </p>
                     </div>
                     <button
@@ -807,9 +832,68 @@ export const SettingsModal: React.FC = () => {
                       <li>Click <strong>"Load Temporary Add-on..."</strong> button.</li>
                       <li>Select the <code className="font-mono text-content-primary">manifest.json</code> inside the <code className="font-mono text-content-primary">extension/firefox/</code> folder.</li>
                     </ol>
-                    <p className="text-[11px] text-content-muted pt-1">
-                      Once loaded, the Fluxa icon appears in the Firefox toolbar, enabling auto-capture, context menus, and video sniffing.
+                  </div>
+                </div>
+
+                <div className="glass-card p-4 space-y-3">
+                  <div>
+                    <h4 className="text-xs font-semibold text-content-primary">
+                      Chrome, Edge, Brave, Opera, Vivaldi &amp; Chromium (MV3)
+                    </h4>
+                    <p className="text-[11px] text-content-secondary mt-0.5">
+                      Download <code className="font-mono text-content-primary">fluxa-chromium-ext-*.zip</code> from GitHub Releases (or use <code className="font-mono text-content-primary">extension/chromium/</code>) &mdash; connects automatically via deterministic Extension ID:
                     </p>
+                    <p className="font-mono text-[11px] text-accent-primary bg-surface/60 px-2 py-1 rounded border border-border mt-1.5 inline-block select-all">
+                      {nativeHostStatus?.chromium_extension_id || CHROMIUM_EXTENSION_ID}
+                    </p>
+                  </div>
+
+                  <ol className="text-xs text-content-secondary space-y-1.5 list-decimal list-inside pt-1 border-t border-border">
+                    <li>
+                      Open <code className="font-mono text-accent-primary bg-surface/80 px-1 py-0.5 rounded">chrome://extensions</code> (or <code className="font-mono text-accent-primary bg-surface/80 px-1 py-0.5 rounded">edge://extensions</code>, <code className="font-mono text-accent-primary bg-surface/80 px-1 py-0.5 rounded">brave://extensions</code>, <code className="font-mono text-accent-primary bg-surface/80 px-1 py-0.5 rounded">opera://extensions</code>, <code className="font-mono text-accent-primary bg-surface/80 px-1 py-0.5 rounded">vivaldi://extensions</code>).
+                    </li>
+                    <li>Enable <strong>Developer mode</strong> in the top corner.</li>
+                    <li>Click <strong>Load unpacked</strong> and select the extracted <code className="font-mono text-content-primary">fluxa-chromium-ext</code> folder.</li>
+                  </ol>
+
+                  <div className="pt-2 border-t border-border space-y-1.5">
+                    <label htmlFor="extra-chromium-ids" className="block text-[11px] font-medium text-content-muted">
+                      Additional Store / Custom Chromium Extension IDs (optional, comma-separated)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        id="extra-chromium-ids"
+                        type="text"
+                        value={extraChromiumIdsInput}
+                        onChange={(e) => setExtraChromiumIdsInput(e.target.value)}
+                        placeholder="32-char a-p ID (e.g. Chrome Web Store / Edge Add-ons ID)"
+                        className="flex-1 glass-input text-xs font-mono"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingExtraChromiumIds}
+                        onClick={async () => {
+                          setSavingExtraChromiumIds(true);
+                          setHostActionMessage(null);
+                          try {
+                            const ids = extraChromiumIdsInput
+                              .split(/[,\s]+/)
+                              .map((s) => s.trim().toLowerCase())
+                              .filter(Boolean);
+                            const res = await coreClient.dispatch('set_extra_chromium_extension_ids', { ids });
+                            setNativeHostStatus(res);
+                            setHostActionMessage('Updated authorized Chromium extension IDs and refreshed native messaging manifests.');
+                          } catch (err: any) {
+                            setHostActionMessage(`Chromium ID error: ${err?.message || err}`);
+                          } finally {
+                            setSavingExtraChromiumIds(false);
+                          }
+                        }}
+                        className="glass-btn h-8 px-3 text-xs font-medium text-content-primary shrink-0"
+                      >
+                        {savingExtraChromiumIds ? 'Saving...' : 'Authorize IDs'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

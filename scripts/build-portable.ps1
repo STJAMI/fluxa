@@ -38,9 +38,12 @@ if (-not (Test-Path -LiteralPath $distDir)) {
     New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 }
 
-$installScript = Join-Path $repoRoot "scripts\install-firefox-host.ps1"
-if (-not (Test-Path -LiteralPath $installScript -PathType Leaf)) {
-    throw "Required script missing: $installScript"
+$installMultiScript = Join-Path $repoRoot "scripts\install-browser-hosts.ps1"
+$installFirefoxScript = Join-Path $repoRoot "scripts\install-firefox-host.ps1"
+foreach ($s in @($installMultiScript, $installFirefoxScript)) {
+    if (-not (Test-Path -LiteralPath $s -PathType Leaf)) {
+        throw "Required script missing: $s"
+    }
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -88,7 +91,8 @@ foreach ($targetArch in $arches) {
 
     Copy-Item -LiteralPath $fluxaExe -Destination (Join-Path $stageDir "fluxa.exe") -Force
     Copy-Item -LiteralPath $hostExe -Destination (Join-Path $stageDir "fluxa-host.exe") -Force
-    Copy-Item -LiteralPath $installScript -Destination (Join-Path $stageDir "install-firefox-host.ps1") -Force
+    Copy-Item -LiteralPath $installMultiScript -Destination (Join-Path $stageDir "install-browser-hosts.ps1") -Force
+    Copy-Item -LiteralPath $installFirefoxScript -Destination (Join-Path $stageDir "install-firefox-host.ps1") -Force
 
     # Marker file enabling portable mode (all runtime data stored in .\data\)
     [System.IO.File]::WriteAllText((Join-Path $stageDir "portable.flag"), "", $utf8NoBom)
@@ -116,19 +120,23 @@ Supported OS: Windows 7 SP1, Windows 8/8.1, Windows 10, Windows 11
    Official Microsoft Update Catalog search:
      https://www.catalog.update.microsoft.com/Search.aspx?q=109.0.1518.140
 
-3. Optional Firefox Extension Integration (Firefox 115 ESR+ / Current)
+3. Optional Browser Extension Integration (All Windows Browsers)
    Run the included PowerShell script once from this folder (compatible with
    PowerShell 2.0 on Windows 7 SP1 through PowerShell 7+) to register the
-   portable fluxa-host.exe bridge with Firefox (per-user HKCU, no admin needed):
+   portable fluxa-host.exe bridge for Firefox, Firefox ESR, LibreWolf, Waterfox,
+   Floorp, Zen, Google Chrome, Microsoft Edge, Brave, Opera / Opera GX, Vivaldi,
+   Chromium, Arc, and Supermium (per-user HKCU, no admin needed):
 
-     powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1
+     powershell -ExecutionPolicy Bypass -File .\install-browser-hosts.ps1
 
    To unregister later:
 
-     powershell -ExecutionPolicy Bypass -File .\install-firefox-host.ps1 -Uninstall
+     powershell -ExecutionPolicy Bypass -File .\install-browser-hosts.ps1 -Uninstall
 
-   Official Firefox Add-on (AMO):
-     https://addons.mozilla.org/firefox/addon/fluxa-integration/
+   Browser Extensions:
+     - Firefox / LibreWolf (MV2): https://addons.mozilla.org/firefox/addon/fluxa-integration/
+     - Chrome / Edge / Brave / Opera / Vivaldi (MV3): extract fluxa-chromium-ext-$Version.zip
+       and load unpacked at chrome://extensions or edge://extensions (Developer mode).
 
 4. Moving or Backing Up
    Close Fluxa completely ("Exit Fluxa" from the system tray), then copy this

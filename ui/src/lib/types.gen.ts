@@ -261,6 +261,12 @@ export interface NativeHostStatus {
   host_exe_path: string;
   host_exists: boolean;
   valid: boolean;
+  chromium_manifest_path?: string | null;
+  chromium_registered?: boolean;
+  chromium_valid?: boolean;
+  chromium_extension_id?: string | null;
+  extra_chromium_extension_ids?: string[];
+  registered_browsers?: string[];
 }
 
 export interface DownloadItem {
@@ -494,6 +500,7 @@ export type CoreCommandMap = {
   log_client_error: { payload: { message: string; stack?: string }; result: { ok: boolean } };
   get_native_host_status: { payload?: never; result: NativeHostStatus };
   install_firefox_native_host: { payload?: never; result: NativeHostStatus };
+  set_extra_chromium_extension_ids: { payload: { ids: string[] }; result: NativeHostStatus };
   get_sidecar_status: { payload?: never; result: SidecarsStatus };
   get_stats: { payload?: never; result: DownloadStatsSummary };
   probe_media_url: {
