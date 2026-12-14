@@ -208,6 +208,9 @@ pub enum CoreCommand {
     },
     GetNativeHostStatus,
     InstallFirefoxNativeHost,
+    SetExtraChromiumExtensionIds {
+        ids: Vec<String>,
+    },
     GetSidecarStatus,
     GetStats,
     ProbeMediaUrl {
@@ -225,6 +228,18 @@ pub struct NativeHostStatus {
     pub host_exe_path: String,
     pub host_exists: bool,
     pub valid: bool,
+    #[serde(default)]
+    pub chromium_manifest_path: Option<String>,
+    #[serde(default)]
+    pub chromium_registered: bool,
+    #[serde(default)]
+    pub chromium_valid: bool,
+    #[serde(default)]
+    pub chromium_extension_id: Option<String>,
+    #[serde(default)]
+    pub extra_chromium_extension_ids: Vec<String>,
+    #[serde(default)]
+    pub registered_browsers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

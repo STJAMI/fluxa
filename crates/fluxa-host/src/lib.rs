@@ -39,10 +39,29 @@ pub fn write_native_host_manifest_for_exe(
     fluxa_core::write_firefox_native_host_manifest(host_exe_path, manifest_path)
 }
 
-/// Writes the UTF-8-without-BOM Firefox Native Messaging manifest and registers
-/// `HKCU\Software\Mozilla\NativeMessagingHosts\com.fluxa.host` for `host_exe_path`.
+/// Writes BOTH Gecko (`com.fluxa.host.json`) and Chromium (`com.fluxa.host.chromium.json`)
+/// UTF-8-without-BOM manifests and registers all per-user HKCU browser NativeMessagingHosts keys.
 pub fn register_native_host_for_exe(host_exe_path: &Path) -> FluxaResult<PathBuf> {
     let manifest_path = resolve_manifest_path_for_host_exe(host_exe_path);
+    fluxa_core::register_firefox_native_host(host_exe_path, &manifest_path)?;
+    Ok(manifest_path)
+}
+
+/// Persists optional extra Chromium extension IDs and registers all browser native hosts.
+pub fn register_native_host_with_extra_chromium_ids(
+    host_exe_path: &Path,
+    extra_ids: &[String],
+) -> FluxaResult<PathBuf> {
+    let manifest_path = resolve_manifest_path_for_host_exe(host_exe_path);
+    if !extra_ids.is_empty() {
+        let mut combined = fluxa_core::load_extra_chromium_extension_ids(&manifest_path);
+        for id in extra_ids {
+            if !combined.contains(id) {
+                combined.push(id.clone());
+            }
+        }
+        fluxa_core::save_extra_chromium_extension_ids(&manifest_path, &combined)?;
+    }
     fluxa_core::register_firefox_native_host(host_exe_path, &manifest_path)?;
     Ok(manifest_path)
 }

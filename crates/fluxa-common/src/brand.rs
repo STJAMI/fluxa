@@ -12,7 +12,9 @@ pub const PART_EXTENSION: &str = ".fluxa-part";
 pub const BACKUP_EXTENSION: &str = ".fluxabak";
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 pub const NATIVE_HOST_NAME: &str = "com.fluxa.host";
+pub const CHROMIUM_NATIVE_HOST_MANIFEST_FILENAME: &str = "com.fluxa.host.chromium.json";
 pub const EXTENSION_ID: &str = "fluxa-extension@fluxa.app";
+pub const CHROMIUM_EXTENSION_ID: &str = "elfekgpegmoilplfnlbhonoieollpbcc";
 pub const LEGACY_EXTENSION_ID: &str = "fluxa@fluxa.app";
 pub const NAMED_PIPE_PATH: &str = r"\\.\pipe\fluxa-core-ipc";
 pub const GITHUB_RELEASES_API: &str =
@@ -31,6 +33,7 @@ pub struct BrandInfo {
     pub backup_extension: &'static str,
     pub native_host_name: &'static str,
     pub extension_id: &'static str,
+    pub chromium_extension_id: &'static str,
 }
 
 impl Default for BrandInfo {
@@ -45,6 +48,7 @@ impl Default for BrandInfo {
             backup_extension: BACKUP_EXTENSION,
             native_host_name: NATIVE_HOST_NAME,
             extension_id: EXTENSION_ID,
+            chromium_extension_id: CHROMIUM_EXTENSION_ID,
         }
     }
 }
@@ -64,6 +68,7 @@ export const BRAND = {{
   BACKUP_EXTENSION: "{BACKUP_EXTENSION}",
   NATIVE_HOST_NAME: "{NATIVE_HOST_NAME}",
   EXTENSION_ID: "{EXTENSION_ID}",
+  CHROMIUM_EXTENSION_ID: "{CHROMIUM_EXTENSION_ID}",
 }} as const;
 "#
     )

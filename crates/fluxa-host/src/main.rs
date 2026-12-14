@@ -2,7 +2,7 @@ use std::io::{self, BufReader};
 
 use fluxa_common::HostToExtensionMessage;
 use fluxa_host::{
-    forward_to_core_over_pipe, read_native_frame, register_native_host_for_exe,
+    forward_to_core_over_pipe, read_native_frame, register_native_host_with_extra_chromium_ids,
     unregister_native_host_for_exe, write_native_frame,
 };
 
@@ -17,8 +17,19 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        if let Err(e) = register_native_host_for_exe(&cur_exe) {
-            eprintln!("Failed to register Firefox native messaging host: {e}");
+        let mut extra_ids = Vec::new();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--chromium-id" {
+                if let Some(id) = iter.next() {
+                    extra_ids.push(id.clone());
+                }
+            } else if let Some(id) = arg.strip_prefix("--chromium-id=") {
+                extra_ids.push(id.to_string());
+            }
+        }
+        if let Err(e) = register_native_host_with_extra_chromium_ids(&cur_exe, &extra_ids) {
+            eprintln!("Failed to register browser native messaging hosts: {e}");
             std::process::exit(1);
         }
         return;

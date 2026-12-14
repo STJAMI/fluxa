@@ -4993,6 +4993,13 @@ impl CoreManager {
                 let status = crate::ipc::get_firefox_native_host_status(&host_exe, &manifest_path);
                 Ok(serde_json::to_value(status).unwrap())
             }
+            CoreCommand::SetExtraChromiumExtensionIds { ids } => {
+                let (host_exe, manifest_path) = self.resolve_native_host_paths();
+                crate::ipc::save_extra_chromium_extension_ids(&manifest_path, &ids)?;
+                crate::ipc::register_firefox_native_host(&host_exe, &manifest_path)?;
+                let status = crate::ipc::get_firefox_native_host_status(&host_exe, &manifest_path);
+                Ok(serde_json::to_value(status).unwrap())
+            }
             CoreCommand::GetSidecarStatus => {
                 let settings = self.db.load_settings().unwrap_or_default();
                 let status = fluxa_media::get_sidecars_status(&settings, &self.data_dir).await;
